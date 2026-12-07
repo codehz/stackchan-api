@@ -12,7 +12,8 @@ use embassy_time::{Duration, Timer, with_timeout};
 use esp_hal::peripherals::WIFI;
 use esp_println::println;
 use esp_radio::wifi::{
-    AuthenticationMethodConfig, Config as WifiConfig, Interface, WifiController, sta::StationConfig,
+    AuthenticationMethodConfig, Config as WifiConfig, Interface, PowerSaveMode, WifiController,
+    sta::StationConfig,
 };
 use static_cell::StaticCell;
 
@@ -42,7 +43,14 @@ pub async fn wifi_task(
         u64::from_le_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0, 0])
     };
 
-    let mut controller = match WifiController::new(wifi, Default::default()) {
+    // Block-ack aggregation is unreliable on this link/firmware: frames
+    // larger than ~600 B vanish, and TCP data sent right after the handshake
+    // stalls for seconds. The device only moves a few tens of KB/s, so single
+    // frames are preferable to aggregation.
+    let controller_config = esp_radio::wifi::ControllerConfig::default()
+        .with_ampdu_rx_enable(false)
+        .with_ampdu_tx_enable(false);
+    let mut controller = match WifiController::new(wifi, controller_config) {
         Ok(controller) => controller,
         Err(error) => {
             println!("wifi: init failed: {error:?}");
@@ -71,11 +79,15 @@ pub async fn wifi_task(
         hud::set_wifi_retry(credentials.ssid());
         idle().await
     }
+    // `set_config` starts the interface, which is when the IDF blob resets
+    // modem sleep to its default; turn it off again before associating.
+    disable_power_save(&mut controller);
 
     loop {
         match with_timeout(Duration::from_secs(15), controller.connect_async()).await {
             Ok(Ok(info)) => {
                 println!("wifi: connected ssid={} channel={}", info.ssid.as_str(), info.channel);
+                disable_power_save(&mut controller);
                 break;
             }
             Ok(Err(error)) => println!("wifi: connect failed ({error:?}), retry in 10s"),
@@ -117,6 +129,7 @@ pub async fn wifi_task(
                         info.ssid.as_str(),
                         info.channel
                     );
+                    disable_power_save(&mut controller);
                     break;
                 }
                 Ok(Err(error)) => println!("wifi: reconnect failed ({error:?}), retry in 10s"),
@@ -150,5 +163,17 @@ async fn net_status(stack: embassy_net::Stack<'static>, ssid: hud::Ssid, rssi: i
 async fn idle() -> ! {
     loop {
         Timer::after(Duration::from_secs(3600)).await;
+    }
+}
+
+/// The ESP-IDF blob resets modem sleep to its default when the interface
+/// starts, so `set_power_saving` during init does not stick. With modem sleep
+/// the AP buffers frames until the next DTIM: HTTP requests arrive about a
+/// second late and bulk TCP frames get dropped. Turn it off again once the
+/// station is up; Wi-Fi still idles, it just stays reachable.
+fn disable_power_save(controller: &mut WifiController<'_>) {
+    match controller.set_power_saving(PowerSaveMode::None) {
+        Ok(()) => println!("wifi: modem sleep off"),
+        Err(error) => println!("wifi: modem sleep disable failed: {error:?}"),
     }
 }

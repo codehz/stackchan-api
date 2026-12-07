@@ -179,7 +179,9 @@ fn handle_audio_text(text: &str, ptt: &mut bool) {
 
 async fn camera_snapshot() -> ImageResponse {
     match camera::latest() {
-        Some((_, jpeg)) => Response::ok(jpeg).with_content_type("image/jpeg"),
+        Some((_, jpeg)) => {
+            Response::ok(alloc::vec::Vec::clone(&jpeg)).with_content_type("image/jpeg")
+        }
         None => Response::ok(alloc::vec::Vec::new())
             .with_content_type("image/jpeg")
             .with_status_code(StatusCode::SERVICE_UNAVAILABLE),
@@ -203,6 +205,9 @@ impl Chunks for CameraChunks {
     ) -> Result<ChunksWritten, W::Error> {
         let mut last_sequence = 0u32;
         loop {
+            // The capture loop paces itself; here we only skip frames a slow
+            // client has already fallen behind on instead of queuing them.
+            camera::wait_for_frame().await;
             if let Some((sequence, jpeg)) = camera::latest()
                 && sequence != last_sequence
             {
@@ -216,7 +221,6 @@ impl Chunks for CameraChunks {
                 writer.write_chunk(&jpeg).await?;
                 writer.write_chunk(b"\r\n").await?;
             }
-            embassy_time::Timer::after(embassy_time::Duration::from_millis(50)).await;
         }
     }
 }

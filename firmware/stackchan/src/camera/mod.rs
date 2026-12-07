@@ -1,16 +1,24 @@
 //! GC0308 capture, RGB565 → JPEG, and the shared latest-frame slot.
 //!
-//! Capture runs as an embassy task on a slave-mode LCD_CAM receiver with
-//! ping-pong DMA buffers in PSRAM. Each completed frame is converted to
+//! Capture runs on the second core on a slave-mode LCD_CAM receiver with
+//! ping-pong DMA buffers in PSRAM. Each captured frame is converted to
 //! RGB888 and baseline-JPEG encoded; the newest JPEG is published for the
 //! snapshot and MJPEG endpoints.
+//!
+//! The loop is paced by [`CAPTURE_INTERVAL`]: the DMA is only armed once per
+//! interval, so the frames the sensor produces meanwhile never reach PSRAM
+//! and are neither converted nor encoded. Lowering the publish rate this way
+//! keeps PSRAM/cache traffic and Wi-Fi airtime free for control requests.
 
 pub mod gc0308;
 
 mod gc0308_regs;
 
+use alloc::sync::Arc;
 use core::cell::RefCell;
 use critical_section::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use esp_hal::dma::aligned::DmaAlignedMut;
 use esp_hal::dma::{DmaDescriptor, DmaRxBuf};
 use esp_hal::lcd_cam::cam::{Camera, Config as CamConfig, EofMode};
@@ -20,8 +28,9 @@ use esp_hal::peripherals::{
     GPIO45, GPIO46, GPIO47, GPIO48, LCD_CAM,
 };
 use esp_hal::system::Stack;
-use esp_hal::time::{Instant, Rate};
+use esp_hal::time::{Duration, Instant, Rate};
 use esp_println::println;
+use esp_rtos::CurrentThreadHandle;
 use jpeg_encoder::{ColorType, Encoder};
 use static_cell::{ConstStaticCell, StaticCell};
 
@@ -35,6 +44,11 @@ pub const FRAME_HEIGHT: usize = 240;
 const FRAME_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT * 2;
 const RGB_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT * 3;
 const JPEG_QUALITY: u8 = 60;
+/// Minimum spacing between captures. GC0308 free-runs at ~30 fps; arming the
+/// DMA less often drops the surplus frames before they cost anything. JPEG
+/// encoding (~130 ms) is the current limiter; this keeps a faster encoder
+/// inside the design's 5–12 fps band.
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(100);
 /// One descriptor covers up to 4092 bytes; 40 covers a 153 600-byte frame.
 const DESCRIPTORS: usize = 40;
 const PIXEL_CLOCK_HZ: u32 = 20_000_000;
@@ -57,28 +71,40 @@ pub struct CameraPeripherals {
 
 struct LatestFrame {
     seq: u32,
-    jpeg: alloc::vec::Vec<u8>,
+    jpeg: Arc<alloc::vec::Vec<u8>>,
 }
 
 static LATEST: Mutex<RefCell<Option<LatestFrame>>> = Mutex::new(RefCell::new(None));
+/// Set on every publish. Streams await it instead of polling, so a new frame
+/// reaches the socket as soon as it is encoded.
+static FRAME_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// Latest encoded frame: sequence number and a private copy of the JPEG.
-pub fn latest() -> Option<(u32, alloc::vec::Vec<u8>)> {
+/// Latest encoded frame: sequence number and a shared JPEG.
+///
+/// Only the `Arc` is cloned; the JPEG bytes are never copied while a client
+/// is streaming, so no large memcpy runs inside the critical section.
+pub fn latest() -> Option<(u32, Arc<alloc::vec::Vec<u8>>)> {
     critical_section::with(|cs| {
         LATEST
             .borrow_ref(cs)
             .as_ref()
-            .map(|frame| (frame.seq, frame.jpeg.clone()))
+            .map(|frame| (frame.seq, Arc::clone(&frame.jpeg)))
     })
 }
 
-fn publish(seq: u32, jpeg: alloc::vec::Vec<u8>) -> Option<alloc::vec::Vec<u8>> {
-    critical_section::with(|cs| {
-        let previous = LATEST
+/// Waits until a frame newer than the last publish is announced.
+pub async fn wait_for_frame() {
+    FRAME_SIGNAL.wait().await;
+}
+
+fn publish(seq: u32, jpeg: Arc<alloc::vec::Vec<u8>>) -> Option<Arc<alloc::vec::Vec<u8>>> {
+    let previous = critical_section::with(|cs| {
+        LATEST
             .borrow_ref_mut(cs)
-            .replace(LatestFrame { seq, jpeg });
-        previous.map(|frame| frame.jpeg)
-    })
+            .replace(LatestFrame { seq, jpeg })
+    });
+    FRAME_SIGNAL.signal(());
+    previous.map(|frame| frame.jpeg)
 }
 
 #[repr(align(64))]
@@ -139,8 +165,18 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
     let mut rgb = alloc::vec![0u8; RGB_BYTES];
     let mut jpeg = alloc::vec::Vec::with_capacity(64 * 1024);
     let mut seq = 0u32;
+    let mut next_capture = Instant::now();
 
     loop {
+        // Pace the sensor readout itself, not just the socket: the DMA is
+        // left unarmed between captures, so surplus frames never enter
+        // PSRAM and never get encoded. The vsync wait is part of the period.
+        let now = Instant::now();
+        if next_capture > now {
+            CurrentThreadHandle::get().delay_until(next_capture);
+        }
+        next_capture = Instant::now() + CAPTURE_INTERVAL;
+
         let buffer = if active == 0 {
             slot_a.take()
         } else {
@@ -191,9 +227,24 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
             Ok(()) => {
                 seq = seq.wrapping_add(1);
                 let encoded_len = jpeg.len();
-                if let Some(reused) = publish(seq, core::mem::take(&mut jpeg)) {
-                    jpeg = reused;
-                }
+                let frame = Arc::new(core::mem::take(&mut jpeg));
+                let previous = publish(seq, frame);
+                jpeg = match previous {
+                    Some(previous) => match Arc::try_unwrap(previous) {
+                        // No reader holds the old frame: reuse its allocation.
+                        Ok(mut buffer) => {
+                            buffer.clear();
+                            buffer
+                        }
+                        // A stream is still writing it; give this encode a
+                        // fresh buffer rather than block the capture loop.
+                        Err(shared) => {
+                            drop(shared);
+                            alloc::vec::Vec::with_capacity(64 * 1024)
+                        }
+                    },
+                    None => alloc::vec::Vec::with_capacity(64 * 1024),
+                };
                 hud::set_camera(true);
                 if seq == 1 || seq.is_multiple_of(30) {
                     println!(

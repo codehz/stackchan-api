@@ -18,7 +18,7 @@ esp-backtrace = { version = "0.20.0", features = ["esp32s3", "println", "panic-h
 
 critical-section = "1.2.0"
 esp-rtos = { version = "0.4.0", features = ["esp32s3", "embassy", "esp-alloc", "esp-radio"] }
-esp-radio = { version = "1.0.0-beta.1", features = ["esp32s3", "wifi"] }
+esp-radio = { version = "1.0.0-beta.1", features = ["esp32s3", "wifi", "unstable"] }
 embassy-executor = { version = "0.10", features = ["executor-thread"] }
 esp-alloc = "0.11"
 esp-storage = "0.10"
