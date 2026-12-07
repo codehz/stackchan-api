@@ -15,7 +15,12 @@ use stackchan_proto::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
-use tokio::time::{interval_at, timeout, Instant};
+use tokio::time::{interval_at, sleep_until, timeout, Instant};
+
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const HEALTH_STALE: Duration = Duration::from_secs(3);
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Device {
@@ -25,7 +30,7 @@ pub struct Device {
 struct Inner {
     commands: mpsc::Sender<Pending>,
     jpeg: watch::Sender<Option<Vec<u8>>>,
-    health: watch::Sender<Option<Value>>,
+    health: watch::Sender<Option<(Instant, Value)>>,
     pcm_up: broadcast::Sender<[u8; PCM_BYTES]>,
     pcm_down: mpsc::Sender<[u8; PCM_BYTES]>,
     target: Mutex<String>,
@@ -68,7 +73,10 @@ impl Device {
     }
 
     pub fn health(&self) -> Option<Value> {
-        self.inner.health.borrow().clone()
+        match &*self.inner.health.borrow() {
+            Some((at, value)) if at.elapsed() <= HEALTH_STALE => Some(value.clone()),
+            _ => None,
+        }
     }
 
     pub fn subscribe_pcm(&self) -> broadcast::Receiver<[u8; PCM_BYTES]> {
@@ -99,10 +107,7 @@ impl Device {
         let (tx, rx) = oneshot::channel();
         self.inner
             .commands
-            .send(Pending {
-                request,
-                reply: tx,
-            })
+            .send(Pending { request, reply: tx })
             .await
             .map_err(|_| anyhow!("device link down"))?;
         timeout(Duration::from_secs(3), rx)
@@ -217,6 +222,7 @@ async fn supervisor(
         }
         let _ = inner.jpeg.send_replace(None);
         let _ = inner.health.send_replace(None);
+        inner.target.lock().await.clear();
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
@@ -227,16 +233,7 @@ async fn session(
     commands: &mut mpsc::Receiver<Pending>,
     pcm_down: &mut mpsc::Receiver<[u8; PCM_BYTES]>,
 ) -> Result<()> {
-    let mut addrs = lookup_host((host, CONTROL_PORT))
-        .await
-        .with_context(|| format!("resolve {host}"))?;
-    let addr = addrs
-        .next()
-        .ok_or_else(|| anyhow!("no addresses for {host}"))?;
-    let mut tcp = TcpStream::connect(addr)
-        .await
-        .with_context(|| format!("tcp {addr}"))?;
-    tcp.set_nodelay(true)?;
+    let (mut tcp, addr) = connect_tcp(host).await?;
     let udp = UdpSocket::bind("0.0.0.0:0").await.context("udp bind")?;
     let udp_port = udp.local_addr()?.port();
     {
@@ -265,7 +262,7 @@ async fn session(
 
     let (mut reader, mut writer) = tcp.into_split();
     let (tcp_tx, mut tcp_rx) = mpsc::channel::<Result<Value>>(8);
-    tokio::spawn(async move {
+    let reader_task = tokio::spawn(async move {
         loop {
             let result = read_frame(&mut reader).await;
             let failed = result.is_err();
@@ -275,19 +272,48 @@ async fn session(
         }
     });
 
+    let outcome = drive_session(
+        inner,
+        addr,
+        commands,
+        pcm_down,
+        &udp,
+        &mut writer,
+        &mut tcp_rx,
+    )
+    .await;
+    reader_task.abort();
+    let _ = writer.shutdown().await;
+    outcome
+}
+
+async fn drive_session(
+    inner: &Inner,
+    addr: SocketAddr,
+    commands: &mut mpsc::Receiver<Pending>,
+    pcm_down: &mut mpsc::Receiver<[u8; PCM_BYTES]>,
+    udp: &UdpSocket,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    tcp_rx: &mut mpsc::Receiver<Result<Value>>,
+) -> Result<()> {
     let mut pending: HashMap<u32, oneshot::Sender<Value>> = HashMap::new();
     let mut assembler = JpegAssembler::new();
     let mut pcm_seq = 0u16;
-    let mut keepalive = interval_at(Instant::now() + Duration::from_secs(4), Duration::from_secs(4));
+    let mut keepalive = interval_at(
+        Instant::now() + Duration::from_secs(4),
+        Duration::from_secs(4),
+    );
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut udp_buf = [0u8; UDP_MAX_PACKET];
     let mut datagram = [0u8; UDP_MAX_PACKET];
     let mut next_id = 1u32;
+    let mut last_rx = Instant::now();
 
     loop {
         tokio::select! {
             result = tcp_rx.recv() => {
                 let value = result.ok_or_else(|| anyhow!("tcp reader stopped"))??;
+                last_rx = Instant::now();
                 ingest_json(inner, &mut pending, value);
             }
             result = udp.recv_from(&mut udp_buf) => {
@@ -301,7 +327,7 @@ async fn session(
                     next_id = next_id.wrapping_add(1).max(1);
                 }
                 pending.insert(request.id, pending_cmd.reply);
-                write_frame(&mut writer, &request).await?;
+                write_frame(writer, &request).await?;
             }
             Some(pcm) = pcm_down.recv() => {
                 if let Some(len) = proto::write_pcm(MediaKind::PcmDown, pcm_seq, &pcm, &mut datagram) {
@@ -328,21 +354,48 @@ async fn session(
                     on: None,
                 };
                 next_id = next_id.wrapping_add(1).max(1);
-                write_frame(&mut writer, &request).await?;
+                write_frame(writer, &request).await?;
+            }
+            _ = sleep_until(last_rx + SILENCE_TIMEOUT) => {
+                return Err(anyhow!("device silent"));
             }
         }
     }
+}
 
+async fn connect_tcp(host: &str) -> Result<(TcpStream, SocketAddr)> {
+    let addrs: Vec<SocketAddr> = timeout(RESOLVE_TIMEOUT, lookup_host((host, CONTROL_PORT)))
+        .await
+        .map_err(|_| anyhow!("resolve {host} timed out"))?
+        .with_context(|| format!("resolve {host}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(anyhow!("no addresses for {host}"));
+    }
+    let mut last_err = anyhow!("connect {host} failed");
+    for addr in addrs {
+        match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                stream.set_nodelay(true)?;
+                return Ok((stream, addr));
+            }
+            Ok(Err(error)) => last_err = anyhow!("tcp {addr}: {error}"),
+            Err(_) => last_err = anyhow!("tcp {addr} timed out"),
+        }
+    }
+    Err(last_err)
 }
 
 fn ingest_json(inner: &Inner, pending: &mut HashMap<u32, oneshot::Sender<Value>>, value: Value) {
     if value.get("ev").and_then(Value::as_str) == Some("health") {
-        let _ = inner.health.send_replace(Some(value));
+        let _ = inner.health.send_replace(Some((Instant::now(), value)));
         return;
     }
     if let Some(id) = value.get("id").and_then(Value::as_u64) {
         if value.get("uptime_ms").is_some() {
-            let _ = inner.health.send_replace(Some(value.clone()));
+            let _ = inner
+                .health
+                .send_replace(Some((Instant::now(), value.clone())));
         }
         if let Some(reply) = pending.remove(&(id as u32)) {
             let _ = reply.send(value);

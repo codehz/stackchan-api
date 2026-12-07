@@ -21,6 +21,7 @@
   button.ptt.on { background: #a52626; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; }
   #health { margin: 0; white-space: pre-wrap; color: #aab; font-size: 12px; }
+  #health.down { color: #c88; }
   .muted { color: #778; }
   #note { margin: 6px 0 0; color: #c88; font-size: 12px; min-height: 1.2em; }
 </style>
@@ -204,12 +205,23 @@ pttButton.addEventListener('pointerdown', (event) => { event.preventDefault(); p
 pttButton.addEventListener('pointerup', stopPtt);
 pttButton.addEventListener('pointercancel', stopPtt);
 
+function showDisconnected(detail) {
+  $('health').classList.add('down');
+  $('health').textContent = 'link     down\n' + (detail || 'device unreachable');
+}
+
 function showHealth(health) {
+  if (health.relay && health.relay.connected === false) {
+    showDisconnected();
+    return;
+  }
   const wifi = health.wifi || {};
   const pose = health.pose || {};
   const audio = health.audio || {};
   const relay = health.relay || {};
+  $('health').classList.remove('down');
   $('health').textContent =
+    'link     up\n' +
     'ip       ' + (wifi.ip || 'none') + '\n' +
     'ssid     ' + (wifi.ssid || '-') + '  ' + (wifi.rssi ?? '-') + ' dBm\n' +
     'battery  ' + (health.battery_mv ?? '-') + ' mV\n' +
@@ -219,9 +231,22 @@ function showHealth(health) {
     'relay    ' + (relay.device || '-') + ' peers=' + (relay.webrtc_peers ?? '-');
 }
 
-setInterval(async () => {
-  try { showHealth(await (await fetch('/v1/health')).json()); } catch (e) {}
-}, 1000);
+async function pollHealth() {
+  try {
+    const response = await fetch('/v1/health', { cache: 'no-store' });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      showDisconnected(body.error ? ('error ' + body.error) : ('HTTP ' + response.status));
+      return;
+    }
+    showHealth(await response.json());
+  } catch (error) {
+    showDisconnected('relay unreachable');
+  }
+}
+
+pollHealth();
+setInterval(pollHealth, 1000);
 
 startRtc();
 document.addEventListener('pointerdown', playRemote);

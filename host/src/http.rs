@@ -51,21 +51,19 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     let (frames, drops) = app.device.udp_stats();
     body["relay"] = json!({
         "device": app.device.target(),
+        "connected": true,
         "udp_rx_fps": frames,
         "udp_drops": drops,
         "webrtc_peers": app.media.peer_count(),
     });
-    Json(body).into_response()
+    no_store(Json(body).into_response())
 }
 
 async fn snapshot(State(app): State<Arc<App>>) -> Response {
     match app.device.snapshot_jpeg() {
-        Some(jpeg) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "image/jpeg")],
-            jpeg,
-        )
-            .into_response(),
+        Some(jpeg) => {
+            (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response()
+        }
         None => json_error(StatusCode::SERVICE_UNAVAILABLE, "camera"),
     }
 }
@@ -78,7 +76,11 @@ struct LookBody {
 }
 
 async fn look(State(app): State<Arc<App>>, Json(body): Json<LookBody>) -> Response {
-    forward_pose(app.device.look(body.yaw_deg, body.pitch_deg, body.speed).await)
+    forward_pose(
+        app.device
+            .look(body.yaw_deg, body.pitch_deg, body.speed)
+            .await,
+    )
 }
 
 #[derive(Deserialize)]
@@ -171,7 +173,15 @@ fn map_ok(reply: Value, ok_body: Value) -> Response {
 }
 
 fn json_error(status: StatusCode, code: &str) -> Response {
-    (status, Json(json!({ "error": code }))).into_response()
+    no_store((status, Json(json!({ "error": code }))).into_response())
+}
+
+fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 pub async fn spin_watchdog(app: Arc<App>) {

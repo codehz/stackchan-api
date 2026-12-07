@@ -277,7 +277,7 @@ Web 是默认调试入口，不是长期产品壳。未来专用客户端打同�
 
 | 方法 | 路径 | 语义 |
 |---|---|---|
-| GET | `/v1/health` | 设备最近一次 health + 中继字段 |
+| GET | `/v1/health` | 新鲜（≤3 s）的设备 health + 中继字段；过期或无会话 → 503 |
 | GET | `/v1/camera/snapshot` | `image/jpeg`，中继持有的最近完整 JPEG |
 | POST | `/v1/motion/look` | 原样转发 `look` |
 | POST | `/v1/motion/spin` | 原样转发 `spin` |
@@ -301,13 +301,16 @@ Web 是默认调试入口，不是长期产品壳。未来专用客户端打同�
 {
   "relay": {
     "device": "192.168.1.40:3232",
+    "connected": true,
     "udp_rx_fps": 8.0,
     "webrtc_peers": 1
   }
 }
 ```
 
-设备不可达：`503`，body `{ "error": "device" }`。写接口 `Content-Type: application/json`。
+设备不可达，或最近一次设备 health（1 Hz 推送或 `hello`/`health` 回复）超过 **3 s**：`503`，body `{ "error": "device" }`，`Cache-Control: no-store`。查看器按 HTTP 状态显示 `link up/down`，失败不保留上次字段。
+
+中继 TCP 入站静默 **5 s** 拆会话（设备重启/掉电常见半开连接）；解析与 `connect` 各超时 3 s，随后每 2 s 重连。写接口 `Content-Type: application/json`。
 
 中继对 `spin`：若所有浏览器/CLI 超过 2 s 不再续期，中继先发 `stop`（设备 10 s 看门狗仍是底线）。浏览器页关闭应 `stop` + `ptt off`。
 
@@ -500,6 +503,7 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 | 姿态 | `look` yaw ±90、pitch 5 与 85；请求 pitch 0 或 90 时实际停在 5/85 |
 | 连续转 | `spin` 2 s 后 `stop`，头停；杀中继后头停；`spin` 后不再续期，10 s 内自动停 |
 | 抢连 | 第二个 `serve` 踢掉第一个；设备只向新对端发 UDP |
+| 设备重启 | 运行中复位设备：查看器 3 s 内变 `link down`，health 变 503；设备重新入网后中继自动重连，不需重启 `serve` |
 | 掉电恢复 | 运行中重新上电舵机（或 PY32 复位）后，下一次 `look`/`stop` 自动恢复，不需要重启固件 |
 | 音频 | localhost 打开页能听现场；PTT 喇叭有声；松手静音 |
 | 非 HTTPS 手机 | 能看能转头；PTT 禁用 |
