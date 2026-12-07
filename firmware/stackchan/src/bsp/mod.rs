@@ -9,6 +9,7 @@ use esp_hal::delay::Delay;
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
 
 pub mod display;
+pub mod i2c;
 
 /// Internal I2C bus: SDA = GPIO12, SCL = GPIO11.
 pub type BoardI2c = I2c<'static, Blocking>;

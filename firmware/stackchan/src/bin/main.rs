@@ -19,6 +19,7 @@ use esp_hal::uart::{Config as UartConfig, Uart};
 use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
 use esp_println::println;
 use stackchan::bsp;
+use stackchan::camera;
 use stackchan::hud;
 use stackchan::lock;
 use stackchan::motion;
@@ -63,6 +64,11 @@ async fn main(spawner: Spawner) -> ! {
         Ok(()) => println!("py32: servo power enabled"),
         Err(error) => println!("py32: servo power failed: {error:?}"),
     }
+    match camera::gc0308::init(&mut i2c, &mut delay) {
+        Ok(()) => println!("camera: GC0308 ready"),
+        Err(error) => println!("camera: init failed: {error:?}"),
+    }
+
     match bsp::init_display(
         peripherals.SPI2,
         peripherals.GPIO36,
@@ -72,9 +78,13 @@ async fn main(spawner: Spawner) -> ! {
     ) {
         Ok(display) => {
             println!("lcd: ILI9342C ready");
-            spawner.spawn(hud::hud_task(display, i2c).unwrap());
+            bsp::i2c::init(i2c).await;
+            spawner.spawn(hud::hud_task(display).unwrap());
         }
-        Err(error) => println!("lcd: {error}"),
+        Err(error) => {
+            println!("lcd: {error}");
+            bsp::i2c::init(i2c).await;
+        }
     }
 
     let uart = match Uart::new(
@@ -92,6 +102,25 @@ async fn main(spawner: Spawner) -> ! {
     };
     motion::init(uart).await;
     spawner.spawn(lock::lock_task().unwrap());
+    camera::start(
+        camera::CameraPeripherals {
+            lcd_cam: peripherals.LCD_CAM,
+            dma: peripherals.DMA_CH1,
+            pclk: peripherals.GPIO45,
+            href: peripherals.GPIO38,
+            vsync: peripherals.GPIO46,
+            d0: peripherals.GPIO39,
+            d1: peripherals.GPIO40,
+            d2: peripherals.GPIO41,
+            d3: peripherals.GPIO42,
+            d4: peripherals.GPIO15,
+            d5: peripherals.GPIO16,
+            d6: peripherals.GPIO48,
+            d7: peripherals.GPIO47,
+        },
+        peripherals.CPU_CTRL,
+        peripherals.FROM_CPU_INTR1,
+    );
 
     let mut store = match Store::open(peripherals.FLASH) {
         Ok(store) => Some(store),

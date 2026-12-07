@@ -49,6 +49,7 @@ boot: Loaded app from partition at offset 0x10000
 
 pmu: rails up, LCD reset released
 py32: servo power enabled
+camera: GC0308 ready
 lcd: ILI9342C ready
 pmu: battery 95% 4090mV
 motion: servos ready yaw=0.3 pitch=45.3

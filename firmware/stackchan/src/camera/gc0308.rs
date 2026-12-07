@@ -1,0 +1,137 @@
+//! Blocking SCCB bring-up for the GC0308 on the internal I²C bus.
+//!
+//! Register table copied from `espressif/esp32-camera`
+//! (`sensors/private_include/gc0308_settings.h`, Apache-2.0) via the
+//! MIT/Apache-licensed `gc0308` driver of stackchan-kai; see
+//! [`super::gc0308_regs`].
+
+use embedded_hal::delay::DelayNs;
+use esp_hal::delay::Delay;
+
+use crate::bsp::BoardI2c;
+
+pub use super::gc0308_regs::DEFAULT_REGS;
+
+pub const ADDRESS: u8 = 0x21;
+pub const CHIP_ID: u8 = 0x9B;
+
+const REG_CHIP_ID: u8 = 0x00;
+const REG_PAGE_SELECT: u8 = 0xFE;
+const REG_RESET: u8 = 0xFE;
+const REG_OUTPUT_FMT: u8 = 0x24;
+const REG_IO_OUTPUT: u8 = 0xF2;
+
+const REG_ROW_START_H: u8 = 0x05;
+const REG_ROW_START_L: u8 = 0x06;
+const REG_COL_START_H: u8 = 0x07;
+const REG_COL_START_L: u8 = 0x08;
+const REG_WIN_HEIGHT_H: u8 = 0x09;
+const REG_WIN_HEIGHT_L: u8 = 0x0A;
+const REG_WIN_WIDTH_H: u8 = 0x0B;
+const REG_WIN_WIDTH_L: u8 = 0x0C;
+
+const REG_SUBSAMPLE_EN: u8 = 0x53;
+const REG_SUBSAMPLE_MODE: u8 = 0x54;
+const REG_SUBSAMPLE_EN2: u8 = 0x55;
+const REG_SUBSAMPLE_Y0: u8 = 0x56;
+const REG_SUBSAMPLE_Y1: u8 = 0x57;
+const REG_SUBSAMPLE_UV0: u8 = 0x58;
+const REG_SUBSAMPLE_UV1: u8 = 0x59;
+
+const SOFT_RESET_PAYLOAD: u8 = 0xF0;
+const POWER_ON_DELAY_MS: u32 = 60;
+const SOFT_RESET_DELAY_MS: u32 = 80;
+const DEFAULTS_SETTLE_MS: u32 = 80;
+
+const QVGA_SUBSAMPLE_MODE: u8 = 0x22;
+const QVGA_WINDOW_WIDTH: u16 = 640 + 8;
+const QVGA_WINDOW_HEIGHT: u16 = 480 + 8;
+const STREAM_ON_IO_OUTPUT: u8 = 0x02;
+
+#[derive(Debug)]
+pub enum Gc0308Error {
+    I2c(esp_hal::i2c::master::Error),
+    BadChipId(u8),
+}
+
+impl From<esp_hal::i2c::master::Error> for Gc0308Error {
+    fn from(error: esp_hal::i2c::master::Error) -> Self {
+        Self::I2c(error)
+    }
+}
+
+/// Resets the sensor, applies the default table and configures QVGA
+/// RGB565 streaming.
+pub fn init(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), Gc0308Error> {
+    delay.delay_ms(POWER_ON_DELAY_MS);
+
+    let mut id = [0u8];
+    i2c.write_read(ADDRESS, &[REG_CHIP_ID], &mut id)?;
+    if id[0] != CHIP_ID {
+        return Err(Gc0308Error::BadChipId(id[0]));
+    }
+
+    write(i2c, REG_RESET, SOFT_RESET_PAYLOAD)?;
+    delay.delay_ms(SOFT_RESET_DELAY_MS);
+
+    for &(register, value) in DEFAULT_REGS {
+        write(i2c, register, value)?;
+    }
+    delay.delay_ms(DEFAULTS_SETTLE_MS);
+
+    // RGB565: low nibble of OUTPUT_FMT.
+    select_page(i2c, 0)?;
+    update_bits(i2c, REG_OUTPUT_FMT, 0x0F, 0b0110)?;
+
+    // QVGA via 1/2 subsample on both axes.
+    select_page(i2c, 0)?;
+    for (register, value) in [
+        (REG_ROW_START_H, 0x00),
+        (REG_ROW_START_L, 0x00),
+        (REG_COL_START_H, 0x00),
+        (REG_COL_START_L, 0x00),
+        (REG_WIN_HEIGHT_H, (QVGA_WINDOW_HEIGHT >> 8) as u8),
+        (REG_WIN_HEIGHT_L, QVGA_WINDOW_HEIGHT as u8),
+        (REG_WIN_WIDTH_H, (QVGA_WINDOW_WIDTH >> 8) as u8),
+        (REG_WIN_WIDTH_L, QVGA_WINDOW_WIDTH as u8),
+    ] {
+        write(i2c, register, value)?;
+    }
+
+    select_page(i2c, 1)?;
+    update_bits(i2c, REG_SUBSAMPLE_EN, 0x80, 0x80)?;
+    update_bits(i2c, REG_SUBSAMPLE_EN2, 0x01, 0x01)?;
+    for (register, value) in [
+        (REG_SUBSAMPLE_MODE, QVGA_SUBSAMPLE_MODE),
+        (REG_SUBSAMPLE_Y0, 0x00),
+        (REG_SUBSAMPLE_Y1, 0x00),
+        (REG_SUBSAMPLE_UV0, 0x00),
+        (REG_SUBSAMPLE_UV1, 0x00),
+    ] {
+        write(i2c, register, value)?;
+    }
+
+    select_page(i2c, 0)?;
+    write(i2c, REG_IO_OUTPUT, STREAM_ON_IO_OUTPUT)?;
+    Ok(())
+}
+
+fn select_page(i2c: &mut BoardI2c, page: u8) -> Result<(), Gc0308Error> {
+    write(i2c, REG_PAGE_SELECT, page)
+}
+
+fn update_bits(
+    i2c: &mut BoardI2c,
+    register: u8,
+    mask: u8,
+    value: u8,
+) -> Result<(), Gc0308Error> {
+    let mut current = [0u8];
+    i2c.write_read(ADDRESS, &[register], &mut current)?;
+    write(i2c, register, (current[0] & !mask) | (value & mask))
+}
+
+fn write(i2c: &mut BoardI2c, register: u8, value: u8) -> Result<(), Gc0308Error> {
+    i2c.write(ADDRESS, &[register, value])?;
+    Ok(())
+}

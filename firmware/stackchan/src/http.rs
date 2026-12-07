@@ -4,8 +4,11 @@
 //! motion/lock functions the serial CLI uses. Transport is plain HTTP on
 //! port 80; the firmware only starts listening once DHCP has an address.
 
+use alloc::boxed::Box;
 use core::convert::Infallible;
 use core::fmt::Write as _;
+use core::future::Future;
+use core::pin::Pin;
 
 use embassy_net::Stack;
 use embassy_time::Instant;
@@ -13,22 +16,67 @@ use esp_println::println;
 use heapless::String;
 use picoserve::extract::{FromRequestParts, Json};
 use picoserve::request::RequestParts;
+use picoserve::response::chunked::{ChunkWriter, ChunkedResponse, Chunks, ChunksWritten};
 use picoserve::response::{ContentBody, ContentHeaders, Response, StatusCode};
-use picoserve::routing::{get, post};
+use picoserve::routing::{get, post, put};
 
+use crate::camera;
 use crate::lock::{self, LockError};
 use crate::motion::{self, Pose};
 use crate::hud;
 
 type Body = String<512>;
 type JsonResponse = Response<ContentHeaders, ContentBody<Body>>;
+type ImageResponse = Response<ContentHeaders, ContentBody<alloc::vec::Vec<u8>>>;
+const MJPEG_BOUNDARY: &str = "frame";
 
 static CONFIG: picoserve::Config = picoserve::Config::const_default().keep_connection_alive();
 
-#[embassy_executor::task(pool_size = 3)]
-pub async fn http_task(stack: Stack<'static>) -> ! {
-    stack.wait_config_up().await;
-    let app = picoserve::Router::new()
+/// Spawns three HTTP listeners sharing port 80. Each listener owns its
+/// sockets and buffers; while one connection is served the others keep
+/// accepting, so a single client cannot close the door on the rest.
+pub fn spawn(spawner: &embassy_executor::Spawner, stack: Stack<'static>) {
+    for _ in 0..6 {
+        let http_buffer = alloc::boxed::Box::leak(
+            alloc::vec![0u8; 2048].into_boxed_slice(),
+        );
+        let tcp_rx = alloc::boxed::Box::leak(
+            alloc::vec![0u8; 2048].into_boxed_slice(),
+        );
+        let tcp_tx = alloc::boxed::Box::leak(
+            alloc::vec![0u8; 2048].into_boxed_slice(),
+        );
+
+        // Boxing the server future keeps its (large, handler-dependent)
+        // type out of the embassy task layout.
+        let server = SendFuture(Box::pin(async move {
+            stack.wait_config_up().await;
+            let app = routes();
+            loop {
+                picoserve::Server::new(&app, &CONFIG, http_buffer)
+                    .listen_and_serve("http", stack, 80, tcp_rx, tcp_tx)
+                    .await;
+            }
+        }));
+        spawner.spawn(http_runner(server).unwrap());
+    }
+}
+
+/// picoserve keeps `Cell`/`NonNull` state in its future. The HTTP server is
+/// only ever polled by the core-0 executor task that owns it, never migrated
+/// or polled concurrently, so asserting `Send` is sound for this usage.
+struct SendFuture(Pin<Box<dyn Future<Output = ()>>>);
+
+// SAFETY: see the type comment; the future is polled from one executor only.
+unsafe impl Send for SendFuture {}
+
+#[embassy_executor::task(pool_size = 6)]
+async fn http_runner(server: SendFuture) {
+    server.0.await;
+}
+
+fn routes() -> picoserve::Router<impl picoserve::routing::PathRouter> {
+    picoserve::Router::new()
         .route("/", get(index))
         .route("/v1/health", get(health))
         .route("/v1/lock", post(acquire_lock).delete(release_lock))
@@ -36,21 +84,58 @@ pub async fn http_task(stack: Stack<'static>) -> ! {
         .route("/v1/motion/look", post(look))
         .route("/v1/motion/spin", post(spin))
         .route("/v1/motion/stop", post(stop))
-        .route("/v1/motion/home", post(home));
-
-    let mut http_buffer = [0u8; 2048];
-    let mut tcp_rx = [0u8; 2048];
-    let mut tcp_tx = [0u8; 2048];
-    loop {
-        picoserve::Server::new(&app, &CONFIG, &mut http_buffer)
-            .listen_and_serve("http", stack, 80, &mut tcp_rx, &mut tcp_tx)
-            .await;
-        println!("http: listener stopped, restarting");
-    }
+        .route("/v1/motion/home", post(home))
+        .route("/v1/camera/snapshot", get(camera_snapshot))
+        .route("/v1/camera/stream", get(camera_stream))
+        .route("/v1/rgb", put(rgb))
 }
 
 async fn index() -> &'static str {
     VIEWER_HTML
+}
+
+async fn camera_snapshot() -> ImageResponse {
+    match camera::latest() {
+        Some((_, jpeg)) => Response::ok(jpeg).with_content_type("image/jpeg"),
+        None => Response::ok(alloc::vec::Vec::new())
+            .with_content_type("image/jpeg")
+            .with_status_code(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
+async fn camera_stream() -> ChunkedResponse<CameraChunks> {
+    ChunkedResponse::new(CameraChunks)
+}
+
+struct CameraChunks;
+
+impl Chunks for CameraChunks {
+    fn content_type(&self) -> &'static str {
+        "multipart/x-mixed-replace; boundary=frame"
+    }
+
+    async fn write_chunks<W: picoserve::io::Write>(
+        self,
+        mut writer: ChunkWriter<W>,
+    ) -> Result<ChunksWritten, W::Error> {
+        let mut last_sequence = 0u32;
+        loop {
+            if let Some((sequence, jpeg)) = camera::latest()
+                && sequence != last_sequence
+            {
+                last_sequence = sequence;
+                write!(
+                    &mut writer,
+                    "--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                    jpeg.len()
+                )
+                .await?;
+                writer.write_chunk(&jpeg).await?;
+                writer.write_chunk(b"\r\n").await?;
+            }
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(50)).await;
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -58,6 +143,13 @@ struct LookRequest {
     yaw_deg: f32,
     pitch_deg: f32,
     speed: Option<u16>,
+}
+
+#[derive(serde::Deserialize)]
+struct RgbRequest {
+    r: u8,
+    g: u8,
+    b: u8,
 }
 
 #[derive(serde::Deserialize)]
@@ -243,6 +335,24 @@ async fn spin(token: LockToken, Json(request): Json<SpinRequest>) -> JsonRespons
             json(StatusCode::OK, body)
         }
         Err(error) => motion_error(error),
+    }
+}
+
+async fn rgb(Json(request): Json<RgbRequest>) -> JsonResponse {
+    match crate::bsp::i2c::set_rgb(request.r, request.g, request.b).await {
+        Ok(()) => {
+            let mut body = Body::new();
+            let _ = write!(
+                &mut body,
+                "{{\"r\":{},\"g\":{},\"b\":{}}}",
+                request.r, request.g, request.b
+            );
+            json(StatusCode::OK, body)
+        }
+        Err(rgb_error) => {
+            println!("http: rgb failed: {rgb_error:?}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "rgb")
+        }
     }
 }
 

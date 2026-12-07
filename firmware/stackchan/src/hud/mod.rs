@@ -18,7 +18,7 @@ use embedded_graphics::prelude::*;
 use embedded_graphics::text::Text;
 use esp_println::println;
 
-use crate::bsp::{BoardI2c, LcdDisplay, battery_mv, battery_percent};
+use crate::bsp::LcdDisplay;
 
 const REFRESH_MS: u64 = 500;
 const BATTERY_EVERY_FRAMES: u32 = 4;
@@ -160,14 +160,12 @@ pub fn set_mic(ok: bool) {
 }
 
 #[embassy_executor::task]
-pub async fn hud_task(mut display: LcdDisplay, mut i2c: BoardI2c) -> ! {
+pub async fn hud_task(mut display: LcdDisplay) -> ! {
     let mut frame = 0u32;
     loop {
         if frame.is_multiple_of(BATTERY_EVERY_FRAMES) {
-            let percent = battery_percent(&mut i2c);
-            let millivolts = battery_mv(&mut i2c).unwrap_or(0);
-            match percent {
-                Ok(percent) => {
+            match crate::bsp::i2c::battery().await {
+                Ok((percent, millivolts)) => {
                     if frame == 0 {
                         println!("pmu: battery {percent}% {millivolts}mV");
                     }

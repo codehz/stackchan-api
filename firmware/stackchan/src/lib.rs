@@ -1,6 +1,9 @@
 #![no_std]
 
+extern crate alloc;
+
 pub mod bsp;
+pub mod camera;
 pub mod hud;
 pub mod http;
 pub mod lock;

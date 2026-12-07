@@ -1,0 +1,274 @@
+//! GC0308 capture, RGB565 → JPEG, and the shared latest-frame slot.
+//!
+//! Capture runs as an embassy task on a slave-mode LCD_CAM receiver with
+//! ping-pong DMA buffers in PSRAM. Each completed frame is converted to
+//! RGB888 and baseline-JPEG encoded; the newest JPEG is published for the
+//! snapshot and MJPEG endpoints.
+
+pub mod gc0308;
+
+mod gc0308_regs;
+
+use core::cell::RefCell;
+use critical_section::Mutex;
+use esp_hal::dma::aligned::DmaAlignedMut;
+use esp_hal::dma::{DmaDescriptor, DmaRxBuf};
+use esp_hal::lcd_cam::cam::{Camera, Config as CamConfig, EofMode};
+use esp_hal::lcd_cam::{ByteOrder, LcdCam};
+use esp_hal::peripherals::{
+    CPU_CTRL, DMA_CH1, FROM_CPU_INTR1, GPIO15, GPIO16, GPIO38, GPIO39, GPIO40, GPIO41, GPIO42,
+    GPIO45, GPIO46, GPIO47, GPIO48, LCD_CAM,
+};
+use esp_hal::system::Stack;
+use esp_hal::time::{Instant, Rate};
+use esp_println::println;
+use jpeg_encoder::{ColorType, Encoder};
+use static_cell::{ConstStaticCell, StaticCell};
+
+use crate::hud;
+
+/// Private stack for the core-1 capture/encode loop.
+static CAMERA_STACK: ConstStaticCell<Stack<{ 32 * 1024 }>> = ConstStaticCell::new(Stack::new());
+
+pub const FRAME_WIDTH: usize = 320;
+pub const FRAME_HEIGHT: usize = 240;
+const FRAME_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT * 2;
+const RGB_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT * 3;
+const JPEG_QUALITY: u8 = 60;
+/// One descriptor covers up to 4092 bytes; 40 covers a 153 600-byte frame.
+const DESCRIPTORS: usize = 40;
+const PIXEL_CLOCK_HZ: u32 = 20_000_000;
+
+pub struct CameraPeripherals {
+    pub lcd_cam: LCD_CAM<'static>,
+    pub dma: DMA_CH1<'static>,
+    pub pclk: GPIO45<'static>,
+    pub href: GPIO38<'static>,
+    pub vsync: GPIO46<'static>,
+    pub d0: GPIO39<'static>,
+    pub d1: GPIO40<'static>,
+    pub d2: GPIO41<'static>,
+    pub d3: GPIO42<'static>,
+    pub d4: GPIO15<'static>,
+    pub d5: GPIO16<'static>,
+    pub d6: GPIO48<'static>,
+    pub d7: GPIO47<'static>,
+}
+
+struct LatestFrame {
+    seq: u32,
+    jpeg: alloc::vec::Vec<u8>,
+}
+
+static LATEST: Mutex<RefCell<Option<LatestFrame>>> = Mutex::new(RefCell::new(None));
+
+/// Latest encoded frame: sequence number and a private copy of the JPEG.
+pub fn latest() -> Option<(u32, alloc::vec::Vec<u8>)> {
+    critical_section::with(|cs| {
+        LATEST
+            .borrow_ref(cs)
+            .as_ref()
+            .map(|frame| (frame.seq, frame.jpeg.clone()))
+    })
+}
+
+fn publish(seq: u32, jpeg: alloc::vec::Vec<u8>) -> Option<alloc::vec::Vec<u8>> {
+    critical_section::with(|cs| {
+        let previous = LATEST
+            .borrow_ref_mut(cs)
+            .replace(LatestFrame { seq, jpeg });
+        previous.map(|frame| frame.jpeg)
+    })
+}
+
+#[repr(align(64))]
+struct Descriptors([DmaDescriptor; DESCRIPTORS]);
+
+/// Starts the capture/encode loop on the second core so JPEG encoding
+/// cannot stall the Wi-Fi and HTTP tasks on core 0.
+pub fn start(peripherals: CameraPeripherals, cpu_control: CPU_CTRL<'static>, int1: FROM_CPU_INTR1<'static>) {
+    esp_rtos::start_second_core(
+        cpu_control,
+        int1,
+        CAMERA_STACK.take(),
+        move || capture_thread(peripherals),
+    );
+}
+
+fn capture_thread(peripherals: CameraPeripherals) -> ! {
+    let config = CamConfig::default()
+        .with_frequency(Rate::from_hz(PIXEL_CLOCK_HZ))
+        .with_byte_order(ByteOrder::default())
+        .with_eof_mode(EofMode::VsyncSignal);
+
+    let lcd_cam = LcdCam::new(peripherals.lcd_cam);
+    let camera = match Camera::new(lcd_cam.cam, peripherals.dma, config) {
+        Ok(camera) => camera
+            .with_pixel_clock(peripherals.pclk)
+            .with_h_enable(peripherals.href)
+            .with_vsync(peripherals.vsync)
+            .with_data0(peripherals.d0)
+            .with_data1(peripherals.d1)
+            .with_data2(peripherals.d2)
+            .with_data3(peripherals.d3)
+            .with_data4(peripherals.d4)
+            .with_data5(peripherals.d5)
+            .with_data6(peripherals.d6)
+            .with_data7(peripherals.d7),
+        Err(error) => {
+            println!("camera: LCD_CAM config rejected: {error:?}");
+            hud::set_camera(false);
+            park()
+        }
+    };
+
+    let (buffer_a, buffer_b) = match (make_buffer(0), make_buffer(1)) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => {
+            println!("camera: DMA buffer allocation failed");
+            hud::set_camera(false);
+            park()
+        }
+    };
+
+    let mut camera = camera;
+    let mut slot_a = Some(buffer_a);
+    let mut slot_b = Some(buffer_b);
+    let mut active = 0usize;
+
+    let mut rgb = alloc::vec![0u8; RGB_BYTES];
+    let mut jpeg = alloc::vec::Vec::with_capacity(64 * 1024);
+    let mut seq = 0u32;
+
+    loop {
+        let buffer = if active == 0 {
+            slot_a.take()
+        } else {
+            slot_b.take()
+        };
+        let Some(buffer) = buffer else {
+            continue;
+        };
+
+        let transfer = match camera.receive(buffer) {
+            Ok(transfer) => transfer,
+            Err((error, returned_camera, buffer)) => {
+                println!("camera: receive setup failed: {error:?}");
+                camera = returned_camera;
+                if active == 0 {
+                    slot_a = Some(buffer);
+                } else {
+                    slot_b = Some(buffer);
+                }
+                continue;
+            }
+        };
+
+        // Blocking wait: this runs on the second core; core 0 keeps
+        // servicing Wi-Fi, HTTP and motion.
+        let (result, returned_camera, completed) = transfer.wait();
+        camera = returned_camera;
+        if let Err(error) = result {
+            println!("camera: DMA error: {error:?}");
+            hud::set_camera(false);
+            if active == 0 {
+                slot_a = Some(completed);
+            } else {
+                slot_b = Some(completed);
+            }
+            continue;
+        }
+
+        let started = Instant::now();
+        rgb565_to_rgb888(completed.as_slice(), &mut rgb);
+        jpeg.clear();
+        match Encoder::new(&mut jpeg, JPEG_QUALITY).encode(
+            &rgb,
+            FRAME_WIDTH as u16,
+            FRAME_HEIGHT as u16,
+            ColorType::Rgb,
+        ) {
+            Ok(()) => {
+                seq = seq.wrapping_add(1);
+                let encoded_len = jpeg.len();
+                if let Some(reused) = publish(seq, core::mem::take(&mut jpeg)) {
+                    jpeg = reused;
+                }
+                hud::set_camera(true);
+                if seq == 1 || seq.is_multiple_of(30) {
+                    println!(
+                        "camera: seq={seq} jpeg={encoded_len}B encode={}us",
+                        started.elapsed().as_micros()
+                    );
+                }
+            }
+            Err(error) => {
+                println!("camera: JPEG encode failed: {error:?}");
+                hud::set_camera(false);
+            }
+        }
+
+        if active == 0 {
+            slot_a = Some(completed);
+        } else {
+            slot_b = Some(completed);
+        }
+        active ^= 1;
+    }
+}
+
+fn park() -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn make_buffer(index: usize) -> Result<DmaRxBuf, ()> {
+    static DESC_A: StaticCell<Descriptors> = StaticCell::new();
+    static DESC_B: StaticCell<Descriptors> = StaticCell::new();
+
+    let descriptors = if index == 0 {
+        DESC_A.init(Descriptors(
+            [const { DmaDescriptor::EMPTY }; DESCRIPTORS],
+        ))
+    } else {
+        DESC_B.init(Descriptors(
+            [const { DmaDescriptor::EMPTY }; DESCRIPTORS],
+        ))
+    };
+
+    let descriptors = unsafe { DmaAlignedMut::new_unchecked(&mut descriptors.0[..]) };
+    let buffer = unsafe { DmaAlignedMut::new_unchecked(leak_frame()) };
+    DmaRxBuf::new(descriptors, buffer).map_err(|_| ())
+}
+
+fn leak_frame() -> &'static mut [u8] {
+    use core::alloc::Layout;
+
+    let layout = Layout::from_size_align(FRAME_BYTES, 64).expect("valid frame layout");
+    // SAFETY: `alloc_zeroed` returns a unique allocation, leaked for the
+    // lifetime of the firmware so the DMA engine keeps a stable address.
+    let pointer = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    if pointer.is_null() {
+        panic!("camera frame allocation failed");
+    }
+    // SAFETY: non-null, page-aligned, and FRAME_BYTES long.
+    unsafe { core::slice::from_raw_parts_mut(pointer, FRAME_BYTES) }
+}
+
+fn rgb565_to_rgb888(source: &[u8], destination: &mut [u8]) {
+    for (pixel, output) in source
+        .chunks_exact(2)
+        .zip(destination.chunks_exact_mut(3))
+        .take(FRAME_WIDTH * FRAME_HEIGHT)
+    {
+        // The LCD_CAM byte order default emits RGB565 high byte first.
+        let value = u16::from_be_bytes([pixel[0], pixel[1]]);
+        let r = ((value >> 11) & 0x1F) as u8;
+        let g = ((value >> 5) & 0x3F) as u8;
+        let b = (value & 0x1F) as u8;
+        output[0] = (r << 3) | (r >> 2);
+        output[1] = (g << 2) | (g >> 4);
+        output[2] = (b << 3) | (b >> 2);
+    }
+}
