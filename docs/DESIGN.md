@@ -1,38 +1,45 @@
 # Stack-chan 远程摄像头设计
 
-状态：v1 设计已拍板，尚未实现。本文是实现合同，不是工作日志。
+状态：v2 拓扑已拍板，尚未实现。本文是实现合同，不是工作日志。
 
-仓库现状：`firmware/stackchan` 是 ESP32-S3 `esp-hal` `no_std` 心跳，没有网络、摄像头、舵机。本设计从该工程长出来，替换掉心跳行为。
+v1（设备上的 HTTP/MJPEG/WebSocket）作废。固件当前仍是那套实现；落地本合同时删除 `picoserve`、`http.rs` 和内置查看器，不双栈。
 
 ---
 
 ## 1. 目标
 
-把官方 **M5Stack CoreS3 + StackChan 底座（SKU K151）** 做成局域网内可远程看、可远程转头、可对讲的设备。控制面是固件上的 HTTP/WebSocket；浏览器打开固件内置页即可操作。以后若做机内脚本，只复用同一套 handler，不另搞一套命令。
+把官方 **M5Stack CoreS3 + StackChan 底座（SKU K151）** 做成局域网内可远程看、可远程转头、可对讲的设备。
 
-成功标准（v1 在受信局域网、一个人操作时）：
+设备只跟 **一台 Linux/桌面中继** 说话：TCP 控制 + UDP 媒体（过期即丢）。中继再提供 Web（WebRTC）和 CLI。浏览器、curl、未来专用客户端都打中继，不直连设备。
 
-- 串口配好 Wi-Fi 后，手机/电脑能打开查看器，看到约 320×240 的持续画面，并能拉一张 JPEG。
+成功标准（v2，受信局域网、一个人操作时）：
+
+- 串口配好 Wi-Fi 后，中继能解析 `stackchan.local`（或 `--device`）并维持一条 TCP。
+- 电脑或手机打开中继页，看到约 320×240 的持续画面，并能拉一张 JPEG 快照。
 - 能绝对转头（偏航约 ±128°、俯仰 5°–85°），能按住让偏航连续转，松手或断线后头停。
-- 能听到现场声；按住说话能从喇叭出声；松手后不再下行。
+- 能听到现场声。在 **localhost 或 HTTPS** 下按住说话能从喇叭出声；纯 HTTP 局域网页可以看/转头，对讲会被浏览器拒绝（见 §13）。
 - 本机屏显示 IP / 姿态 / 电量，串口也能看到同一信息。
 - 第二路浏览器能看画面，也能转头或对讲；并发后写覆盖。
+- 设备↔中继的 JPEG/PCM 在 UDP 不可写或分片不齐时丢帧，不因 TCP 重传把画面卡死。
 
 ---
 
-## 2. 非目标（v1）
+## 2. 非目标（v2）
 
 | 不做 | 原因 |
 |---|---|
-| 外网 / NAT / 云中继 / TLS | 拓扑已定为受信局域网 |
+| 设备上的 HTTP / MJPEG / WebSocket | 无法打断在途 TCP，丢帧不可控；WebRTC 不适合 `no_std` |
+| 外网 / NAT / 云中继 / STUN / TURN | 拓扑仍是受信局域网；ICE 只用 host candidate |
+| 默认 TLS | Web 是调试入口；mkcert/caddy 写 README。未来专用客户端绕开 HTTPS |
 | 鉴权、配网 AP、captive portal | 串口写 NVS；能进该 Wi-Fi 即有权限 |
+| 多中继/多客户端直连设备 | 设备只伺候当前那条 TCP；扇出在中继 |
 | 远程/完善的 home 标定 UI | 用官方默认零点；标定推迟 |
-| microSD 录像、OTA | 未选入 v1 |
+| microSD 录像、OTA | 未选入 |
 | 表情脸、工厂固件兼容、M5 Stackchan App | 替换工厂固件，不是插件 |
-| 机内脚本 VM / 语言 | 只锁 ABI |
-| 全双工对讲、WebRTC、H.264 | S3 无好用硬件视频编码；WebRTC 与当前 `no_std` 栈不合 |
+| 机内脚本 VM / 语言 | 只锁 handler |
+| 设备侧 H.264/Opus/WebRTC | 设备只出 JPEG + PCM16 |
 
-相关但不同的工程：[stackchan-kai](https://github.com/andymai/stackchan-kai) 同硬件、同 embassy 路线，产品是桌宠/表情 + 可选语音 sidecar，不是本仓库的远程摄像头合同。可参考 BSP 与驱动，不 vendoring 其产品层，也不依赖其 HTTP 形态。
+相关但不同的工程：[stackchan-kai](https://github.com/andymai/stackchan-kai) 同硬件、同 embassy 路线，产品是桌宠/表情 + 可选语音 sidecar。可参考 BSP 与驱动，不 vendoring 其产品层。
 
 ---
 
@@ -40,27 +47,34 @@
 
 | 项 | 选择 |
 |---|---|
-| 拓扑 | 设备即服务器，STA 进家里 Wi-Fi |
-| 硬件 | 官方 CoreS3 + StackChan 双轴底座 |
-| 客户端 | 同一套 HTTP API + 固件内置一页查看器 |
-| 画面 | MJPEG 流 + JPEG 快照 |
+| 拓扑 | 设备 STA；**中继主动连设备**；设备不对外提供浏览器协议 |
+| 设备媒体 | UDP JPEG 分片 + UDP PCM16；发送阻塞或缺片 → 丢 |
+| 设备控制 | TCP 3232，u32 LE 长度 + JSON |
+| 设备媒体口 | UDP 3232（与 TCP 同号） |
+| 对端 | 同时只一条 TCP；新连接踢旧连接；断开则 `stop` + 关 PTT |
+| 中继 | `host/` Rust：webrtc-rs + VP8(libvpx) + Opus(libopus) + axum |
+| 中继 HTTP | `0.0.0.0:8080`，`/v1/...` 形状沿用 v1 JSON |
+| 画面（浏览器） | WebRTC VP8；快照仍是 JPEG（中继缓存最近完整帧） |
+| 音频（浏览器） | WebRTC Opus 双向；PTT 才把下行 PCM 送给设备 |
+| ICE | host only，一次 SDP，不 trickle，无 STUN/TURN |
+| 发现 | 默认 `stackchan.local`，`--device` 覆盖；走 OS 解析器 |
+| CLI | 同一二进制子命令，打中继 HTTP，不直连设备 |
 | 运动 | `look` 为姿态权威；另有偏航 `spin`；俯仰只走姿态并夹紧 |
 | 配网 | USB 串口 → NVS，无 AP |
 | 鉴权 | 无。威胁模型 = 受信局域网 |
-| 并发 | 多路可看可转；后写覆盖，无控制锁 |
+| 并发 | 中继侧多路可看可转；后写覆盖，无控制锁 |
 | 本机屏 | 状态 HUD，不预览摄像头、不画脸 |
-| 脚本 | v1 不跑；handler 即未来 ABI |
-| 额外 | `/health`、半双工对讲、底座 RGB |
-| 音频 | 16 kHz mono PCM16 WebSocket；默认上行听，PTT 才下行 |
-| 运行时 | embassy + esp-hal + esp-wifi，从 `firmware/stackchan` 长出 |
+| 脚本 | 不跑 VM；固件 handler 不变；主机脚本 = 中继 HTTP 客户端 |
+| 运行时 | 固件 embassy + esp-hal + esp-radio；中继 tokio |
 
 实现时自行敲定、不另开设计讨论的默认：
 
-- 资源前缀 `/v1/`。
-- mDNS：`stackchan.local`，服务 `_stackchan._tcp`（串口配网没有发现页，需要它）。
+- 中继资源前缀 `/v1/`。
+- mDNS：`stackchan.local`，`_stackchan._tcp` SRV 端口 **3232**；TXT `udp=3232`。
 - 角度 API 用浮点度，固件内部再换成官方 0.1° 单位。
-- HTTP 是脚本 ABI；查看器除音频外也走 HTTP。音频单独 WS。
 - RGB、运动、PTT 互不互斥；并发后写覆盖。
+- 协议 crate：`crates/stackchan-proto`，`no_std` + `serde`，固件与 host 共用。
+- 固件 `rust-toolchain.toml` 仍只在 `firmware/stackchan/`；host 用稳定/本机工具链，不进 esp workspace。
 
 ---
 
@@ -93,106 +107,110 @@
 
 ```mermaid
 flowchart LR
-  subgraph client [LAN 客户端]
-    Browser[查看器或 curl]
+  subgraph clients [LAN 客户端]
+    Browser[浏览器 WebRTC]
+    Cli[stackchan-host CLI]
   end
 
-  subgraph fw [固件 embassy 任务]
-    Http[HTTP /v1]
-    Ws[WS 音频]
+  subgraph host [中继 host/]
+    Http[axum /v1]
+    Rtc[webrtc-rs VP8/Opus]
+    Bridge[TCP JSON + UDP 媒体]
+  end
+
+  subgraph fw [固件 embassy]
+    Ctrl[TCP :3232]
+    Media[UDP :3232]
     Handlers[命令 handler]
-    Cam[摄像头 JPEG]
+    Cam[JPEG]
     Motion[舵机 SCS]
-    Audio[I2S 麦/喇叭]
+    Audio[I2S PCM]
     Hud[LCD HUD]
-    Cli[串口 CLI]
-    Net[esp-wifi STA]
+    Serial[串口 CLI]
+    Net[esp-radio STA]
   end
 
-  Browser -->|MJPEG 快照 look spin health RGB 静态页| Http
-  Browser -->|PCM16 + PTT 文本帧| Ws
-  Http --> Handlers
-  Ws --> Handlers
-  Handlers --> Cam
+  Browser -->|SDP 与 /v1 控制| Http
+  Browser -->|RTP| Rtc
+  Cli --> Http
+  Http --> Bridge
+  Rtc --> Bridge
+  Bridge -->|TCP| Ctrl
+  Bridge -->|UDP JPEG/PCM| Media
+  Ctrl --> Handlers
+  Media --> Audio
+  Cam --> Media
   Handlers --> Motion
   Handlers --> Audio
-  Cli --> Net
-  Net --> Http
-  Net --> Ws
+  Serial --> Net
+  Net --> Ctrl
+  Net --> Media
   Motion --> Hud
   Net --> Hud
 ```
 
-模块边界（建议 crate/文件切分，实现时可同 crate 分模块）：
+模块边界：
 
 | 模块 | 职责 | 不做什么 |
 |---|---|---|
 | `bsp` | CoreS3 电源、PY32、LCD、GC0308、SCS、I2S、INA226 | 协议 |
-| `motion` | 零点、夹角、位置/PWM 模式切换、`look`/`spin`/`stop`/`home` | HTTP |
-| `camera` | 采集 + JPEG；单帧与 MJPEG 边界 | 网络写套接字细节以外的策略 |
-| `audio` | 16 kHz PCM 环；PTT 门 | 编解码（v1 无 Opus） |
-| `api` | HTTP + WS + 静态查看器；把请求变成 handler 调用 | 驱动 |
+| `motion` | 零点、夹角、位置/PWM 模式切换、`look`/`spin`/`stop`/`home` | 网络 |
+| `camera` | 采集 + JPEG；发布最新完整帧 | 套接字 |
+| `audio` | 16 kHz PCM 环；PTT 门 | 编解码 |
+| `link` | TCP 控制 + UDP 媒体；把帧打成 `stackchan-proto` | 驱动、HTTP |
 | `provision` | 串口行协议、NVS Wi-Fi | 配网 UI |
-| `hud` | 只读渲染上述状态 | 输入（触摸不做 v1 控制） |
+| `hud` | 只读渲染上述状态 | 输入 |
+| `stackchan-proto` | 帧头、JSON schema、端口常量 | I/O |
+| `host` | 连设备、转码、WebRTC、HTTP、CLI | 固件 HAL |
 
-未来机内脚本：新模块调用 `motion`/`camera`/`audio` 的 **同一函数**，禁止 HTTP 自环。
+未来机内脚本：新模块调用 `motion`/`camera`/`audio` 的 **同一函数**，禁止经 TCP 自环。
 
-双核：建议核 0 跑 embassy 网络 + HTTP/WS；核 1 跑摄像头 DMA/JPEG 与舵机时序。I2S 与 Wi-Fi 共存是已知风险，见 §13。
+双核：核 0 跑 embassy 网络 + link；核 1 跑摄像头 DMA/JPEG 与舵机时序。I2S 与 Wi-Fi 共存是已知风险，见 §16。
+
+中继进程模型：一个 `stackchan-host serve` 对一台设备。多浏览器 = 多条 PeerConnection，**只编码一次** VP8/Opus，扇出 RTP。
 
 ---
 
-## 6. 协议
+## 6. 设备协议（私有 hop）
 
-基址：`http://<ip>/` 或 `http://stackchan.local/`。无 TLS、无 token。
+仅中继说这套协议。无 TLS、无 token。端口：TCP **3232**、UDP **3232**。
 
-### 6.1 查看器
+### 6.1 连接
 
-`GET /` → `text/html` 单页（可内联 JS/CSS）。页内：
+1. 中继 TCP 连到设备 `:3232`。已有会话则固件关掉旧的（`stop` + 关 PTT），再接受新的。
+2. 中继立刻发 `hello`（见下），带自己的 UDP 端口。
+3. 固件把媒体发到 **该 TCP 对端 IP + hello 里的 UDP 端口**；只认这个目的地。
+4. TCP 断开、Wi-Fi 掉线、或 10 s 收不到任何 TCP 帧：`stop`、关 PTT、停 UDP 发送。
+5. 未 `hello` 成功前不发媒体。
 
-- `<img>` 指向 `/v1/camera/stream`
-- 虚拟摇杆 / 滑条：`look` 或按住偏航 `spin`，松开 `stop`
-- PTT 按钮：开音频 WS，文本帧开关 PTT，二进制帧下发 PCM（浏览器只在 HTTPS 或 localhost 页面允许麦克风；纯 HTTP 页面会提示不可用）
-- 显示 health：姿态、电量、IP
-- RGB 色块
+TCP 帧：`u32` little-endian 长度 + UTF-8 JSON，长度不含这 4 字节。单帧上限 **1024** 字节。请求必须有 `id`（u32）和 `cmd`。响应回同一 `id`。
 
-### 6.2 HTTP 资源
+### 6.2 命令
 
-角度单位：度，浮点。速度：整数 −1000…1000，与官方 `rotateX` 同刻度。
-
-| 方法 | 路径 | 语义 |
+| `cmd` | 字段 | 语义 |
 |---|---|---|
-| GET | `/v1/health` | 见下 |
-| GET | `/v1/camera/snapshot` | `image/jpeg` 一帧 |
-| GET | `/v1/camera/stream` | `multipart/x-mixed-replace` MJPEG |
-| POST | `/v1/motion/look` | 绝对姿态 |
-| POST | `/v1/motion/spin` | 偏航连续转；俯仰不变 |
-| POST | `/v1/motion/stop` | 停转、切回位置模式并保持当前角 |
-| POST | `/v1/motion/home` | `look(0, 45)` 量级的默认正面（俯仰 45°） |
-| PUT | `/v1/rgb` | 12 灯同色填充 |
+| `hello` | `udp_port` | 登记媒体回程；回复 `health` 体 |
+| `health` | （无） | 同下 JSON |
+| `look` | `yaw_deg`, `pitch_deg`, `speed?` | 绝对姿态 |
+| `spin` | `yaw_vel` | 偏航连续转 |
+| `stop` | （无） | 停转 |
+| `home` | （无） | `look(0, 45)` |
+| `rgb` | `r`, `g`, `b` | 12 灯同色 |
+| `ptt` | `on` | 开/关下行喇叭；开时静音上行 |
 
-`POST /v1/motion/look`
+`look` 缺省 `speed` = 500。`yaw_deg` 夹到 [−128, 128]，`pitch_deg` 夹到 [5, 85]。超出仍 `ok: true`，响应带夹紧后的 `pose`。
 
-```json
-{ "yaw_deg": 0.0, "pitch_deg": 45.0, "speed": 500 }
-```
+`yaw_vel == 0` 等价 `stop` 的偏航部分。非零 `spin` 须在 10 s 内再次 `spin` 续期，否则固件看门狗 `stop`。
 
-缺省 `speed` = 500。`yaw_deg` 夹到 [−128, 128]，`pitch_deg` 夹到 [5, 85]。超出范围仍 200，响应里带实际夹紧值，不 400（手柄容易打满）。
-
-`POST /v1/motion/spin`
+成功：
 
 ```json
-{ "yaw_vel": -800 }
+{ "id": 1, "ok": true, "pose": { "yaw_deg": 0.0, "pitch_deg": 45.0, "spinning": false } }
 ```
 
-`yaw_vel == 0` 等价 `stop` 的偏航部分。调用 `spin` 会把偏航切到 PWM 模式；之后任意 `look`/`home`/`stop` 必须切回位置模式。非零 `spin` 需在 10 s 内重复发送续期，否则固件看门狗自动 `stop`（客户端崩溃不再让头一直转）。
+失败：`{ "id": 1, "ok": false, "error": "servo" }`（摄像头未就绪等用 `"camera"` / `"busy"`）。
 
-`PUT /v1/rgb`
-
-```json
-{ "r": 0, "g": 32, "b": 0 }
-```
-
-`GET /v1/health` 示例：
+`health` 示例（`hello` 的成功体也是它，外加 `ok`/`id`）：
 
 ```json
 {
@@ -205,37 +223,140 @@ flowchart LR
 }
 ```
 
-错误：摄像头未就绪 → `503`。JSON 用 UTF-8。
+固件在会话存活期间 **1 Hz** 推一条无 `id` 的 `{ "ev": "health", ... }`，字段与上相同。中继用它刷新 `/v1/health`，不必轮询设备。
 
-写接口（motion/rgb）`Content-Type: application/json`。
+### 6.3 UDP 媒体
 
-### 6.3 无控制锁
+每个 UDP 数据报：
 
-不做持有者 / TTL / 心跳。LAN 上串流已经主导延迟，再套一层锁只会多 round-trip，挡不住同时操作，也换不来互斥。运动与 PTT **后写覆盖**。客户端崩溃后若仍在 `spin`，头会在 10 s 续期超时后由看门狗 `stop`，Wi-Fi 断开也会 `stop`。
+| 偏移 | 类型 | 含义 |
+|---|---|---|
+| 0 | 4 bytes | ASCII `SCN1` |
+| 4 | u8 | `1` JPEG，`2` PCM 上行（麦→中继），`3` PCM 下行（中继→喇叭） |
+| 5 | u8 | flags，v2 必须 0 |
+| 6 | u16 LE | 该类型的序号 |
+| 8 | u16 LE | 分片下标，从 0 |
+| 10 | u16 LE | 分片总数，≥1 |
+| 12 | bytes | 负载，≤1200 |
 
-### 6.4 音频 WebSocket
+PCM：16 kHz mono PCM16 LE，**恰好 640 字节 / 20 ms**，`frag_idx=0`，`frag_cnt=1`，禁止分片。
 
-`GET /v1/audio/ws` 升级。子协议无。
+JPEG：一帧一个 `seq`，按 1200 字节切开。中继按 `seq` 拼；缺任意片或乱序超时（建议 100 ms）→ **丢整帧**。新 `seq` 到达则丢弃未完成的旧帧。
 
-- **二进制帧**：原始 PCM16 LE，mono，16000 Hz，建议 20 ms 一包（640 字节）。
-- **文本帧**：JSON。
+发送规则：
 
-```json
-{ "type": "ptt", "on": true }
-```
+- 固件：UDP 发送不可立即完成 → 丢这一帧（JPEG 整帧或这一包 PCM），不准排队。
+- 中继→设备的 PCM 下行同样：不可写就丢。
+- JPEG `seq` 与 PCM `seq` 独立，都允许回绕。
 
-规则：
+### 6.4 无控制锁
 
-- 连接即可收上行（现场→浏览器）。
-- `ptt on`：开始把浏览器二进制帧写到喇叭；上行可继续（半双工：PTT 期间 **静音上行**，减轻回授）。
-- `ptt off`、断 WS：立即停下行。
-- 多条 WS：上行可扇出到所有连接（尽力）；下行接受当前 `ptt on` 连接的 PCM（并发后写覆盖）。
-
-查看器：用 Web Audio 播放上行；PTT 时 `getUserMedia` → 重采样 16 kHz。
+不做持有者 / TTL / 心跳锁。运动与 PTT **后写覆盖**。中继崩溃靠 TCP 断开停头；`spin` 另有 10 s 看门狗。
 
 ---
 
-## 7. 串口配网
+## 7. 中继 HTTP、WebRTC、CLI
+
+基址：`http://<中继>:8080/`。无 TLS、无 token。绑定 `0.0.0.0:8080`。
+
+### 7.1 查看器
+
+`GET /` → `text/html` 单页。页内：
+
+- `<video>` 走 WebRTC（见 §7.3）
+- 虚拟摇杆 / 滑条：`look` 或按住偏航 `spin`，松开 `stop`
+- PTT：`getUserMedia` 接到 PeerConnection 音频发送；非 secure context 时按钮禁用并提示
+- 显示 health：姿态、电量、设备 IP、中继统计
+- RGB 色块
+
+Web 是默认调试入口，不是长期产品壳。未来专用客户端打同一套 `/v1`（或后加的本机 socket），不经浏览器。
+
+### 7.2 HTTP 资源
+
+角度单位：度，浮点。速度：整数 −1000…1000。
+
+| 方法 | 路径 | 语义 |
+|---|---|---|
+| GET | `/v1/health` | 设备最近一次 health + 中继字段 |
+| GET | `/v1/camera/snapshot` | `image/jpeg`，中继持有的最近完整 JPEG |
+| POST | `/v1/motion/look` | 原样转发 `look` |
+| POST | `/v1/motion/spin` | 原样转发 `spin` |
+| POST | `/v1/motion/stop` | 原样转发 `stop` |
+| POST | `/v1/motion/home` | 原样转发 `home` |
+| PUT | `/v1/rgb` | 原样转发 `rgb` |
+| POST | `/v1/audio/ptt` | `{ "on": true }` → 设备 `ptt`；关时丢弃下行音频 |
+| POST | `/v1/webrtc/offer` | 见 §7.3 |
+
+不再提供 `/v1/camera/stream` MJPEG 和 `/v1/audio/ws`。
+
+`POST /v1/motion/look`
+
+```json
+{ "yaw_deg": 0.0, "pitch_deg": 45.0, "speed": 500 }
+```
+
+`GET /v1/health` 在设备字段之外增加：
+
+```json
+{
+  "relay": {
+    "device": "192.168.1.40:3232",
+    "udp_rx_fps": 8.0,
+    "webrtc_peers": 1
+  }
+}
+```
+
+设备不可达：`503`，body `{ "error": "device" }`。写接口 `Content-Type: application/json`。
+
+中继对 `spin`：若所有浏览器/CLI 超过 2 s 不再续期，中继先发 `stop`（设备 10 s 看门狗仍是底线）。浏览器页关闭应 `stop` + `ptt off`。
+
+### 7.3 WebRTC
+
+- 库：[`webrtc`](https://github.com/webrtc-rs/webrtc)（纯 Rust）。
+- 视频：JPEG → VP8（libvpx），QVGA，设备出帧节奏（约 5–12 fps），不插帧。
+- 音频：PCM16 16 kHz ↔ Opus（libopus），20 ms。
+- ICE：只放 host 候选。一次 offer/answer，不 trickle。
+- 编码：全局一条视频轨、一条上行音频轨；每个浏览器一个 `PeerConnection`，共享同一 `TrackLocal`。
+- 下行（浏览器→喇叭）：仅当该连接（或 CLI）处于 `ptt on` 时解码 Opus 并 UDP 发给设备。多个 PTT：后写覆盖。
+- 回授：设备在 PTT 期间静音上行（已有行为）；中继不必再做 AEC。
+
+`POST /v1/webrtc/offer`
+
+```json
+{ "sdp": "v=0...", "type": "offer" }
+```
+
+响应 `{ "sdp": "...", "type": "answer" }`。失败 503/400。
+
+浏览器 PTT：`POST /v1/audio/ptt` 与开关发送轨一起做。松手两条都关。
+
+### 7.4 CLI
+
+同一二进制：
+
+```
+stackchan-host serve [--device stackchan.local] [--bind 0.0.0.0:8080]
+stackchan-host health [--url http://127.0.0.1:8080]
+stackchan-host look <yaw> <pitch> [speed]
+stackchan-host spin <yaw_vel>
+stackchan-host stop
+stackchan-host home
+stackchan-host rgb <r> <g> <b>
+stackchan-host snapshot [-o file.jpg]
+```
+
+`serve` 必须在跑，CLI 子命令只打 `--url`，禁止再开一条设备 TCP（会把 daemon 踢掉）。
+
+发现：`--device` 默认 `stackchan.local`，用 OS 解析器（Linux 需 Avahi/`nss-mdns`；macOS 自带；Windows 无 Bonjour 时用 IP）。
+
+### 7.5 原生依赖
+
+host 链接 **libvpx** 与 **libopus**。CachyOS：`libvpx opus`。README 写包名。不引入 GStreamer。
+
+---
+
+## 8. 串口配网
 
 USB-Serial-JTAG 行协议，回车结束，无密码。与 `esp-println` 日志可以共用口：命令以非日志前缀解析，建议提示符 `>`。
 
@@ -248,15 +369,15 @@ reboot
 
 - `wifi set` 写入 NVS 后 **不自动连**，打印 `saved; reboot to apply`（避免半配置状态）。
 - 固件私有记录格式（magic、长度、CRC-32）占用 `nvs` 分区首个扇区；不兼容 ESP-IDF NVS 格式，不读写工厂键。
-- 启动：有凭据则 STA；失败则每 10 s 重试，HUD 显示 `wifi: retry`，HTTP 要等有 IP 才听。
+- 启动：有凭据则 STA；失败则每 10 s 重试，HUD 显示 `wifi: retry`，TCP/UDP 要等有 IP 才听。
 - SSID/密码长度按 IEEE：SSID ≤ 32，密码 8–63。
 - 无 `wifi set` 时设备不发 AP。
 
-串口同时周期性打印 `ip=... yaw=... pitch=...`（1 Hz 足够），与 HUD 同源。
+串口同时周期性打印 `ip=... yaw=... pitch=...`（1 Hz 足够），与 HUD 同源。本地 `look`/`spin`/`stop`/`home`/`pose` 仍走串口，不经中继。
 
 ---
 
-## 8. 运动状态机
+## 9. 运动状态机
 
 ```mermaid
 stateDiagram-v2
@@ -264,7 +385,7 @@ stateDiagram-v2
   Position --> Position: look / home
   Position --> Spin: spin vel≠0
   Spin --> Spin: spin vel≠0（10 s 内续期）
-  Spin --> Position: stop / look / home / Wi-Fi 断开 / 续期超时
+  Spin --> Position: stop / look / home / TCP 断开 / Wi-Fi 断开 / 续期超时
 ```
 
 不变量：
@@ -272,30 +393,29 @@ stateDiagram-v2
 - 俯仰永远位置模式，永远夹在 5°–85°。
 - `spin` 只改偏航。
 - 非零 `spin` 10 s 无续期：看门狗 `stop`。
-- Wi-Fi 断开：走 `stop`。
+- Wi-Fi 断开或控制 TCP 断开：走 `stop`。
 - `stop`：偏航 PWM=0 并切回位置，目标角 = 当前读数；读失败先重新使能 PY32 VM EN 重试一次，仍失败返回错误（不再静默保持旧角）。
 - 舵机总线 Uart/Timeout：重新断言 PY32 VM EN；若舵机确实掉电，重建 response level、位置模式与扭矩，然后重试原命令一次。
-- 每次 `look`/`spin`/`stop` 都读回一次确认总线存活；总线已死则 500，而不是假 200。
-- 堵转：v1 不做官方那套电流检测；靠俯仰夹紧。文档警告手扳电机。
+- 每次 `look`/`spin`/`stop` 都读回一次确认总线存活；总线已死则 `ok: false`，而不是假成功。
+- 堵转：不做官方那套电流检测；靠俯仰夹紧。文档警告手扳电机。
 
 `home`：`look(0, 45)`，不是重写零点。
 
 ---
 
-## 9. 摄像头
+## 10. 摄像头
 
-- 工作分辨率 **320×240**。640×480 不做 v1。
-- 帧缓冲在 PSRAM，双缓冲。
-- 快照：最新完整 JPEG，`Content-Length` 已知。
-- MJPEG：每帧独立 JPEG，目标 **5–12 fps**，有网或 JPEG 跟不上就降帧，不排队堆内存。
-- 多路 stream：共享同一编码结果（一帧多播到各连接），不要每连接各采一次。
-- LCD **不**接摄像头预览，避免和 MJPEG 抢缓冲。
+- 工作分辨率 **320×240**。640×480 不做。
+- 帧缓冲在 PSRAM，双缓冲。核 1 采集 + JPEG。
+- 发布最新完整 JPEG 到共享槽；`link` 只取 latest，自己分片。慢网络不得在固件里排队多帧。
+- 目标 **5–12 fps**，JPEG 跟不上就降帧。
+- LCD **不**接摄像头预览。
 
-JPEG 来源（实现选一，对外不变）：传感器 JPEG，或 RGB565/YUV → 软件 JPEG。选能稳定出基线 JPEG、CPU 能同时撑住 WS 音频的那条。
+JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 
 ---
 
-## 10. HUD
+## 11. HUD
 
 320×240 文本/色块，约 2 Hz 刷新：
 
@@ -303,102 +423,114 @@ JPEG 来源（实现选一，对外不变）：传感器 JPEG，或 RGB565/YUV �
 - 第 2 行：SSID / RSSI 或 `wifi: retry`
 - 第 3 行：`yaw / pitch` + `SPIN` 标记
 - 第 4 行：电量 mV 或 `%`（AXP 能读则读）
-- 第 5 行：`cam ok|fail` `mic ok|fail`
+- 第 5 行：`cam ok|fail` `mic ok|fail`；有控制 TCP 时加 `link`
 
 无触摸手势。不显示远程画面。
 
 ---
 
-## 11. 未来脚本 ABI
+## 12. 脚本 ABI
 
-v1 不解释任何脚本。允许的命令名（稳定）：
+不解释任何脚本。稳定命令名：
 
 `health` `snapshot` `look` `spin` `stop` `home` `rgb` `ptt`
 
-机内脚本（若做）：
-
-- 调用与 `api` 相同的 Rust 函数（**禁止**再发明一套角度单位）。
-- 不把 JS/Lua 运行时写进本设计。
-- 主机脚本：就是 HTTP 客户端。
+- 机内（若做）：调用与 `link` 相同的 Rust 函数，禁止再发明角度单位。
+- 主机：中继 HTTP 客户端，不是设备 TCP 客户端。
+- 设备 JSON 是私有 hop，不承诺给第三方。
 
 ---
 
-## 12. 安全与隐私
+## 13. 安全与隐私
 
-- 威胁模型：攻击者已在同一 Wi-Fi。无认证、无加密、画面和麦克风对局域网明文。
+- 威胁模型：攻击者已在同一 Wi-Fi。无认证、无加密。画面和麦克风对中继所在网明文（设备 hop 亦然）。
 - 不在文档或日志里打印 Wi-Fi 密码。
-- 不提供公网绑定。
-- 麦克风默认上行给所有已连 WS 的局域网客户端——这是产品行为，HUD 在有音频连接时应能看出 `mic up`。
+- 不提供公网绑定、STUN、TURN。
+- 默认 HTTP。浏览器 `getUserMedia` 仅 HTTPS 或 localhost。README 写 mkcert/caddy；没证书时手机能看不能说。接受。
+- 麦克风在中继有 WebRTC 音频消费者且非 PTT 时上行——产品行为；HUD 在有 link 时应能看出连接。
 
 ---
 
-## 13. 失败与容量
+## 14. 失败与容量
 
 | 事件 | 行为 |
 |---|---|
-| STA 掉线 | 停 HTTP 新连接；`stop`；关 PTT；重连 |
-| 摄像头 init 失败 | health `camera=fail`；snapshot/stream 503；运动/音频仍可用 |
-| I2S 失败 | health 标记；WS 立刻关 |
-| 舵机总线无应答 | 先重新使能 PY32 VM EN 并重建舵机状态；仍无应答则 `look`/`spin`/`stop` 500。启动时回读 VM EN，写未锁存即报错 |
-| 多路 MJPEG 把 CPU 打满 | 降 fps；`stop` 优先于编码 |
-| 内存 | 禁止为慢客户端堆积 JPEG；写不进就丢帧 |
+| STA 掉线 | 停 TCP 听；`stop`；关 PTT；重连后再听 |
+| 控制 TCP 断开 | `stop`；关 PTT；停 UDP |
+| 中继进程死 | 同 TCP 断开 |
+| 摄像头 init 失败 | health `camera=fail`；不发 JPEG；运动/音频仍可用 |
+| I2S 失败 | health 标记；不发 PCM |
+| 舵机总线无应答 | 先重新使能 PY32 VM EN 并重建舵机状态；仍无应答则 `look`/`spin`/`stop` 失败。启动时回读 VM EN，写未锁存即报错 |
+| UDP 不可写 / JPEG 缺片 | 丢该帧；不重传 |
+| 中继 VP8 编码失败 | 记日志，跳过该帧 |
+| 内存（设备） | 禁止为慢对端堆积 JPEG |
 
-容量假设（单设备、2.4 GHz）：2 路 MJPEG + 1 路音频 WS + 偶尔 JSON。不承诺 ≥3 路高帧率。
-
----
-
-## 14. 实现顺序
-
-在 `firmware/stackchan` 上演进（仍是这棵树）：
-
-1. embassy + PSRAM + 双核执行器；串口 CLI + NVS Wi-Fi + STA + mDNS。
-2. LCD HUD + AXP/INA 电量。
-3. PY32 开舵机电；SCS `look`/`spin`/`stop`/`home`；先串口测，再挂 HTTP。
-4. `picoserve`（或等价）HTTP：health、motion、静态页。
-5. GC0308 + snapshot + MJPEG。
-6. RGB。
-7. I2S + `/v1/audio/ws` + PTT。
-8. 查看器把摇杆、PTT、RGB 接满。
-
-依赖方向：`api` → handler traits ← `motion`/`camera`/`audio`。禁止 `bsp` 引用 HTTP。
+容量假设（单设备、2.4 GHz）：1 条设备 hop + 中继侧 2 路 WebRTC。不承诺 ≥3 路高帧率。JPEG 典型 8–20 KB @ QVGA q60，UDP 约 8–17 个分片/帧。
 
 ---
 
-## 15. 验证
+## 15. 实现顺序
+
+在现有树上演进，一次切掉设备 HTTP：
+
+1. `crates/stackchan-proto`：UDP 头、JSON 类型、端口常量；host 侧单测分片拼装/缺片丢帧。
+2. 固件 `link` 替换 `http::spawn`：单 TCP accept + UDP；接上现有 handler / `camera::latest` / `audio` 环。
+3. 删 `picoserve`、`http.rs`、查看器 HTML；mDNS SRV=3232。
+4. `host/`：`serve` 连设备、转发 `/v1` 运动/health/snapshot。
+5. host：JPEG→VP8、PCM↔Opus、`/v1/webrtc/offer`、查看器页。
+6. CLI 子命令。
+7. 串口 CLI 与 HUD 的 `link` 标记。
+
+依赖方向：`link` → handler traits ← `motion`/`camera`/`audio`。禁止 `bsp` 引用协议。host 只依赖 `stackchan-proto`，不依赖固件 crate。
+
+---
+
+## 16. 验证
 
 不写设备上的自动套件也能合入，但每步要有可重复检查：
 
 | 步 | 检查 |
 |---|---|
 | 配网 | `wifi set` → reboot → HUD/串口出现 DHCP IP；`wifi clear` 后不再连 |
-| 发现 | 同网 `ping stackchan.local`（无 mDNS 的客户端用 IP） |
-| 快照 | `curl -o x.jpg http://IP/v1/camera/snapshot` 能被看图软件打开 |
-| 流 | 浏览器打开 `/` 画面动；第二标签也能看 |
+| 发现 | 同网 `ping stackchan.local`；`stackchan-host serve` 能连上 |
+| 设备 HTTP 已死 | `curl http://DEVICE/` 失败（连接拒绝或非 HTTP） |
+| 快照 | `stackchan-host snapshot -o x.jpg` 能被看图软件打开 |
+| 流 | 浏览器打开中继 `/` 画面动；第二标签也能看；故意限速中继时画面卡顿但不把控制 POST 打爆 |
+| 丢帧 | 中继侧统计可见缺片/丢帧；设备核 0 不因媒体阻塞 `look` |
 | 姿态 | `look` yaw ±90、pitch 5 与 85；请求 pitch 0 或 90 时实际停在 5/85 |
-| 连续转 | `spin` 2 s 后 `stop`，头停；断 Wi-Fi 后头停；`spin` 后不再续期，10 s 内自动停 |
+| 连续转 | `spin` 2 s 后 `stop`，头停；杀中继后头停；`spin` 后不再续期，10 s 内自动停 |
+| 抢连 | 第二个 `serve` 踢掉第一个；设备只向新对端发 UDP |
 | 掉电恢复 | 运行中重新上电舵机（或 PY32 复位）后，下一次 `look`/`stop` 自动恢复，不需要重启固件 |
-| 音频 | 能听现场；PTT 喇叭有声；松手静音 |
+| 音频 | localhost 打开页能听现场；PTT 喇叭有声；松手静音 |
+| 非 HTTPS 手机 | 能看能转头；PTT 禁用 |
 | RGB | `PUT /v1/rgb` 灯变，不破坏运动 |
 | 回归 | `DEBUG.md` 的 USB 烧录路径仍可用 |
 
-主机侧：handler 用假 HAL 测夹角、PTT 门（实现时再加测试代码）。
+主机侧：`stackchan-proto` 分片；handler 用假 HAL 测夹角、PTT 门。
 
 ---
 
-## 16. 风险
+## 17. 风险
 
-- **Wi-Fi + I2S + LCD_CAM DMA**：S3 上容易偶发毛刺或欠帧。缓解：音频 16 kHz 单声道、MJPEG 降帧、核 1 专喂 DMA。
-- **GC0308 JPEG 质量/驱动成熟度**：Rust embassy 路径不如 `esp32-camera`。对外协议已固定为 JPEG，驱动可换。
+- **Wi-Fi + I2S + LCD_CAM DMA**：S3 上容易偶发毛刺或欠帧。缓解：音频 16 kHz 单声道、降 JPEG fps、核 1 专喂 DMA。UDP 丢帧优于 TCP 重传堆积。
+- **UDP 分片丢一片即整帧没**：2.4 GHz 突发丢包会让有效 fps 低于编码 fps。接受；不要在设备上做 FEC。
+- **embassy-net UDP 缓冲**：socket 元数据/payload 必须 ≥ 1280 字节，否则大分片发不出。
+- **libvpx / libopus 构建**：host 不是纯 cargo；跨平台靠系统包或 vcpkg，Windows 以 `--device IP` 为主。
+- **GC0308 JPEG 质量/驱动成熟度**：对外仍是 JPEG，驱动可换。
 - **官方 yaw 位置不是真 360°**：超过 ±128° 必须 `spin`，查看器不能把圆周滑条当成绝对角。
-- **无标定**：若机械零点偏了，`home` 不正对。接受；标定是后续。
-- **明文麦克风**：局域网内任意设备可连 WS 偷听。接受。
+- **无标定**：若机械零点偏了，`home` 不正对。接受。
+- **明文麦克风**：局域网内能打到中继的人可听。接受。
+- **Wi-Fi 省电 / AMPDU**：STA 必须在 `esp_wifi_start` 后再关 Power Save；与 GL-MT3000 组合时关闭 AMPDU RX/TX，否则大帧/突发仍会丢。这与传输层无关，link 替换后仍要保持。
 
 ---
 
-## 17. 文档与代码对照
+## 18. 文档与代码对照
 
 | 路径 | 角色 |
 |---|---|
 | `docs/DESIGN.md` | 本设计（权威） |
 | `DEBUG.md` | 工具链与烧录，不写产品行为 |
-| `firmware/stackchan` | 实现落点 |
+| `crates/stackchan-proto` | 设备 hop 编解码 |
+| `firmware/stackchan` | 固件 |
+| `host/` | 中继 + CLI |
+)
