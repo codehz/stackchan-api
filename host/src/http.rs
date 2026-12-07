@@ -39,6 +39,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/rgb", put(rgb))
         .route("/v1/audio/ptt", post(ptt))
         .route("/v1/audio/capture", get(capture))
+        .route("/v1/audio/play", post(play))
         .route("/v1/webrtc/offer", post(offer))
         .with_state(app)
 }
@@ -168,6 +169,119 @@ async fn ptt(State(app): State<Arc<App>>, Json(body): Json<PttBody>) -> Response
         Ok(reply) => map_ok(reply, json!({ "on": body.on })),
         Err(_) => json_error(StatusCode::SERVICE_UNAVAILABLE, "device"),
     }
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PlayKind {
+    #[default]
+    Sine,
+    Chirp,
+    Click,
+}
+
+#[derive(Deserialize)]
+struct PlayBody {
+    #[serde(default)]
+    kind: PlayKind,
+    #[serde(default = "default_play_hz")]
+    hz: f64,
+    #[serde(default = "default_play_end_hz")]
+    end_hz: f64,
+    #[serde(default = "default_play_seconds")]
+    seconds: f32,
+    #[serde(default = "default_play_amplitude")]
+    amplitude: f64,
+}
+
+fn default_play_hz() -> f64 {
+    1000.0
+}
+fn default_play_end_hz() -> f64 {
+    4000.0
+}
+fn default_play_seconds() -> f32 {
+    2.0
+}
+fn default_play_amplitude() -> f64 {
+    0.2
+}
+
+static PLAYING: AtomicBool = AtomicBool::new(false);
+
+async fn play(State(app): State<Arc<App>>, Json(body): Json<PlayBody>) -> Response {
+    if PLAYING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return json_error(StatusCode::CONFLICT, "busy");
+    }
+    let result = play_inner(app, body).await;
+    PLAYING.store(false, Ordering::Release);
+    result
+}
+
+async fn play_inner(app: Arc<App>, body: PlayBody) -> Response {
+    let seconds = body.seconds.clamp(0.2, 8.0);
+    let hz = body.hz.clamp(20.0, 7_800.0);
+    let end_hz = body.end_hz.clamp(20.0, 7_800.0);
+    let amplitude = body.amplitude.clamp(0.0, 1.0);
+    let frames = (seconds * 50.0).round() as usize;
+
+    app.ptt.store(true, Ordering::Relaxed);
+    if app.device.ptt(true).await.is_err() {
+        app.ptt.store(false, Ordering::Relaxed);
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "device");
+    }
+
+    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+
+    let mut phase = 0.0;
+    let mut t_sec = 0.0;
+    let mut sample_index = 0u32;
+    let mut samples = [0i16; crate::pcm::FRAME_SAMPLES];
+    for _ in 0..frames {
+        ticker.tick().await;
+        match body.kind {
+            PlayKind::Sine => crate::pcm::fill_sine(&mut samples, &mut phase, hz, amplitude),
+            PlayKind::Chirp => crate::pcm::fill_chirp(
+                &mut samples,
+                &mut phase,
+                &mut t_sec,
+                hz,
+                end_hz,
+                seconds as f64,
+                amplitude,
+            ),
+            PlayKind::Click => {
+                crate::pcm::fill_click(&mut samples, &mut sample_index, 1_600, 16, amplitude)
+            }
+        }
+        app.device
+            .send_pcm_down(crate::pcm::frame_from_i16(&samples))
+            .await;
+    }
+
+    let _ = app.device.ptt(false).await;
+    app.ptt.store(false, Ordering::Relaxed);
+    no_store(
+        Json(json!({
+            "ok": true,
+            "kind": match body.kind {
+                PlayKind::Sine => "sine",
+                PlayKind::Chirp => "chirp",
+                PlayKind::Click => "click",
+            },
+            "hz": hz,
+            "end_hz": end_hz,
+            "seconds": seconds,
+            "amplitude": amplitude,
+            "frames": frames,
+        }))
+        .into_response(),
+    )
 }
 
 #[derive(Deserialize)]

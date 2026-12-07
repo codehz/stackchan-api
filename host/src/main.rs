@@ -78,6 +78,20 @@ enum Command {
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         url: String,
     },
+    Play {
+        #[arg(long, default_value = "sine")]
+        kind: String,
+        #[arg(long, default_value_t = 1000.0)]
+        hz: f64,
+        #[arg(long, default_value_t = 4000.0)]
+        end_hz: f64,
+        #[arg(long, default_value_t = 2.0)]
+        seconds: f32,
+        #[arg(long, default_value_t = 0.2)]
+        amplitude: f64,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -165,6 +179,24 @@ fn cli_run(command: Command) -> Result<()> {
             seconds,
             url,
         } => capture_pcm(url, seconds, output),
+        Command::Play {
+            kind,
+            hz,
+            end_hz,
+            seconds,
+            amplitude,
+            url,
+        } => print_json(
+            &format!("{url}/v1/audio/play"),
+            "POST",
+            Some(serde_json::json!({
+                "kind": kind,
+                "hz": hz,
+                "end_hz": end_hz,
+                "seconds": seconds,
+                "amplitude": amplitude
+            })),
+        ),
         Command::Serve { .. } => unreachable!(),
     }
 }

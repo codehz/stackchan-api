@@ -9,6 +9,67 @@ use stackchan_proto::PCM_BYTES;
 use crate::encode;
 
 pub const SAMPLE_RATE: u32 = 16_000;
+pub const FRAME_SAMPLES: usize = PCM_BYTES / 2;
+
+pub fn frame_from_i16(samples: &[i16]) -> [u8; PCM_BYTES] {
+    let mut pcm = [0u8; PCM_BYTES];
+    for (index, sample) in samples.iter().take(FRAME_SAMPLES).enumerate() {
+        let bytes = sample.to_le_bytes();
+        pcm[index * 2] = bytes[0];
+        pcm[index * 2 + 1] = bytes[1];
+    }
+    pcm
+}
+
+/// `phase_cycles` is oscillator phase in [0, 1).
+pub fn fill_sine(out: &mut [i16], phase_cycles: &mut f64, hz: f64, amplitude: f64) {
+    let step = hz / SAMPLE_RATE as f64;
+    let amp = amplitude.clamp(0.0, 1.0) * 32_767.0;
+    for sample in out {
+        *sample = (amp * (*phase_cycles * std::f64::consts::TAU).sin()) as i16;
+        *phase_cycles += step;
+        *phase_cycles -= phase_cycles.floor();
+    }
+}
+
+pub fn fill_chirp(
+    out: &mut [i16],
+    phase_cycles: &mut f64,
+    t_sec: &mut f64,
+    start_hz: f64,
+    end_hz: f64,
+    duration: f64,
+    amplitude: f64,
+) {
+    let amp = amplitude.clamp(0.0, 1.0) * 32_767.0;
+    let dt = 1.0 / SAMPLE_RATE as f64;
+    let duration = duration.max(dt);
+    for sample in out {
+        let frac = (*t_sec / duration).clamp(0.0, 1.0);
+        let hz = start_hz + (end_hz - start_hz) * frac;
+        *sample = (amp * (*phase_cycles * std::f64::consts::TAU).sin()) as i16;
+        *phase_cycles += hz * dt;
+        *phase_cycles -= phase_cycles.floor();
+        *t_sec += dt;
+    }
+}
+
+pub fn fill_click(
+    out: &mut [i16],
+    sample_index: &mut u32,
+    period_samples: u32,
+    pulse_samples: u32,
+    amplitude: f64,
+) {
+    let amp = (amplitude.clamp(0.0, 1.0) * 32_767.0) as i16;
+    let period = period_samples.max(1);
+    let pulse = pulse_samples.max(1).min(period);
+    for sample in out {
+        let pos = *sample_index % period;
+        *sample = if pos < pulse { amp } else { 0 };
+        *sample_index = sample_index.wrapping_add(1);
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PcmStats {
@@ -391,5 +452,16 @@ mod tests {
         assert_eq!(stats.verdict, "dma_frame_glitch");
         assert_eq!(stats.frame_head_peak, 20_000);
         assert_eq!(stats.frame_body_peak, 80);
+    }
+
+    #[test]
+    fn sine_1k_has_expected_zero_crossings() {
+        let mut samples = [0i16; FRAME_SAMPLES];
+        let mut phase = 0.0;
+        fill_sine(&mut samples, &mut phase, 1000.0, 0.5);
+        let zc = samples.windows(2).filter(|w| (w[0] ^ w[1]) < 0).count();
+        // 20 ms of 1 kHz ≈ 20 cycles → ~40 zero crossings.
+        assert!((36..=44).contains(&zc), "zc={zc}");
+        assert!(samples.iter().copied().map(i16::abs).max().unwrap() > 10_000);
     }
 }
