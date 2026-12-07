@@ -52,7 +52,7 @@ v1 设备 HTTP/MJPEG/WebSocket 已删除（`picoserve` / `http.rs` / 内置查�
 | 设备控制 | TCP 3232，u32 LE 长度 + JSON |
 | 设备媒体口 | UDP 3232（与 TCP 同号） |
 | 对端 | 同时只一条 TCP；新连接踢旧连接；断开则 `stop` + 关 PTT |
-| 中继 | `host/` Rust：webrtc-rs + VP8(libvpx) + Opus(libopus) + axum |
+| 中继 | `host/` Rust：webrtc-rs + VP8(oxideav-vp8) + Opus(opus-pure) + axum |
 | 中继 HTTP | `0.0.0.0:8080`，`/v1/...` 形状沿用 v1 JSON |
 | 画面（浏览器） | WebRTC VP8；快照仍是 JPEG（中继缓存最近完整帧） |
 | 音频（浏览器） | WebRTC Opus 双向；PTT 才把下行 PCM 送给设备 |
@@ -314,8 +314,8 @@ Web 是默认调试入口，不是长期产品壳。未来专用客户端打同�
 ### 7.3 WebRTC
 
 - 库：[`webrtc`](https://github.com/webrtc-rs/webrtc)（纯 Rust）。
-- 视频：JPEG → VP8（libvpx），QVGA，设备出帧节奏（约 5–12 fps），不插帧。
-- 音频：PCM16 16 kHz ↔ Opus（libopus），20 ms。
+- 视频：JPEG → VP8（oxideav-vp8），QVGA，设备出帧节奏（约 5–12 fps），不插帧。
+- 音频：PCM16 16 kHz ↔ Opus（opus-pure），20 ms。
 - ICE：只放 host 候选。一次 offer/answer，不 trickle。
 - 编码：全局一条视频轨、一条上行音频轨；每个浏览器一个 `PeerConnection`，共享同一 `TrackLocal`。
 - 下行（浏览器→喇叭）：仅当该连接（或 CLI）处于 `ptt on` 时解码 Opus 并 UDP 发给设备。多个 PTT：后写覆盖。
@@ -352,7 +352,7 @@ stackchan-host snapshot [-o file.jpg]
 
 ### 7.5 原生依赖
 
-host 链接 **libvpx** 与 **libopus**。CachyOS：`libvpx opus`。README 写包名。不引入 GStreamer。
+host 编解码走纯 Rust（`oxideav-vp8`、`opus-pure`），`cargo build` 即可。不引入 libvpx / libopus / GStreamer。
 
 ---
 
@@ -515,7 +515,7 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 - **Wi-Fi + I2S + LCD_CAM DMA**：S3 上容易偶发毛刺或欠帧。缓解：音频 16 kHz 单声道、降 JPEG fps、核 1 专喂 DMA。UDP 丢帧优于 TCP 重传堆积。
 - **UDP 分片丢一片即整帧没**：2.4 GHz 突发丢包会让有效 fps 低于编码 fps。接受；不要在设备上做 FEC。
 - **embassy-net UDP 缓冲**：socket 元数据/payload 必须 ≥ 1280 字节，否则大分片发不出。
-- **libvpx / libopus 构建**：host 不是纯 cargo；跨平台靠系统包或 vcpkg，Windows 以 `--device IP` 为主。
+- **host 编解码**：纯 Cargo；跨平台不再依赖系统 libvpx/libopus。Windows 无 Bonjour 时仍以 `--device IP` 为主。
 - **GC0308 JPEG 质量/驱动成熟度**：对外仍是 JPEG，驱动可换。
 - **官方 yaw 位置不是真 360°**：超过 ±128° 必须 `spin`，查看器不能把圆周滑条当成绝对角。
 - **无标定**：若机械零点偏了，`home` 不正对。接受。

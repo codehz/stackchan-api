@@ -179,13 +179,7 @@ async fn hold_peer(pc: RTCPeerConnection, peers: Arc<AtomicUsize>) {
 pub async fn media_pump(device: Device, hub: Arc<MediaHub>) {
     let mut jpeg_rx = device.subscribe_jpeg();
     let mut pcm_rx = device.subscribe_pcm();
-    let encoder = Mutex::new(match VideoEncoder::new() {
-        Ok(encoder) => encoder,
-        Err(error) => {
-            eprintln!("vp8: {error:#}");
-            return;
-        }
-    });
+    let encoder = Mutex::new(VideoEncoder::new());
     let mut opus = match encode::opus_encoder() {
         Ok(encoder) => encoder,
         Err(error) => {

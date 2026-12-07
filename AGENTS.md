@@ -22,7 +22,7 @@ Browser / CLI  --HTTP :8080 + WebRTC VP8/Opus-->  host/  --TCP+UDP :3232-->  fir
 
 - Relay **dials** the device (`stackchan.local` by default). Device listens TCP 3232 (JSON) + UDP 3232 (`SCN1` media). One TCP session; a new accept kicks the old one (`stop` + PTT off).
 - Media is drop-not-queue: JPEG fragments and 20 ms PCM datagrams. Incomplete JPEG is discarded (new `seq` or 100 ms timeout). UDP send that cannot complete immediately drops the frame.
-- Host encodes **once** (JPEG→VP8 via libvpx, PCM↔Opus) and fans RTP to many `PeerConnection`s. ICE is host-only, one SDP, no STUN/TURN.
+- Host encodes **once** (JPEG→VP8 via oxideav-vp8, PCM↔Opus via opus-pure) and fans RTP to many `PeerConnection`s. ICE is host-only, one SDP, no STUN/TURN.
 - No auth, no TLS. Threat model = trusted LAN.
 
 **Control path:** `host/src/http.rs` `/v1/*` → `Device::command` (oneshot, 3 s) → TCP `u32 LE length + JSON` → `firmware/stackchan/src/link.rs` `dispatch` → `motion` / RGB / PTT / health.
@@ -72,7 +72,7 @@ cargo build --release
 
 Board is USB-Serial-JTAG at `/dev/ttyACM0` (VID `303a`), not `/dev/ttyUSB0`. `RUSTUP_TOOLCHAIN` set to stable yields `can't find crate for core`. `build.rs` panics if `xtensa-esp32s3-elf-gcc` is missing from `PATH`.
 
-**Host** (system `libvpx` + `libopus`; CachyOS: `libvpx opus`):
+**Host** (pure Cargo; no libvpx/libopus):
 
 ```bash
 cargo run --release --manifest-path host/Cargo.toml -- serve --device stackchan.local
@@ -139,7 +139,6 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. JSON is `snake_case`; `CmdK
 | `host/src/main.rs` | clap: `serve`, `health`, `look`, `spin`, `stop`, `home`, `rgb`, `snapshot` |
 | `host/src/http.rs` | `/`, `/v1/health`, `/v1/camera/snapshot`, `/v1/motion/*`, `/v1/rgb`, `/v1/audio/ptt`, `/v1/webrtc/offer` |
 | `host/src/viewer.html` | Embedded at compile time (`include_str!`) |
-| `host/build.rs`, `host/src/vpx_wrap.c` | Native libvpx encoder |
 | `firmware/stackchan/rust-toolchain.toml` | `channel = "esp"` |
 | `firmware/stackchan/.cargo/config.toml` | `xtensa-esp32s3-none-elf`, `build-std = ["core","alloc"]`, runner |
 | `firmware/stackchan/.cargo/esp-config.toml` | Machine-local, **gitignored**, included by config.toml |
@@ -159,7 +158,7 @@ Only automated tests: 9 unit tests in `crates/stackchan-proto/src/lib.rs` (JSON 
 ```bash
 cargo test --manifest-path crates/stackchan-proto/Cargo.toml --features std
 cargo check --manifest-path crates/stackchan-proto/Cargo.toml   # default no_std
-cargo test --manifest-path host/Cargo.toml                     # compiles; needs libvpx/libopus
+cargo test --manifest-path host/Cargo.toml                     # compiles; no native codec libs
 ```
 
 Do not `cargo test` inside `firmware/stackchan` (Xtensa target + flash runner). After firmware edits: `source ~/export-esp.sh && cargo build --release` in that directory.
