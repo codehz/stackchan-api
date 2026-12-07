@@ -92,6 +92,16 @@ cargo run --release --manifest-path host/Cargo.toml -- snapshot -o x.jpg
 
 No Makefile, justfile, Docker, or CI. `cargo fmt` / `clippy` / `check` per package. Firmware denies `clippy::mem_forget` and `clippy::large_stack_frames` (`stack-size-threshold = 1024`).
 
+**Format before every commit.** Run `cargo fmt --all` in each of the three packages touched, staged or not — a commit must not contain unformatted Rust:
+
+```bash
+cargo fmt --all --manifest-path host/Cargo.toml
+cargo fmt --all --manifest-path crates/stackchan-proto/Cargo.toml
+unset RUSTUP_TOOLCHAIN && cd firmware/stackchan && cargo fmt --all
+```
+
+Firmware formatting uses the `esp` toolchain from its `rust-toolchain.toml`; `RUSTUP_TOOLCHAIN` must be unset. Verify with `cargo fmt --all -- --check` before committing.
+
 ## Code Conventions & Common Patterns
 
 Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. JSON is `snake_case`; `CmdKind` is `rename_all = "lowercase"`. Module-level `//!` comments state wiring, units, and invariants — keep them accurate.
