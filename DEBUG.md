@@ -187,16 +187,23 @@ timeout 10 script -qec "espflash flash --monitor --chip esp32s3 --port /dev/ttyA
 
 `espflash flash` 只有在显式加 `--monitor`（或通过 cargo runner）时才会进入监控模式。
 
-## 已知待改进
+## 中继
 
-固件已使用 `esp-backtrace`（配 `esp-println`）输出 panic 与调用栈。
-查看页面：`http://192.168.100.202/`（MJPEG + 姿态/PTT/灯环）。
+设备不再提供 HTTP。本机中继：
+
+```bash
+cargo run --release --manifest-path host/Cargo.toml -- serve --device stackchan.local
+```
+
+查看页面：`http://127.0.0.1:8080/`（WebRTC + 姿态/PTT/灯环）。CLI 子命令打同一个 HTTP。
 
 ## 常用路径
 
 | 用途 | 路径 |
 |---|---|
 | 固件工程 | `firmware/stackchan` |
+| 中继 | `host/` |
+| 设备协议 | `crates/stackchan-proto` |
 | espup 环境文件 | `~/export-esp.sh` |
 | esp 工具链 | `~/.rustup/toolchains/esp` |
 | 串口 udev 规则 | `/etc/udev/rules.d/99-esp32.rules` |

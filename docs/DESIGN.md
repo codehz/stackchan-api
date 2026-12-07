@@ -1,8 +1,8 @@
 # Stack-chan 远程摄像头设计
 
-状态：v2 拓扑已拍板，尚未实现。本文是实现合同，不是工作日志。
+状态：v2 拓扑已拍板并开始落地。设备 hop 是 `link`（TCP 3232 + UDP 3232）；浏览器/CLI 打 `host/`。
 
-v1（设备上的 HTTP/MJPEG/WebSocket）作废。固件当前仍是那套实现；落地本合同时删除 `picoserve`、`http.rs` 和内置查看器，不双栈。
+v1 设备 HTTP/MJPEG/WebSocket 已删除（`picoserve` / `http.rs` / 内置查看器），不双栈。
 
 ---
 

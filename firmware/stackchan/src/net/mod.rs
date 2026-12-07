@@ -21,7 +21,7 @@ use crate::hud;
 use crate::provision::Credentials;
 use crate::{audio, motion};
 
-static RESOURCES: StaticCell<StackResources<16>> = StaticCell::new();
+static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
 
 /// Polls the embassy-net runner so the stack keeps working after the initial
 /// association (and across reconnects).
@@ -108,7 +108,7 @@ pub async fn wifi_task(
     );
     spawner.spawn(net_status(stack, ssid, rssi).unwrap());
     spawner.spawn(mdns::mdns_task(stack).unwrap());
-    crate::http::spawn(&spawner, stack);
+    crate::link::spawn(&spawner, stack);
     spawner.spawn(network_runner(runner).unwrap());
 
     // The controller must outlive the stack; supervise deauths so a dropped

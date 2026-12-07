@@ -28,7 +28,8 @@ const CLASS_MASK: u16 = 0x7FFF;
 
 const TTL_HOST: u32 = 120;
 const TTL_SERVICE: u32 = 4500;
-const HTTP_PORT: u16 = 80;
+const CONTROL_PORT: u16 = stackchan_proto::CONTROL_PORT;
+const TXT_UDP: &[u8] = b"\x08udp=3232";
 const MAX_NAME_LEN: usize = 64;
 const MAX_NAME_JUMPS: u8 = 8;
 
@@ -128,7 +129,7 @@ pub fn build_announcement(ip: Ipv4Addr, reply: &mut [u8]) -> Option<usize> {
     )?;
 
     let mut srv = [0u8; MAX_NAME_LEN];
-    srv[4..6].copy_from_slice(&HTTP_PORT.to_be_bytes());
+    srv[4..6].copy_from_slice(&CONTROL_PORT.to_be_bytes());
     let mut srv_len = 6;
     write_name(&mut srv, &mut srv_len, HOST_NAME)?;
     write_record(
@@ -141,7 +142,6 @@ pub fn build_announcement(ip: Ipv4Addr, reply: &mut [u8]) -> Option<usize> {
         &srv[..srv_len],
     )?;
 
-    // One empty character-string is the canonical "no attributes" TXT.
     write_record(
         reply,
         &mut write,
@@ -149,7 +149,7 @@ pub fn build_announcement(ip: Ipv4Addr, reply: &mut [u8]) -> Option<usize> {
         TYPE_TXT,
         CLASS_IN | CLASS_CACHE_FLUSH,
         TTL_HOST,
-        &[0],
+        TXT_UDP,
     )?;
 
     write_record(
@@ -204,7 +204,7 @@ fn add_answers(
     } else if qname == INSTANCE_NAME {
         if wants(TYPE_SRV) {
             let mut rdata = [0u8; MAX_NAME_LEN];
-            rdata[4..6].copy_from_slice(&HTTP_PORT.to_be_bytes());
+            rdata[4..6].copy_from_slice(&CONTROL_PORT.to_be_bytes());
             let mut rdata_len = 6;
             write_name(&mut rdata, &mut rdata_len, HOST_NAME)?;
             write_record(
@@ -226,7 +226,7 @@ fn add_answers(
                 TYPE_TXT,
                 CLASS_IN | CLASS_CACHE_FLUSH,
                 TTL_HOST,
-                &[0],
+                TXT_UDP,
             )?;
             answers += 1;
         }

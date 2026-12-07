@@ -6,7 +6,7 @@ pub mod audio;
 pub mod bsp;
 pub mod camera;
 pub mod hud;
-pub mod http;
+pub mod link;
 pub mod motion;
 pub mod net;
 pub mod provision;

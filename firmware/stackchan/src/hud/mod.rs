@@ -64,6 +64,7 @@ pub struct Status {
     pub battery_mv: Option<u16>,
     pub camera_ok: Option<bool>,
     pub mic_ok: Option<bool>,
+    pub link: bool,
 }
 
 impl Status {
@@ -80,6 +81,7 @@ impl Status {
             battery_mv: None,
             camera_ok: None,
             mic_ok: None,
+            link: false,
         }
     }
 }
@@ -142,6 +144,10 @@ pub fn set_camera(ok: bool) {
 
 pub fn set_mic(ok: bool) {
     update(|status| status.mic_ok = Some(ok));
+}
+
+pub fn set_link(up: bool) {
+    update(|status| status.link = up);
 }
 
 #[embassy_executor::task]
@@ -257,9 +263,10 @@ fn render(display: &mut LcdDisplay, status: &Status) {
 
     let _ = write!(
         lines[4],
-        "cam {} mic {}",
+        "cam {} mic {}{}",
         flag(status.camera_ok),
-        flag(status.mic_ok)
+        flag(status.mic_ok),
+        if status.link { " link" } else { "" }
     );
 
     let style = MonoTextStyle::new(&FONT_6X10, Rgb565::WHITE);

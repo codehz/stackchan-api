@@ -1,0 +1,191 @@
+//! Relay HTTP: `/v1` control, snapshot, WebRTC offer, viewer.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+use crate::device::{device_error, pose_body, Device};
+use crate::rtc::MediaHub;
+
+const VIEWER: &str = include_str!("viewer.html");
+
+pub struct App {
+    pub device: Device,
+    pub media: Arc<MediaHub>,
+    pub ptt: Arc<AtomicBool>,
+    pub last_spin: Mutex<Option<Instant>>,
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/v1/health", get(health))
+        .route("/v1/camera/snapshot", get(snapshot))
+        .route("/v1/motion/look", post(look))
+        .route("/v1/motion/spin", post(spin))
+        .route("/v1/motion/stop", post(stop))
+        .route("/v1/motion/home", post(home))
+        .route("/v1/rgb", put(rgb))
+        .route("/v1/audio/ptt", post(ptt))
+        .route("/v1/webrtc/offer", post(offer))
+        .with_state(app)
+}
+
+async fn index() -> Html<&'static str> {
+    Html(VIEWER)
+}
+
+async fn health(State(app): State<Arc<App>>) -> Response {
+    let Some(mut body) = app.device.health() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "device");
+    };
+    let (frames, drops) = app.device.udp_stats();
+    body["relay"] = json!({
+        "device": app.device.target(),
+        "udp_rx_fps": frames,
+        "udp_drops": drops,
+        "webrtc_peers": app.media.peer_count(),
+    });
+    Json(body).into_response()
+}
+
+async fn snapshot(State(app): State<Arc<App>>) -> Response {
+    match app.device.snapshot_jpeg() {
+        Some(jpeg) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "image/jpeg")],
+            jpeg,
+        )
+            .into_response(),
+        None => json_error(StatusCode::SERVICE_UNAVAILABLE, "camera"),
+    }
+}
+
+#[derive(Deserialize)]
+struct LookBody {
+    yaw_deg: f32,
+    pitch_deg: f32,
+    speed: Option<u16>,
+}
+
+async fn look(State(app): State<Arc<App>>, Json(body): Json<LookBody>) -> Response {
+    forward_pose(app.device.look(body.yaw_deg, body.pitch_deg, body.speed).await)
+}
+
+#[derive(Deserialize)]
+struct SpinBody {
+    yaw_vel: i16,
+}
+
+async fn spin(State(app): State<Arc<App>>, Json(body): Json<SpinBody>) -> Response {
+    *app.last_spin.lock().await = Some(Instant::now());
+    forward_pose(app.device.spin(body.yaw_vel).await)
+}
+
+async fn stop(State(app): State<Arc<App>>) -> Response {
+    *app.last_spin.lock().await = None;
+    forward_pose(app.device.stop().await)
+}
+
+async fn home(State(app): State<Arc<App>>) -> Response {
+    *app.last_spin.lock().await = None;
+    forward_pose(app.device.home().await)
+}
+
+#[derive(Deserialize)]
+struct RgbBody {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+async fn rgb(State(app): State<Arc<App>>, Json(body): Json<RgbBody>) -> Response {
+    match app.device.rgb(body.r, body.g, body.b).await {
+        Ok(reply) => map_ok(reply, json!({ "r": body.r, "g": body.g, "b": body.b })),
+        Err(_) => json_error(StatusCode::SERVICE_UNAVAILABLE, "device"),
+    }
+}
+
+#[derive(Deserialize)]
+struct PttBody {
+    on: bool,
+}
+
+async fn ptt(State(app): State<Arc<App>>, Json(body): Json<PttBody>) -> Response {
+    app.ptt.store(body.on, Ordering::Relaxed);
+    match app.device.ptt(body.on).await {
+        Ok(reply) => map_ok(reply, json!({ "on": body.on })),
+        Err(_) => json_error(StatusCode::SERVICE_UNAVAILABLE, "device"),
+    }
+}
+
+#[derive(Deserialize)]
+struct OfferBody {
+    sdp: String,
+    #[serde(rename = "type")]
+    _kind: Option<String>,
+}
+
+async fn offer(State(app): State<Arc<App>>, Json(body): Json<OfferBody>) -> Response {
+    match app
+        .media
+        .answer_offer(body.sdp, app.device.clone(), Arc::clone(&app.ptt))
+        .await
+    {
+        Ok(sdp) => Json(json!({ "sdp": sdp, "type": "answer" })).into_response(),
+        Err(error) => {
+            eprintln!("webrtc offer: {error:#}");
+            json_error(StatusCode::SERVICE_UNAVAILABLE, "webrtc")
+        }
+    }
+}
+
+fn forward_pose(result: anyhow::Result<Value>) -> Response {
+    match result {
+        Ok(reply) => {
+            if let Some(code) = device_error(&reply) {
+                json_error(StatusCode::INTERNAL_SERVER_ERROR, &code)
+            } else {
+                Json(pose_body(reply)).into_response()
+            }
+        }
+        Err(_) => json_error(StatusCode::SERVICE_UNAVAILABLE, "device"),
+    }
+}
+
+fn map_ok(reply: Value, ok_body: Value) -> Response {
+    if let Some(code) = device_error(&reply) {
+        json_error(StatusCode::INTERNAL_SERVER_ERROR, &code)
+    } else {
+        Json(ok_body).into_response()
+    }
+}
+
+fn json_error(status: StatusCode, code: &str) -> Response {
+    (status, Json(json!({ "error": code }))).into_response()
+}
+
+pub async fn spin_watchdog(app: Arc<App>) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let stale = {
+            let guard = app.last_spin.lock().await;
+            guard
+                .map(|started| started.elapsed() > Duration::from_secs(2))
+                .unwrap_or(false)
+        };
+        if stale {
+            *app.last_spin.lock().await = None;
+            let _ = app.device.stop().await;
+        }
+    }
+}
