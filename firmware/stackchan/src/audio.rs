@@ -5,6 +5,8 @@
 //! the pins and RX slaves via `signal_loopback`. RX/TX are independent one-shot
 //! DMA loops (1280-byte / 20 ms frames). Mic is downmixed to mono PCM16; the
 //! speaker duplicates mono into both slots. Uplink is muted while PTT is on.
+//! ES7210 SDP `0x11` must be 16-bit I2S (`0x60`); the reset default is 24-bit.
+//! One-shot I2S RX DMA glitches sample 0 of most 20 ms frames; `rx_loop` drops it.
 
 use alloc::boxed::Box;
 use core::future::Future;
@@ -161,30 +163,44 @@ const ES7210_ADDRESS: u8 = 0x40;
 const AW88298_ADDRESS: u8 = 0x36;
 
 fn init_es7210(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), CodecError> {
-    write_reg8(i2c, ES7210_ADDRESS, 0x00, 0x71)?;
+    // M5Unified CoreS3 `_microphone_enabled_cb_cores3`. `0x11=0x60` is 16-bit
+    // Philips I2S; leaving the reset default (24-bit) against Data16Channel16
+    // captures as constant clipping/hash that drowns the mics.
+    write_reg8(i2c, ES7210_ADDRESS, 0x00, 0xFF)?;
     delay.delay_ms(5);
-    write_reg8(i2c, ES7210_ADDRESS, 0x00, 0x41)?;
-    delay.delay_ms(5);
-
-    // 4.096 MHz MCLK (256 x 16 kHz): adc_div=1, doubler on, dll bypassed.
-    write_reg8(i2c, ES7210_ADDRESS, 0x02, 0xC1)?;
-    write_reg8(i2c, ES7210_ADDRESS, 0x07, 0x20)?;
-    write_reg8(i2c, ES7210_ADDRESS, 0x04, 0x01)?;
-    write_reg8(i2c, ES7210_ADDRESS, 0x05, 0x00)?;
-
-    write_reg8(i2c, ES7210_ADDRESS, 0x01, 0b0011_0000)?;
-    write_reg8(i2c, ES7210_ADDRESS, 0x06, 0x00)?;
-    write_reg8(i2c, ES7210_ADDRESS, 0x40, 0x43)?;
-    for register in [0x47, 0x48, 0x49, 0x4A] {
-        write_reg8(i2c, ES7210_ADDRESS, register, 0x08)?;
+    for (register, value) in [
+        (0x00, 0x41), // RESET_CTL, CSM on
+        (0x01, 0x1F), // clocks off while analog is programmed
+        (0x06, 0x00), // digital power up
+        (0x07, 0x20), // OSR
+        (0x08, 0x10), // slave, 2ch
+        (0x09, 0x30),
+        (0x0A, 0x30),
+        (0x20, 0x0A), // ADC34 HPF
+        (0x21, 0x2A),
+        (0x22, 0x0A), // ADC12 HPF
+        (0x23, 0x2A),
+        (0x02, 0xC1), // 4.096 MHz MCLK: adc_div=1, doubler, dll bypass
+        (0x04, 0x01),
+        (0x05, 0x00),
+        (0x11, 0x60), // SP_WL=16-bit, I2S
+        (0x40, 0x42), // analog on, VX2 off (VDDA=3.3 V)
+        (0x41, 0x70), // MICBIAS12 ~2.87 V
+        (0x42, 0x70),
+        (0x43, 0x1B), // MIC1 select, 33 dB
+        (0x44, 0x1B), // MIC2 select, 33 dB
+        (0x45, 0x00),
+        (0x46, 0x00),
+        (0x47, 0x00), // PGA full power (0x08 is LP_PGA)
+        (0x48, 0x00),
+        (0x49, 0x00),
+        (0x4A, 0x00),
+        (0x4B, 0x00), // MIC12 analog on
+        (0x4C, 0xFF), // MIC34 analog off
+        (0x01, 0x14), // ADC12 clocks on, ADC34 analog/MCLK off
+    ] {
+        write_reg8(i2c, ES7210_ADDRESS, register, value)?;
     }
-    write_reg8(i2c, ES7210_ADDRESS, 0x4B, 0x00)?;
-    write_reg8(i2c, ES7210_ADDRESS, 0x4C, 0xFF)?;
-    write_reg8(i2c, ES7210_ADDRESS, 0x43, 0x1A)?;
-    write_reg8(i2c, ES7210_ADDRESS, 0x44, 0x1A)?;
-    write_reg8(i2c, ES7210_ADDRESS, 0x40, 0x43)?;
-    write_reg8(i2c, ES7210_ADDRESS, 0x00, 0x71)?;
-    write_reg8(i2c, ES7210_ADDRESS, 0x00, 0x41)?;
     Ok(())
 }
 
@@ -270,6 +286,12 @@ async fn rx_loop(
             let stereo = buffer.as_slice();
             let mut mono = [0u8; CHUNK_BYTES];
             downmix(stereo, &mut mono);
+            // One-shot I2S RX corrupts the first stereo slot of most DMA buffers
+            // (full-scale click every 20 ms). Replace with the next sample.
+            if CHUNK_BYTES >= 4 {
+                mono[0] = mono[2];
+                mono[1] = mono[3];
+            }
             let _ = publisher.try_publish(mono);
         }
 

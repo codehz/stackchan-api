@@ -285,6 +285,7 @@ Web 是默认调试入口，不是长期产品壳。未来专用客户端打同�
 | POST | `/v1/motion/home` | 原样转发 `home` |
 | PUT | `/v1/rgb` | 原样转发 `rgb` |
 | POST | `/v1/audio/ptt` | `{ "on": true }` → 设备 `ptt`；关时丢弃下行音频 |
+| GET | `/v1/audio/capture` | hop 上 PCM 的 `audio/wav`（16 kHz mono）。`?seconds=` 默认 2，范围 0.2–8 |
 | POST | `/v1/webrtc/offer` | 见 §7.3 |
 
 不再提供 `/v1/camera/stream` MJPEG 和 `/v1/audio/ws`。
@@ -347,6 +348,7 @@ stackchan-host stop
 stackchan-host home
 stackchan-host rgb <r> <g> <b>
 stackchan-host snapshot [-o file.jpg]
+stackchan-host capture [-o file.wav] [--seconds 2]
 ```
 
 `serve` 必须在跑，CLI 子命令只打 `--url`，禁止再开一条设备 TCP（会把 daemon 踢掉）。

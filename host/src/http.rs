@@ -13,6 +13,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+use stackchan_proto::PCM_BYTES;
+
 use crate::device::{device_error, pose_body, Device};
 use crate::rtc::MediaHub;
 
@@ -36,6 +38,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/motion/home", post(home))
         .route("/v1/rgb", put(rgb))
         .route("/v1/audio/ptt", post(ptt))
+        .route("/v1/audio/capture", get(capture))
         .route("/v1/webrtc/offer", post(offer))
         .with_state(app)
 }
@@ -65,6 +68,43 @@ async fn snapshot(State(app): State<Arc<App>>) -> Response {
             (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response()
         }
         None => json_error(StatusCode::SERVICE_UNAVAILABLE, "camera"),
+    }
+}
+
+fn capture_seconds(query: Option<&str>) -> f32 {
+    query
+        .and_then(|q| {
+            q.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (k == "seconds").then(|| v.parse().ok())?
+            })
+        })
+        .unwrap_or(2.0f32)
+        .clamp(0.2, 8.0)
+}
+
+async fn capture(State(app): State<Arc<App>>, uri: axum::http::Uri) -> Response {
+    let seconds = capture_seconds(uri.query());
+    let want = ((seconds * 50.0).round() as usize).max(1);
+    let mut rx = app.device.subscribe_pcm();
+    let collect = async {
+        let mut bytes = Vec::with_capacity(want * PCM_BYTES);
+        while bytes.len() / PCM_BYTES < want {
+            match rx.recv().await {
+                Ok(frame) => bytes.extend_from_slice(&frame),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        bytes
+    };
+    match tokio::time::timeout(Duration::from_secs_f32(seconds + 2.0), collect).await {
+        Ok(bytes) if bytes.len() >= PCM_BYTES => {
+            let samples = crate::pcm::samples_from_le(&bytes);
+            let wav = crate::pcm::write_wav(&samples);
+            no_store((StatusCode::OK, [(header::CONTENT_TYPE, "audio/wav")], wav).into_response())
+        }
+        _ => json_error(StatusCode::SERVICE_UNAVAILABLE, "audio"),
     }
 }
 

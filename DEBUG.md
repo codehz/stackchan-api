@@ -197,6 +197,12 @@ cargo run --release --manifest-path host/Cargo.toml -- serve --device stackchan.
 
 查看页面：`http://127.0.0.1:8080/`（WebRTC + 姿态/PTT/灯环）。CLI 子命令打同一个 HTTP。
 
+抓 hop PCM（16 kHz mono WAV）并打印统计；`serve` 必须在跑：
+
+```bash
+cargo run --release --manifest-path host/Cargo.toml -- capture -o /tmp/mic.wav --seconds 2
+```
+
 ## 常用路径
 
 | 用途 | 路径 |

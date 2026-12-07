@@ -3,6 +3,7 @@
 mod device;
 mod encode;
 mod http;
+mod pcm;
 mod rtc;
 
 use std::path::PathBuf;
@@ -66,6 +67,14 @@ enum Command {
     Snapshot {
         #[arg(short, long)]
         output: Option<PathBuf>,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+    },
+    Capture {
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long, default_value_t = 2.0)]
+        seconds: f32,
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         url: String,
     },
@@ -151,8 +160,58 @@ fn cli_run(command: Command) -> Result<()> {
             }
             Ok(())
         }
+        Command::Capture {
+            output,
+            seconds,
+            url,
+        } => capture_pcm(url, seconds, output),
         Command::Serve { .. } => unreachable!(),
     }
+}
+
+fn capture_pcm(url: String, seconds: f32, output: Option<PathBuf>) -> Result<()> {
+    let seconds = seconds.clamp(0.2, 8.0);
+    let mut reader = ureq::get(&format!("{url}/v1/audio/capture?seconds={seconds}"))
+        .timeout(std::time::Duration::from_secs_f32(seconds + 5.0))
+        .call()
+        .context("capture request")?
+        .into_reader();
+    let mut wav = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut wav).context("capture body")?;
+    if wav.get(..4) != Some(&b"RIFF"[..]) {
+        anyhow::bail!(
+            "expected WAV, got {}",
+            String::from_utf8_lossy(&wav[..wav.len().min(200)])
+        );
+    }
+    if let Some(path) = output {
+        std::fs::write(&path, &wav).with_context(|| path.display().to_string())?;
+        eprintln!("wrote {}", path.display());
+    }
+    let pcm = if wav.len() > 44 { &wav[44..] } else { &[] };
+    let samples = crate::pcm::samples_from_le(pcm);
+    let hop = crate::pcm::analyze(&samples);
+    let voip = crate::pcm::opus_roundtrip(&samples, opus_pure::Application::Voip);
+    let audio = crate::pcm::opus_roundtrip(&samples, opus_pure::Application::Audio);
+    let mut report = serde_json::json!({ "hop": crate::pcm::stats_json(&hop) });
+    match voip {
+        Ok(roundtrip) => {
+            report["opus_voip"] = crate::pcm::stats_json(&crate::pcm::analyze(&roundtrip));
+            report["opus_voip_residual_rms"] =
+                serde_json::json!(crate::pcm::residual_rms(&samples, &roundtrip));
+        }
+        Err(error) => report["opus_voip_error"] = serde_json::json!(error.to_string()),
+    }
+    match audio {
+        Ok(roundtrip) => {
+            report["opus_audio"] = crate::pcm::stats_json(&crate::pcm::analyze(&roundtrip));
+            report["opus_audio_residual_rms"] =
+                serde_json::json!(crate::pcm::residual_rms(&samples, &roundtrip));
+        }
+        Err(error) => report["opus_audio_error"] = serde_json::json!(error.to_string()),
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
 }
 
 fn print_json(url: &str, method: &str, body: Option<serde_json::Value>) -> Result<()> {

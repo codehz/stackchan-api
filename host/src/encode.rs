@@ -62,6 +62,10 @@ pub fn encode_pcm(encoder: &mut OpusEncoder, pcm: &[u8; PCM_BYTES]) -> Result<Ve
     for (index, chunk) in pcm.chunks_exact(2).enumerate() {
         samples[index] = i16::from_le_bytes([chunk[0], chunk[1]]);
     }
+    // One-shot I2S DMA leaves a full-scale click in sample 0 of most 20 ms frames.
+    if samples.len() >= 2 {
+        samples[0] = samples[1];
+    }
     let mut packet = [0u8; MAX_PACKET_BYTES];
     let n = encoder
         .encode_s16(&samples, PCM_BYTES / 2, &mut packet)
