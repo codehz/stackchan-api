@@ -259,6 +259,7 @@ reboot
 ```
 
 - `wifi set` 写入 NVS 后 **不自动连**，打印 `saved; reboot to apply`（避免半配置状态）。
+- 固件私有记录格式（magic、长度、CRC-32）占用 `nvs` 分区首个扇区；不兼容 ESP-IDF NVS 格式，不读写工厂键。
 - 启动：有凭据则 STA；失败则每 10 s 重试，HUD 显示 `wifi: retry`，HTTP 要等有 IP 才听。
 - SSID/密码长度按 IEEE：SSID ≤ 32，密码 8–63。
 - 无 `wifi set` 时设备不发 AP。

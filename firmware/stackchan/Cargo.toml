@@ -16,16 +16,17 @@ esp-println = { version = "0.18.0", features = ["esp32s3"] }
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s3"] }
 
 critical-section = "1.2.0"
-esp-rtos = { version = "0.4.0", features = ["esp32s3", "embassy", "esp-alloc"] }
+esp-rtos = { version = "0.4.0", features = ["esp32s3", "embassy", "esp-alloc", "esp-radio"] }
 esp-radio = { version = "1.0.0-beta.1", features = ["esp32s3", "wifi"] }
 embassy-executor = { version = "0.10", features = ["executor-thread"] }
 esp-alloc = "0.11"
 esp-storage = "0.10"
-embassy-net = { version = "0.9.1", default-features = false, features = ["dhcpv4", "udp", "dns", "tcp", "proto-ipv4", "medium-ip"] }
+embassy-net = { version = "0.9.1", default-features = false, features = ["dhcpv4", "udp", "tcp", "proto-ipv4", "multicast"] }
 edge-nal = "0.7.0"
 edge-mdns = { version = "0.9.0", features = ["edge-nal", "embassy-futures", "embassy-sync", "embassy-time", "io"] }
 embassy-time = "0.5"
 nb = "1"
+static_cell = "2"
 
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html

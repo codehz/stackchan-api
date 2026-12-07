@@ -97,8 +97,7 @@ impl Credentials {
         let password_len = record[5] as usize;
         if ssid_len == 0
             || ssid_len > SSID_MAX
-            || password_len < PASS_MIN
-            || password_len > PASS_MAX
+            || !(PASS_MIN..=PASS_MAX).contains(&password_len)
         {
             return None;
         }
