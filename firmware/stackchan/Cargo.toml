@@ -1,11 +1,11 @@
 [package]
 edition      = "2024"
-name         = "hello"
+name         = "stackchan"
 rust-version = "1.95"
 version      = "0.1.0"
 
 [[bin]]
-name = "hello"
+name = "stackchan"
 path = "./src/bin/main.rs"
 
 [dependencies]

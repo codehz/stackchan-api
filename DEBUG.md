@@ -2,7 +2,7 @@
 
 Stack-chan（ESP32-S3）Rust 固件工作区。
 
-当前固件：`firmware/hello` —— `no_std` hello world，每秒通过 USB-Serial-JTAG 打印一次心跳。
+当前固件：`firmware/stackchan` —— `no_std` 固件骨架，目前仍每秒通过 USB-Serial-JTAG 打印一次心跳。
 
 ## 已验证环境
 
@@ -25,19 +25,19 @@ Stack-chan（ESP32-S3）Rust 固件工作区。
 
 ```bash
 source ~/export-esp.sh          # 每个新终端都要执行：设置 xtensa GCC 的 PATH 和 LIBCLANG_PATH
-cd firmware/hello
+cd firmware/stackchan
 cargo run --release             # 编译 + 烧录 + 串口监控（.cargo/config.toml 的 runner）
 ```
 
 手动分步：
 
 ```bash
-cd firmware/hello
+cd firmware/stackchan
 cargo build --release
 espflash flash --chip esp32s3 --port /dev/ttyACM0 \
-  target/xtensa-esp32s3-none-elf/release/hello
+  target/xtensa-esp32s3-none-elf/release/stackchan
 espflash flash --monitor --chip esp32s3 --port /dev/ttyACM0 \
-  target/xtensa-esp32s3-none-elf/release/hello   # 同时看启动日志
+  target/xtensa-esp32s3-none-elf/release/stackchan   # 同时看启动日志
 ```
 
 正常启动应看到：
@@ -48,7 +48,7 @@ ESP-ROM:esp32s3-20210327
 boot: Loaded app from partition at offset 0x10000
 
 Hello, stackchan! Rust firmware running on ESP32-S3.
-Build: hello 0.1.0
+Build: stackchan 0.1.0
 tick 0 (uptime ~0s)
 tick 1 (uptime ~1s)
 ```
@@ -75,7 +75,7 @@ sudo udevadm trigger --subsystem-match=tty
 sudo usermod -aG uucp "$USER"     # 可选；需重新登录生效
 
 # 4. 生成工程
-esp-generate --headless -o esp32s3 -o esp32s3-wroom-1 -O firmware hello
+esp-generate --headless -o esp32s3 -o esp32s3-wroom-1 -O firmware stackchan
 ```
 
 ## 排查记录（本次实际踩过的坑）
@@ -126,7 +126,7 @@ export PATH="$HOME/.rustup/toolchains/esp/xtensa-esp-elf/esp-16.1.0_20260609/xte
 ```bash
 cargo +esp -V                   # 能输出 1.97.0-nightly 即正常
 rustup run esp rustc -V         # 同样可用
-rustup show active-toolchain    # 在 firmware/hello 下应显示 esp
+rustup show active-toolchain    # 在 firmware/stackchan 下应显示 esp
 ```
 
 不要因为这条报错去重装 espup。
@@ -162,7 +162,7 @@ espflash board-info --port /dev/ttyACM0
 
 ```bash
 timeout 10 script -qec "espflash flash --monitor --chip esp32s3 --port /dev/ttyACM0 \
-  target/xtensa-esp32s3-none-elf/release/hello" /dev/null
+  target/xtensa-esp32s3-none-elf/release/stackchan" /dev/null
 ```
 
 ### 7. 单独 `espflash monitor` 看不到应用输出
@@ -181,15 +181,15 @@ timeout 10 script -qec "espflash flash --monitor --chip esp32s3 --port /dev/ttyA
 
 ## 已知待改进
 
-`firmware/hello/src/bin/main.rs` 的 `#[panic_handler]` 目前是空循环，panic 时无输出。
+`firmware/stackchan/src/bin/main.rs` 的 `#[panic_handler]` 目前是空循环，panic 时无输出。
 后续建议换成 `esp-backtrace`（配 `esp-println`）以便在串口看到 panic 位置。
 
 ## 常用路径
 
 | 用途 | 路径 |
 |---|---|
-| 固件工程 | `firmware/hello` |
+| 固件工程 | `firmware/stackchan` |
 | espup 环境文件 | `~/export-esp.sh` |
 | esp 工具链 | `~/.rustup/toolchains/esp` |
 | 串口 udev 规则 | `/etc/udev/rules.d/99-esp32.rules` |
-| 固件 ELF | `firmware/hello/target/xtensa-esp32s3-none-elf/release/hello` |
+| 固件 ELF | `firmware/stackchan/target/xtensa-esp32s3-none-elf/release/stackchan` |

@@ -2,7 +2,7 @@
 
 状态：v1 设计已拍板，尚未实现。本文是实现合同，不是工作日志。
 
-仓库现状：`firmware/hello` 是 ESP32-S3 `esp-hal` `no_std` 心跳，没有网络、摄像头、舵机。本设计从该工程长出来，替换掉 hello 行为。
+仓库现状：`firmware/stackchan` 是 ESP32-S3 `esp-hal` `no_std` 心跳，没有网络、摄像头、舵机。本设计从该工程长出来，替换掉心跳行为。
 
 ---
 
@@ -52,7 +52,7 @@
 | 脚本 | v1 不跑；handler 即未来 ABI |
 | 额外 | `/health`、半双工对讲、底座 RGB |
 | 音频 | 16 kHz mono PCM16 WebSocket；默认上行听，PTT 才下行 |
-| 运行时 | embassy + esp-hal + esp-wifi，从 `firmware/hello` 长出 |
+| 运行时 | embassy + esp-hal + esp-wifi，从 `firmware/stackchan` 长出 |
 
 实现时自行敲定、不另开设计讨论的默认：
 
@@ -359,7 +359,7 @@ v1 不解释任何脚本。允许的命令名（稳定）：
 
 ## 14. 实现顺序
 
-在 `firmware/hello` 上演进（可改 package 名，仍是这棵树）：
+在 `firmware/stackchan` 上演进（仍是这棵树）：
 
 1. embassy + PSRAM + 双核执行器；串口 CLI + NVS Wi-Fi + STA + mDNS。
 2. LCD HUD + AXP/INA 电量。
@@ -411,4 +411,4 @@ v1 不解释任何脚本。允许的命令名（稳定）：
 |---|---|
 | `docs/DESIGN.md` | 本设计（权威） |
 | `DEBUG.md` | 工具链与烧录，不写产品行为 |
-| `firmware/hello` | 实现落点（演进中改名则更新这里） |
+| `firmware/stackchan` | 实现落点 |
