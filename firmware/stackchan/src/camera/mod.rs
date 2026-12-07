@@ -1,14 +1,22 @@
 //! GC0308 capture, RGB565 → JPEG, and the shared latest-frame slot.
 //!
-//! Capture runs on the second core on a slave-mode LCD_CAM receiver with
-//! ping-pong DMA buffers in PSRAM. Each captured frame is converted to
-//! RGB888 and baseline-JPEG encoded; the newest JPEG is published for the
-//! snapshot and MJPEG endpoints.
+//! Capture runs on the second core on a slave-mode LCD_CAM receiver. The
+//! GDMA bounces through a small internal-SRAM ring buffer; the capture
+//! thread copies each completed line out to the RGB888 scratch buffer in
+//! PSRAM while the sensor keeps streaming. Each frame is then baseline-JPEG
+//! encoded and the newest JPEG is published for the snapshot and MJPEG
+//! endpoints.
 //!
-//! The loop is paced by [`CAPTURE_INTERVAL`]: the DMA is only armed once per
-//! interval, so the frames the sensor produces meanwhile never reach PSRAM
-//! and are neither converted nor encoded. Lowering the publish rate this way
-//! keeps PSRAM/cache traffic and Wi-Fi airtime free for control requests.
+//! The DMA must not land directly in PSRAM: on the ESP32-S3 the GDMA loses
+//! bytes to PSRAM under concurrent cache/Wi-Fi traffic, which shifts the
+//! RGB565 byte stream and produces the "rainbow band" capture glitches.
+//! Internal SRAM absorbs those bus stalls (the same workaround esp32-camera
+//! uses for `CONFIG_CAMERA_PSRAM_DMA=n`).
+//!
+//! The loop is paced by [`CAPTURE_INTERVAL`]: each capture re-arms the DMA,
+//! so the frames the sensor produces while the previous frame is being
+//! encoded never cost anything. Lowering the publish rate this way keeps
+//! PSRAM/cache traffic and Wi-Fi airtime free for control requests.
 
 pub mod gc0308;
 
@@ -20,7 +28,7 @@ use critical_section::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use esp_hal::dma::aligned::DmaAlignedMut;
-use esp_hal::dma::{DmaDescriptor, DmaRxBuf};
+use esp_hal::dma::{DmaDescriptor, DmaRxStreamBuf};
 use esp_hal::lcd_cam::cam::{Camera, Config as CamConfig, EofMode};
 use esp_hal::lcd_cam::{ByteOrder, LcdCam};
 use esp_hal::peripherals::{
@@ -46,11 +54,20 @@ const RGB_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT * 3;
 const JPEG_QUALITY: u8 = 60;
 /// Minimum spacing between captures. GC0308 free-runs at ~30 fps; arming the
 /// DMA less often drops the surplus frames before they cost anything. JPEG
-/// encoding (~130 ms) is the current limiter; this keeps a faster encoder
+/// encoding (~90 ms) is the current limiter; this keeps a faster encoder
 /// inside the design's 5–12 fps band.
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(100);
-/// One descriptor covers up to 4092 bytes; 40 covers a 153 600-byte frame.
-const DESCRIPTORS: usize = 40;
+/// One bounce descriptor holds exactly one QVGA RGB565 line. Keeping the
+/// descriptor size line-aligned means the vsync EOF lands on a line
+/// boundary, so a frame resync never leaves a partial line behind.
+const LINE_BYTES: usize = FRAME_WIDTH * 2;
+/// 24 lines of internal-SRAM bounce space absorb arbitration stalls while
+/// the CPU copies completed lines out to PSRAM.
+const BOUNCE_DESCRIPTORS: usize = 24;
+const BOUNCE_BYTES: usize = BOUNCE_DESCRIPTORS * LINE_BYTES;
+/// A capture that does not complete within this window is abandoned and
+/// retried; the sensor frame period is ~33 ms.
+const CAPTURE_TIMEOUT: Duration = Duration::from_millis(500);
 const PIXEL_CLOCK_HZ: u32 = 20_000_000;
 
 pub struct CameraPeripherals {
@@ -108,7 +125,10 @@ fn publish(seq: u32, jpeg: Arc<alloc::vec::Vec<u8>>) -> Option<Arc<alloc::vec::V
 }
 
 #[repr(align(64))]
-struct Descriptors([DmaDescriptor; DESCRIPTORS]);
+struct BounceDescriptors([DmaDescriptor; BOUNCE_DESCRIPTORS]);
+
+#[repr(align(64))]
+struct BounceBuffer([u8; BOUNCE_BYTES]);
 
 /// Starts the capture/encode loop on the second core so JPEG encoding
 /// cannot stall the Wi-Fi and HTTP tasks on core 0.
@@ -148,75 +168,114 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
         }
     };
 
-    let (buffer_a, buffer_b) = match (make_buffer(0), make_buffer(1)) {
-        (Ok(a), Ok(b)) => (a, b),
-        _ => {
-            println!("camera: DMA buffer allocation failed");
+    let stream = match make_stream() {
+        Ok(stream) => stream,
+        Err(()) => {
+            println!("camera: DMA bounce buffer allocation failed");
             hud::set_camera(false);
             park()
         }
     };
 
     let mut camera = camera;
-    let mut slot_a = Some(buffer_a);
-    let mut slot_b = Some(buffer_b);
-    let mut active = 0usize;
+    let mut stream = stream;
 
     let mut rgb = alloc::vec![0u8; RGB_BYTES];
     let mut jpeg = alloc::vec::Vec::with_capacity(64 * 1024);
     let mut seq = 0u32;
+    let mut dropped = 0u32;
     let mut next_capture = Instant::now();
 
     loop {
         // Pace the sensor readout itself, not just the socket: the DMA is
-        // left unarmed between captures, so surplus frames never enter
-        // PSRAM and never get encoded. The vsync wait is part of the period.
+        // left unarmed between captures, so surplus frames are never copied
+        // out or encoded. The vsync resync is part of the period.
         let now = Instant::now();
         if next_capture > now {
             CurrentThreadHandle::get().delay_until(next_capture);
         }
         next_capture = Instant::now() + CAPTURE_INTERVAL;
 
-        let buffer = if active == 0 {
-            slot_a.take()
-        } else {
-            slot_b.take()
-        };
-        let Some(buffer) = buffer else {
-            continue;
-        };
-
-        let transfer = match camera.receive(buffer) {
+        let deadline = Instant::now() + CAPTURE_TIMEOUT;
+        let mut transfer = match camera.receive(stream) {
             Ok(transfer) => transfer,
-            Err((error, returned_camera, buffer)) => {
+            Err((error, returned_camera, returned_stream)) => {
                 println!("camera: receive setup failed: {error:?}");
                 camera = returned_camera;
-                if active == 0 {
-                    slot_a = Some(buffer);
-                } else {
-                    slot_b = Some(buffer);
-                }
+                stream = returned_stream;
                 continue;
             }
         };
 
-        // Blocking wait: this runs on the second core; core 0 keeps
-        // servicing Wi-Fi, HTTP and motion.
-        let (result, returned_camera, completed) = transfer.wait();
+        // Phase 1 drops the partial frame that was in flight when the DMA
+        // was armed: the sensor free-runs, so the first bytes are an
+        // arbitrary row. Wait for a vsync-only EOF, then start clean.
+        // Phase 2 copies exactly one frame into `rgb` while the DMA keeps
+        // filling the internal bounce ring, which is what makes the capture
+        // immune to PSRAM bus stalls.
+        let filled = (|| {
+            loop {
+                let (chunk_len, eof) = {
+                    let (chunk, eof) = transfer.peek_until_eof();
+                    (chunk.len(), eof)
+                };
+                if chunk_len != 0 {
+                    transfer.consume(chunk_len);
+                } else if eof {
+                    transfer.consume(0);
+                }
+                if eof {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return 0;
+                }
+                core::hint::spin_loop();
+            }
+
+            let mut filled = 0usize;
+            while filled < FRAME_BYTES {
+                let take = {
+                    let chunk = transfer.peek();
+                    if chunk.is_empty() {
+                        if Instant::now() >= deadline {
+                            return 0;
+                        }
+                        core::hint::spin_loop();
+                        continue;
+                    }
+                    let take = core::cmp::min(chunk.len(), FRAME_BYTES - filled);
+                    // A line is 640 bytes, so a properly synced frame is
+                    // even. Odd leftovers mean a short frame; resync.
+                    if !take.is_multiple_of(2) {
+                        return 0;
+                    }
+                    let out_start = filled / 2 * 3;
+                    let out_end = out_start + take / 2 * 3;
+                    rgb565_to_rgb888(&chunk[..take], &mut rgb[out_start..out_end]);
+                    take
+                };
+                if transfer.consume(take) != take {
+                    return 0;
+                }
+                filled += take;
+            }
+            filled
+        })();
+
+        let (returned_camera, returned_stream) = transfer.stop();
         camera = returned_camera;
-        if let Err(error) = result {
-            println!("camera: DMA error: {error:?}");
-            hud::set_camera(false);
-            if active == 0 {
-                slot_a = Some(completed);
-            } else {
-                slot_b = Some(completed);
+        stream = returned_stream;
+
+        if filled != FRAME_BYTES {
+            dropped = dropped.wrapping_add(1);
+            if dropped == 1 || dropped.is_multiple_of(30) {
+                println!("camera: capture resync (dropped={dropped})");
             }
             continue;
         }
 
         let started = Instant::now();
-        rgb565_to_rgb888(completed.as_slice(), &mut rgb);
         jpeg.clear();
         match Encoder::new(&mut jpeg, JPEG_QUALITY).encode(
             &rgb,
@@ -258,13 +317,6 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
                 hud::set_camera(false);
             }
         }
-
-        if active == 0 {
-            slot_a = Some(completed);
-        } else {
-            slot_b = Some(completed);
-        }
-        active ^= 1;
     }
 }
 
@@ -274,37 +326,22 @@ fn park() -> ! {
     }
 }
 
-fn make_buffer(index: usize) -> Result<DmaRxBuf, ()> {
-    static DESC_A: StaticCell<Descriptors> = StaticCell::new();
-    static DESC_B: StaticCell<Descriptors> = StaticCell::new();
+fn make_stream() -> Result<DmaRxStreamBuf, ()> {
+    static DESCRIPTORS: StaticCell<BounceDescriptors> = StaticCell::new();
+    static BUFFER: StaticCell<BounceBuffer> = StaticCell::new();
 
-    let descriptors = if index == 0 {
-        DESC_A.init(Descriptors(
-            [const { DmaDescriptor::EMPTY }; DESCRIPTORS],
-        ))
-    } else {
-        DESC_B.init(Descriptors(
-            [const { DmaDescriptor::EMPTY }; DESCRIPTORS],
-        ))
-    };
+    let descriptors = DESCRIPTORS.init(BounceDescriptors(
+        [const { DmaDescriptor::EMPTY }; BOUNCE_DESCRIPTORS],
+    ));
+    let buffer = BUFFER.init(BounceBuffer([0; BOUNCE_BYTES]));
 
+    // SAFETY: both live in static storage, are 64-byte aligned, and stay
+    // alive for the firmware's lifetime, so the DMA engine sees stable
+    // addresses. The buffer is exactly descriptors × line size, so
+    // `DmaRxStreamBuf` gives every descriptor one line.
     let descriptors = unsafe { DmaAlignedMut::new_unchecked(&mut descriptors.0[..]) };
-    let buffer = unsafe { DmaAlignedMut::new_unchecked(leak_frame()) };
-    DmaRxBuf::new(descriptors, buffer).map_err(|_| ())
-}
-
-fn leak_frame() -> &'static mut [u8] {
-    use core::alloc::Layout;
-
-    let layout = Layout::from_size_align(FRAME_BYTES, 64).expect("valid frame layout");
-    // SAFETY: `alloc_zeroed` returns a unique allocation, leaked for the
-    // lifetime of the firmware so the DMA engine keeps a stable address.
-    let pointer = unsafe { alloc::alloc::alloc_zeroed(layout) };
-    if pointer.is_null() {
-        panic!("camera frame allocation failed");
-    }
-    // SAFETY: non-null, page-aligned, and FRAME_BYTES long.
-    unsafe { core::slice::from_raw_parts_mut(pointer, FRAME_BYTES) }
+    let buffer = unsafe { DmaAlignedMut::new_unchecked(&mut buffer.0[..]) };
+    DmaRxStreamBuf::new(descriptors, buffer).map_err(|_| ())
 }
 
 fn rgb565_to_rgb888(source: &[u8], destination: &mut [u8]) {
