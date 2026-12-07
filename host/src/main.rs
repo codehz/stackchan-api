@@ -74,12 +74,10 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { device, bind } => {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(serve(device, bind))
-        }
+        Command::Serve { device, bind } => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(serve(device, bind)),
         other => cli_run(other),
     }
 }
@@ -140,11 +138,15 @@ fn cli_run(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Snapshot { output, url } => {
-            let mut reader = ureq::get(&format!("{url}/v1/camera/snapshot")).call()?.into_reader();
+            let mut reader = ureq::get(&format!("{url}/v1/camera/snapshot"))
+                .call()?
+                .into_reader();
             let mut bytes = Vec::new();
             std::io::Read::read_to_end(&mut reader, &mut bytes)?;
             match output {
-                Some(path) => std::fs::write(&path, &bytes).with_context(|| path.display().to_string())?,
+                Some(path) => {
+                    std::fs::write(&path, &bytes).with_context(|| path.display().to_string())?
+                }
                 None => std::io::Write::write_all(&mut std::io::stdout(), &bytes)?,
             }
             Ok(())

@@ -134,7 +134,12 @@ pub fn write_jpeg_fragment(seq: u16, jpeg: &[u8], frag_idx: u16, out: &mut [u8])
     Some(UDP_HEADER_LEN + payload.len())
 }
 
-pub fn write_pcm(kind: MediaKind, seq: u16, pcm: &[u8; PCM_BYTES], out: &mut [u8]) -> Option<usize> {
+pub fn write_pcm(
+    kind: MediaKind,
+    seq: u16,
+    pcm: &[u8; PCM_BYTES],
+    out: &mut [u8],
+) -> Option<usize> {
     if !matches!(kind, MediaKind::PcmUp | MediaKind::PcmDown) {
         return None;
     }
@@ -290,9 +295,7 @@ mod tests {
 
     #[test]
     fn parses_look_default_speed() {
-        let request = roundtrip_request(
-            r#"{"id":1,"cmd":"look","yaw_deg":10.5,"pitch_deg":45.0}"#,
-        );
+        let request = roundtrip_request(r#"{"id":1,"cmd":"look","yaw_deg":10.5,"pitch_deg":45.0}"#);
         assert_eq!(request.id, 1);
         assert_eq!(request.cmd, CmdKind::Look);
         assert_eq!(request.yaw_deg, Some(10.5));
