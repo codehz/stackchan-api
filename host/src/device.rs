@@ -15,7 +15,7 @@ use stackchan_proto::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
-use tokio::time::{interval, timeout};
+use tokio::time::{interval_at, timeout, Instant};
 
 #[derive(Clone)]
 pub struct Device {
@@ -215,8 +215,8 @@ async fn supervisor(
             Ok(()) => eprintln!("device: session closed"),
             Err(error) => eprintln!("device: {error:#}"),
         }
-        let _ = inner.jpeg.send(None);
-        let _ = inner.health.send(None);
+        let _ = inner.jpeg.send_replace(None);
+        let _ = inner.health.send_replace(None);
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
@@ -263,11 +263,22 @@ async fn session(
     )
     .await?;
 
-    let (mut reader, mut writer) = tcp.split();
+    let (mut reader, mut writer) = tcp.into_split();
+    let (tcp_tx, mut tcp_rx) = mpsc::channel::<Result<Value>>(8);
+    tokio::spawn(async move {
+        loop {
+            let result = read_frame(&mut reader).await;
+            let failed = result.is_err();
+            if tcp_tx.send(result).await.is_err() || failed {
+                break;
+            }
+        }
+    });
+
     let mut pending: HashMap<u32, oneshot::Sender<Value>> = HashMap::new();
     let mut assembler = JpegAssembler::new();
     let mut pcm_seq = 0u16;
-    let mut keepalive = interval(Duration::from_secs(4));
+    let mut keepalive = interval_at(Instant::now() + Duration::from_secs(4), Duration::from_secs(4));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut udp_buf = [0u8; UDP_MAX_PACKET];
     let mut datagram = [0u8; UDP_MAX_PACKET];
@@ -275,9 +286,8 @@ async fn session(
 
     loop {
         tokio::select! {
-            biased;
-            result = read_frame(&mut reader) => {
-                let value = result?;
+            result = tcp_rx.recv() => {
+                let value = result.ok_or_else(|| anyhow!("tcp reader stopped"))??;
                 ingest_json(inner, &mut pending, value);
             }
             result = udp.recv_from(&mut udp_buf) => {
@@ -322,16 +332,17 @@ async fn session(
             }
         }
     }
+
 }
 
 fn ingest_json(inner: &Inner, pending: &mut HashMap<u32, oneshot::Sender<Value>>, value: Value) {
     if value.get("ev").and_then(Value::as_str) == Some("health") {
-        let _ = inner.health.send(Some(value));
+        let _ = inner.health.send_replace(Some(value));
         return;
     }
     if let Some(id) = value.get("id").and_then(Value::as_u64) {
         if value.get("uptime_ms").is_some() {
-            let _ = inner.health.send(Some(value.clone()));
+            let _ = inner.health.send_replace(Some(value.clone()));
         }
         if let Some(reply) = pending.remove(&(id as u32)) {
             let _ = reply.send(value);
@@ -348,7 +359,7 @@ fn handle_udp(inner: &Inner, assembler: &mut JpegAssembler, packet: &[u8]) {
         MediaKind::Jpeg => match assembler.push(header, payload) {
             Some(frame) => {
                 inner.udp_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = inner.jpeg.send(Some(frame));
+                let _ = inner.jpeg.send_replace(Some(frame));
             }
             None => {}
         },

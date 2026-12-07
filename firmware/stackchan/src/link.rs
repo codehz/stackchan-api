@@ -158,6 +158,8 @@ async fn drive_session(
     udp_buf: &mut [u8; UDP_MAX_PACKET],
     peer: Option<IpEndpoint>,
 ) -> &'static str {
+    let mut tcp_buf = [0u8; 4 + TCP_MAX_FRAME];
+    let mut tcp_have = 0usize;
     loop {
         if dest.is_none() {
             match read_request(socket).await {
@@ -179,19 +181,25 @@ async fn drive_session(
         };
 
         match select4(
-            read_request(socket),
+            socket.wait_read_ready(),
             camera::wait_for_frame(),
             audio_wait,
             select(udp.recv_from(udp_buf), health.next()),
         )
         .await
         {
-            Either4::First(Ok(request)) => {
-                if let Err(reason) = handle_request(socket, dest, ptt, peer, request).await {
-                    return reason;
+            Either4::First(()) => match pull_requests(socket, &mut tcp_buf, &mut tcp_have).await {
+                Ok(requests) => {
+                    for request in requests {
+                        if let Err(reason) =
+                            handle_request(socket, dest, ptt, peer, request).await
+                        {
+                            return reason;
+                        }
+                    }
                 }
-            }
-            Either4::First(Err(reason)) => return reason,
+                Err(reason) => return reason,
+            },
             Either4::Second(()) => {
                 if let (Some(endpoint), Some((seq, jpeg))) = (*dest, camera::latest()) {
                     send_jpeg(udp, endpoint, seq as u16, jpeg.as_slice(), datagram);
@@ -226,6 +234,7 @@ async fn drive_session(
             }
         }
     }
+
 }
 
 async fn handle_request(
@@ -316,6 +325,52 @@ async fn dispatch(
             ok(request.id)
         }
     }
+}
+
+async fn pull_requests(
+    socket: &mut TcpSocket<'_>,
+    buf: &mut [u8],
+    have: &mut usize,
+) -> Result<heapless::Vec<Request, 4>, &'static str> {
+    if *have >= buf.len() {
+        return Err("overflow");
+    }
+    match socket.read(&mut buf[*have..]).await {
+        Ok(0) => return Err("eof"),
+        Ok(n) => *have += n,
+        Err(_) => return Err("read"),
+    }
+    let mut out = heapless::Vec::new();
+    loop {
+        match take_request(buf, have)? {
+            Some(request) => {
+                if out.push(request).is_err() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
+fn take_request(buf: &mut [u8], have: &mut usize) -> Result<Option<Request>, &'static str> {
+    if *have < 4 {
+        return Ok(None);
+    }
+    let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if len == 0 || len > TCP_MAX_FRAME {
+        return Err("length");
+    }
+    if *have < 4 + len {
+        return Ok(None);
+    }
+    let (request, _) =
+        serde_json_core::from_slice::<Request>(&buf[4..4 + len]).map_err(|_| "json")?;
+    let used = 4 + len;
+    buf.copy_within(used..*have, 0);
+    *have -= used;
+    Ok(Some(request))
 }
 
 async fn read_request(socket: &mut TcpSocket<'_>) -> Result<Request, &'static str> {
