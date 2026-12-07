@@ -1,0 +1,343 @@
+//! Audio: ES7210 mic ADC, AW88298 speaker amp and the PCM WebSocket hub.
+//!
+//! I2S0 runs at 16 kHz, 16-bit stereo with a 4.096 MHz MCLK (256 × fs).
+//! RX and TX are independent one-shot DMA loops (1280-byte / 20 ms frames)
+//! rather than stream buffers, matching the camera's proven pattern. The mic
+//! side is downmixed to mono PCM16; the speaker side duplicates mono frames
+//! into both slots. Uplink is muted while push-to-talk is active.
+
+use alloc::boxed::Box;
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::{Channel, TryReceiveError};
+use embassy_sync::pubsub::PubSubChannel;
+use embassy_time::{Duration, Timer};
+use embedded_hal::delay::DelayNs;
+use esp_hal::Async;
+use esp_hal::delay::Delay;
+use esp_hal::dma::{DmaRxBuf, DmaTxBuf};
+use esp_hal::i2s::master::{
+    Channels, DataFormat, I2s, I2sRx, I2sRxDmaTransfer, I2sTx, I2sTxDmaTransfer, TdmConfig,
+};
+use esp_hal::peripherals::{DMA_CH0, GPIO0, GPIO13, GPIO14, GPIO33, GPIO34, I2S0};
+use esp_hal::time::Rate;
+use esp_hal::{dma_rx_buffer, dma_tx_buffer};
+use esp_println::println;
+
+use crate::bsp::BoardI2c;
+
+pub const SAMPLE_RATE_HZ: u32 = 16_000;
+pub const CHUNK_BYTES: usize = 640; // 20 ms of mono PCM16
+const STEREO_CHUNK_BYTES: usize = CHUNK_BYTES * 2;
+const RX_FRAME_BYTES: usize = STEREO_CHUNK_BYTES;
+
+type RxTransfer = I2sRxDmaTransfer<'static, Async, DmaRxBuf>;
+type TxTransfer = I2sTxDmaTransfer<'static, Async, DmaTxBuf>;
+
+pub struct Audio {
+    tx: I2sTx<'static, Async>,
+    first_transfer: RxTransfer,
+}
+
+static UPLINK: PubSubChannel<CriticalSectionRawMutex, [u8; CHUNK_BYTES], 8, 4, 1> =
+    PubSubChannel::new();
+static DOWNLINK: Channel<CriticalSectionRawMutex, [u8; CHUNK_BYTES], 4> = Channel::new();
+static PTT_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static AUDIO_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn ready() -> bool {
+    AUDIO_READY.load(Ordering::Acquire)
+}
+
+pub type UplinkSubscriber =
+    embassy_sync::pubsub::Subscriber<'static, CriticalSectionRawMutex, [u8; CHUNK_BYTES], 8, 4, 1>;
+
+pub fn subscribe() -> Option<UplinkSubscriber> {
+    UPLINK.subscriber().ok()
+}
+
+pub fn ptt_begin() {
+    PTT_ACTIVE.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn ptt_end() {
+    let _ = PTT_ACTIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+        count.checked_sub(1)
+    });
+    while DOWNLINK.try_receive().is_ok() {}
+}
+
+pub fn ptt_active() -> bool {
+    PTT_ACTIVE.load(Ordering::Acquire) > 0
+}
+
+/// Clears PTT state after a lock lapse; the next `ptt on` must re-check the
+/// lock anyway.
+pub fn force_ptt_off() {
+    PTT_ACTIVE.store(0, Ordering::Release);
+    while DOWNLINK.try_receive().is_ok() {}
+}
+
+pub fn send_downlink(bytes: &[u8]) -> bool {
+    let mut sent = false;
+    for chunk in bytes.chunks(CHUNK_BYTES) {
+        let mut frame = [0u8; CHUNK_BYTES];
+        frame[..chunk.len()].copy_from_slice(chunk);
+        sent |= DOWNLINK.try_send(frame).is_ok();
+    }
+    sent
+}
+
+pub fn drain_downlink() -> Result<[u8; CHUNK_BYTES], TryReceiveError> {
+    DOWNLINK.try_receive()
+}
+
+/// Builds I2S0 and starts the first RX transfer so MCLK/BCLK/WS run before
+/// the ES7210 is touched over I²C.
+pub fn setup(
+    i2s: I2S0<'static>,
+    dma: DMA_CH0<'static>,
+    mclk: GPIO0<'static>,
+    bclk: GPIO34<'static>,
+    ws: GPIO33<'static>,
+    din: GPIO14<'static>,
+    dout: GPIO13<'static>,
+) -> Result<Audio, &'static str> {
+    let config = TdmConfig::new_tdm_philips()
+        .with_sample_rate(Rate::from_hz(SAMPLE_RATE_HZ))
+        .with_data_format(DataFormat::Data16Channel16)
+        .with_channels(Channels::STEREO);
+
+    let i2s = I2s::new(i2s, dma, config).map_err(|_| "I2S0 config rejected")?;
+    let i2s = i2s.with_mclk(mclk).into_async();
+
+    let rx = i2s
+        .i2s_rx
+        .with_bclk(bclk)
+        .with_ws(ws)
+        .with_din(din)
+        .build();
+    let tx = i2s.i2s_tx.with_dout(dout).build();
+
+    let first_buffer = dma_rx_buffer!(RX_FRAME_BYTES).map_err(|_| "RX buffer setup failed")?;
+    let first_transfer = rx
+        .read(first_buffer)
+        .map_err(|_| "I2S RX DMA start failed")?;
+
+    Ok(Audio {
+        tx,
+        first_transfer,
+    })
+}
+
+/// Initialises both codecs over blocking I²C. Must run after [`setup`].
+pub fn init_codecs(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), CodecError> {
+    init_aw88298(i2c, delay)?;
+    init_es7210(i2c, delay)?;
+    AUDIO_READY.store(true, Ordering::Release);
+    crate::hud::set_mic(true);
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum CodecError {
+    I2c(esp_hal::i2c::master::Error),
+    BadChipId(u16),
+}
+
+impl From<esp_hal::i2c::master::Error> for CodecError {
+    fn from(error: esp_hal::i2c::master::Error) -> Self {
+        Self::I2c(error)
+    }
+}
+
+const ES7210_ADDRESS: u8 = 0x40;
+const AW88298_ADDRESS: u8 = 0x36;
+
+fn init_es7210(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), CodecError> {
+    write_reg8(i2c, ES7210_ADDRESS, 0x00, 0x71)?;
+    delay.delay_ms(5);
+    write_reg8(i2c, ES7210_ADDRESS, 0x00, 0x41)?;
+    delay.delay_ms(5);
+
+    // 4.096 MHz MCLK (256 x 16 kHz): adc_div=1, doubler on, dll bypassed.
+    write_reg8(i2c, ES7210_ADDRESS, 0x02, 0xC1)?;
+    write_reg8(i2c, ES7210_ADDRESS, 0x07, 0x20)?;
+    write_reg8(i2c, ES7210_ADDRESS, 0x04, 0x01)?;
+    write_reg8(i2c, ES7210_ADDRESS, 0x05, 0x00)?;
+
+    write_reg8(i2c, ES7210_ADDRESS, 0x01, 0b0011_0000)?;
+    write_reg8(i2c, ES7210_ADDRESS, 0x06, 0x00)?;
+    write_reg8(i2c, ES7210_ADDRESS, 0x40, 0x43)?;
+    for register in [0x47, 0x48, 0x49, 0x4A] {
+        write_reg8(i2c, ES7210_ADDRESS, register, 0x08)?;
+    }
+    write_reg8(i2c, ES7210_ADDRESS, 0x4B, 0x00)?;
+    write_reg8(i2c, ES7210_ADDRESS, 0x4C, 0xFF)?;
+    write_reg8(i2c, ES7210_ADDRESS, 0x43, 0x1A)?;
+    write_reg8(i2c, ES7210_ADDRESS, 0x44, 0x1A)?;
+    write_reg8(i2c, ES7210_ADDRESS, 0x40, 0x43)?;
+    write_reg8(i2c, ES7210_ADDRESS, 0x00, 0x71)?;
+    write_reg8(i2c, ES7210_ADDRESS, 0x00, 0x41)?;
+    Ok(())
+}
+
+fn init_aw88298(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), CodecError> {
+    delay.delay_ms(5);
+    let mut id = [0u8; 2];
+    i2c.write_read(AW88298_ADDRESS, &[0x00], &mut id)?;
+    let chip_id = u16::from_be_bytes(id);
+    if chip_id != 0x1852 {
+        return Err(CodecError::BadChipId(chip_id));
+    }
+
+    write_reg16(i2c, AW88298_ADDRESS, 0x00, 0x55AA)?;
+    delay.delay_ms(5);
+    write_reg16(i2c, AW88298_ADDRESS, 0x04, 0x4040)?;
+    write_reg16(i2c, AW88298_ADDRESS, 0x05, 0x0009)?; // muted
+    write_reg16(i2c, AW88298_ADDRESS, 0x06, 0x3CC4)?; // 16 kHz
+    write_reg16(i2c, AW88298_ADDRESS, 0x0C, 0x3064)?; // -24 dB + AGC preset
+    write_reg16(i2c, AW88298_ADDRESS, 0x61, 0x0673)?; // boost off
+    delay.delay_ms(5);
+    write_reg16(i2c, AW88298_ADDRESS, 0x05, 0x0008)?; // unmute
+    Ok(())
+}
+
+fn write_reg8(
+    i2c: &mut BoardI2c,
+    address: u8,
+    register: u8,
+    value: u8,
+) -> Result<(), CodecError> {
+    i2c.write(address, &[register, value])?;
+    Ok(())
+}
+
+fn write_reg16(
+    i2c: &mut BoardI2c,
+    address: u8,
+    register: u8,
+    value: u16,
+) -> Result<(), CodecError> {
+    let bytes = value.to_be_bytes();
+    i2c.write(address, &[register, bytes[0], bytes[1]])?;
+    Ok(())
+}
+
+/// Keeps the audio future out of embassy's `Send` requirement, like HTTP.
+struct SendFuture(Pin<Box<dyn Future<Output = ()>>>);
+
+// SAFETY: the future is owned and polled exclusively by one core-0 task.
+unsafe impl Send for SendFuture {}
+
+#[embassy_executor::task]
+async fn audio_runner(future: SendFuture) {
+    future.0.await;
+}
+
+pub fn spawn(spawner: &embassy_executor::Spawner, audio: Audio) {
+    let future = Box::pin(async move { run(audio).await });
+    spawner.spawn(audio_runner(SendFuture(future)).unwrap());
+}
+
+async fn run(audio: Audio) {
+    let Audio {
+        tx,
+        first_transfer,
+    } = audio;
+    let publisher = UPLINK.publisher().expect("uplink publisher slot");
+    let (_, _) = embassy_futures::join::join(
+        rx_loop(first_transfer, &publisher),
+        tx_loop(tx),
+    )
+    .await;
+}
+
+async fn rx_loop(
+    first_transfer: RxTransfer,
+    publisher: &embassy_sync::pubsub::Publisher<'static, CriticalSectionRawMutex, [u8; CHUNK_BYTES], 8, 4, 1>,
+) {
+    let mut transfer = first_transfer;
+
+    loop {
+        let (result, i2s, buffer) = transfer.wait_async().await;
+        if result.is_err() {
+            println!("audio: RX DMA error");
+        }
+
+        if !ptt_active() {
+            let stereo = buffer.as_slice();
+            let mut mono = [0u8; CHUNK_BYTES];
+            downmix(stereo, &mut mono);
+            let _ = publisher.try_publish(mono);
+        }
+
+
+        transfer = match i2s.read(buffer) {
+            Ok(transfer) => transfer,
+            Err(_) => {
+                println!("audio: RX restart failed");
+                Timer::after(Duration::from_millis(50)).await;
+                return;
+            }
+        };
+    }
+}
+
+async fn tx_loop(mut i2s: I2sTx<'static, Async>) {
+    let mut buffer = match dma_tx_buffer!(RX_FRAME_BYTES) {
+        Ok(buffer) => buffer,
+        Err(_) => return,
+    };
+    let silence = [0u8; RX_FRAME_BYTES];
+
+    loop {
+        let frame = if ptt_active() {
+            match drain_downlink() {
+                Ok(mono) => mono_to_stereo(&mono),
+                Err(_) => silence,
+            }
+        } else {
+            silence
+        };
+        buffer.as_mut_slice()[..RX_FRAME_BYTES].copy_from_slice(&frame);
+
+        let transfer = match i2s.write(buffer) {
+            Ok(transfer) => transfer,
+            Err(_) => {
+                println!("audio: TX write failed");
+                Timer::after(Duration::from_millis(50)).await;
+                return;
+            }
+        };
+        let (result, returned_i2s, returned_buffer) = transfer.wait_async().await;
+        i2s = returned_i2s;
+        buffer = returned_buffer;
+        if result.is_err() {
+            println!("audio: TX DMA error");
+        }
+    }
+}
+
+fn downmix(stereo: &[u8], mono: &mut [u8]) {
+    for (frame, output) in stereo.chunks_exact(4).zip(mono.chunks_exact_mut(2)) {
+        let left = i16::from_le_bytes([frame[0], frame[1]]) as i32;
+        let right = i16::from_le_bytes([frame[2], frame[3]]) as i32;
+        let mixed = ((left + right) / 2) as i16;
+        output.copy_from_slice(&mixed.to_le_bytes());
+    }
+}
+
+fn mono_to_stereo(mono: &[u8]) -> [u8; RX_FRAME_BYTES] {
+    let mut out = [0u8; RX_FRAME_BYTES];
+    for (sample, frame) in mono.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
+        frame[0] = sample[0];
+        frame[1] = sample[1];
+        frame[2] = sample[0];
+        frame[3] = sample[1];
+    }
+    out
+}

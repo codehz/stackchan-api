@@ -14,6 +14,7 @@ esp-println = { version = "0.18.0", features = ["esp32s3"] }
 
 
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s3"] }
+esp-backtrace = { version = "0.20.0", features = ["esp32s3", "println", "panic-handler"] }
 
 critical-section = "1.2.0"
 esp-rtos = { version = "0.4.0", features = ["esp32s3", "embassy", "esp-alloc", "esp-radio"] }
@@ -31,10 +32,11 @@ mipidsi = "0.10"
 embedded-graphics = "0.8"
 embedded-io-async = "0.7"
 embassy-sync = "0.8"
-picoserve = { version = "0.21", features = ["embassy", "json", "alloc"] }
+picoserve = { version = "0.21", features = ["embassy", "json", "alloc", "ws"] }
 serde = { version = "1", default-features = false, features = ["derive"] }
 heapless = "0.9"
 jpeg-encoder = { version = "0.7.1", default-features = false }
+embassy-futures = "0.1"
 
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html

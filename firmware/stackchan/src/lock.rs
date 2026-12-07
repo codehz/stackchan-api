@@ -10,7 +10,7 @@ use critical_section::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 use esp_println::println;
 
-use crate::{hud, motion};
+use crate::{audio, hud, motion};
 
 pub const TTL_MS: u64 = 3000;
 const CHECK_PERIOD_MS: u64 = 100;
@@ -193,6 +193,7 @@ pub async fn lock_task() -> ! {
         Timer::after(Duration::from_millis(CHECK_PERIOD_MS)).await;
         if take_expired() {
             println!("lock: expired, stopping");
+            audio::force_ptt_off();
             if let Err(error) = motion::stop().await {
                 println!("lock: stop failed: {error:?}");
             }

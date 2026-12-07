@@ -189,8 +189,8 @@ timeout 10 script -qec "espflash flash --monitor --chip esp32s3 --port /dev/ttyA
 
 ## 已知待改进
 
-`firmware/stackchan/src/bin/main.rs` 的 `#[panic_handler]` 目前是空循环，panic 时无输出。
-后续建议换成 `esp-backtrace`（配 `esp-println`）以便在串口看到 panic 位置。
+固件已使用 `esp-backtrace`（配 `esp-println`）输出 panic 与调用栈。
+查看页面：`http://192.168.100.202/`（MJPEG + 控制锁/姿态/PTT/灯环）。
 
 ## 常用路径
 

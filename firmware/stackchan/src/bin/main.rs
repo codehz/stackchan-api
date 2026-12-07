@@ -10,7 +10,9 @@
 extern crate alloc;
 
 use embassy_executor::Spawner;
+use embedded_hal::delay::DelayNs;
 use embassy_time::{Duration, Timer};
+use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
 use esp_hal::ram;
@@ -18,6 +20,7 @@ use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{Config as UartConfig, Uart};
 use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
 use esp_println::println;
+use stackchan::audio;
 use stackchan::bsp;
 use stackchan::camera;
 use stackchan::hud;
@@ -25,11 +28,6 @@ use stackchan::lock;
 use stackchan::motion;
 use stackchan::net::wifi_task;
 use stackchan::provision::{Credentials, Store, cli_task};
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {}
-}
 
 // This creates a default app-descriptor required by the esp-idf bootloader.
 // For more information see: <https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/app_image_format.html#application-description>
@@ -67,6 +65,27 @@ async fn main(spawner: Spawner) -> ! {
     match camera::gc0308::init(&mut i2c, &mut delay) {
         Ok(()) => println!("camera: GC0308 ready"),
         Err(error) => println!("camera: init failed: {error:?}"),
+    }
+
+    match audio::setup(
+        peripherals.I2S0,
+        peripherals.DMA_CH0,
+        peripherals.GPIO0,
+        peripherals.GPIO34,
+        peripherals.GPIO33,
+        peripherals.GPIO14,
+        peripherals.GPIO13,
+    ) {
+        Ok(audio) => {
+            // Let MCLK/BCLK run before touching the ES7210.
+            delay.delay_ms(30);
+            match audio::init_codecs(&mut i2c, &mut delay) {
+                Ok(()) => println!("audio: ES7210 + AW88298 ready"),
+                Err(error) => println!("audio: codec init failed: {error:?}"),
+            }
+            audio::spawn(&spawner, audio);
+        }
+        Err(error) => println!("audio: I2S setup failed: {error}"),
     }
 
     match bsp::init_display(

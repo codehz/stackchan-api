@@ -19,7 +19,7 @@ use static_cell::StaticCell;
 use crate::hud;
 use crate::provision::Credentials;
 
-static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
+static RESOURCES: StaticCell<StackResources<16>> = StaticCell::new();
 
 /// Connects the station and then runs the network stack forever.
 #[embassy_executor::task]
