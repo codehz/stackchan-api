@@ -13,3 +13,8 @@ target = "xtensa-esp32s3-none-elf"
 
 [unstable]
 build-std = ["core", "alloc"]
+
+[env]
+# One persistent event subscriber is used to detect deauths; leave headroom for
+# connect/disconnect handshakes.
+ESP_RADIO_CONFIG_EVENT_CHANNEL_SUBSCRIBERS = "4"

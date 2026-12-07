@@ -18,9 +18,9 @@ use embassy_time::{Duration, Timer};
 use embedded_hal::delay::DelayNs;
 use esp_hal::Async;
 use esp_hal::delay::Delay;
-use esp_hal::dma::{DmaRxBuf, DmaTxBuf};
+use esp_hal::dma::DmaRxBuf;
 use esp_hal::i2s::master::{
-    Channels, DataFormat, I2s, I2sRx, I2sRxDmaTransfer, I2sTx, I2sTxDmaTransfer, TdmConfig,
+    Channels, DataFormat, I2s, I2sRxDmaTransfer, I2sTx, TdmConfig,
 };
 use esp_hal::peripherals::{DMA_CH0, GPIO0, GPIO13, GPIO14, GPIO33, GPIO34, I2S0};
 use esp_hal::time::Rate;
@@ -35,7 +35,6 @@ const STEREO_CHUNK_BYTES: usize = CHUNK_BYTES * 2;
 const RX_FRAME_BYTES: usize = STEREO_CHUNK_BYTES;
 
 type RxTransfer = I2sRxDmaTransfer<'static, Async, DmaRxBuf>;
-type TxTransfer = I2sTxDmaTransfer<'static, Async, DmaTxBuf>;
 
 pub struct Audio {
     tx: I2sTx<'static, Async>,

@@ -18,8 +18,16 @@ use static_cell::StaticCell;
 
 use crate::hud;
 use crate::provision::Credentials;
+use crate::{audio, motion};
 
 static RESOURCES: StaticCell<StackResources<16>> = StaticCell::new();
+
+/// Polls the embassy-net runner so the stack keeps working after the initial
+/// association (and across reconnects).
+#[embassy_executor::task]
+async fn network_runner(mut runner: embassy_net::Runner<'static, Interface>) {
+    runner.run().await
+}
 
 /// Connects the station and then runs the network stack forever.
 #[embassy_executor::task]
@@ -73,13 +81,14 @@ pub async fn wifi_task(
             Ok(Err(error)) => println!("wifi: connect failed ({error:?}), retry in 10s"),
             Err(_) => println!("wifi: connect timed out, retry in 10s"),
         }
+        let _ = controller.disconnect_async().await;
         hud::set_wifi_retry(credentials.ssid());
         Timer::after(Duration::from_secs(10)).await;
     }
     let rssi = controller.rssi().unwrap_or(-128) as i16;
     let ssid = hud::Ssid::new(credentials.ssid()).expect("credentials are validated on save");
 
-    let (stack, mut runner) = embassy_net::new(
+    let (stack, runner) = embassy_net::new(
         interface,
         Config::dhcpv4(Default::default()),
         RESOURCES.init(StackResources::new()),
@@ -88,9 +97,36 @@ pub async fn wifi_task(
     spawner.spawn(net_status(stack, ssid, rssi).unwrap());
     spawner.spawn(mdns::mdns_task(stack).unwrap());
     crate::http::spawn(&spawner, stack);
+    spawner.spawn(network_runner(runner).unwrap());
 
-    // Keeps the controller alive and drives DHCP/socket processing.
-    runner.run().await
+    // The controller must outlive the stack; supervise deauths so a dropped
+    // link does not leave the device off the air until the next reset.
+    loop {
+        match controller.wait_for_disconnect_async().await {
+            Ok(info) => println!("wifi: disconnected ({info:?}), reconnecting"),
+            Err(error) => println!("wifi: wait_for_disconnect failed: {error:?}"),
+        }
+        hud::set_wifi_retry(credentials.ssid());
+        let _ = motion::stop().await;
+        audio::force_ptt_off();
+        loop {
+            match with_timeout(Duration::from_secs(15), controller.connect_async()).await {
+                Ok(Ok(info)) => {
+                    println!(
+                        "wifi: reconnected ssid={} channel={}",
+                        info.ssid.as_str(),
+                        info.channel
+                    );
+                    break;
+                }
+                Ok(Err(error)) => println!("wifi: reconnect failed ({error:?}), retry in 10s"),
+                Err(_) => println!("wifi: reconnect timed out, retry in 10s"),
+            }
+            let _ = controller.disconnect_async().await;
+            hud::set_wifi_retry(credentials.ssid());
+            Timer::after(Duration::from_secs(10)).await;
+        }
+    }
 }
 
 #[embassy_executor::task]
