@@ -48,15 +48,16 @@ ESP-ROM:esp32s3-20210327
 boot: Loaded app from partition at offset 0x10000
 
 pmu: rails up, LCD reset released
+py32: servo power enabled
 lcd: ILI9342C ready
+pmu: battery 97%
+motion: servos ready yaw=0.3 pitch=45.3
 
-stackchan 0.1.0 starting on ESP32-S3
+stackchan 0.1.0 starting on ESP32-S3 (reset: Some(CoreSw))
 wifi: no credentials
 wifi: idle until credentials are set
-tick 0
-serial: wifi show | wifi set <ssid> <password> | wifi clear | reboot
-pmu: battery 88%
-tick 1
+serial: wifi show|set|clear, look <yaw> <pitch> [speed], spin <vel>, stop, home, pose, reboot
+ip=none yaw=0.3 pitch=45.3 spinning=false lock=free batt=97%
 ```
 
 ## 一次性安装（复现用）

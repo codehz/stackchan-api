@@ -166,6 +166,48 @@ pub async fn hud_task(mut display: LcdDisplay, mut i2c: BoardI2c) -> ! {
     }
 }
 
+/// One-line status on the USB serial port, matching the HUD source.
+#[embassy_executor::task]
+pub async fn serial_status_task() -> ! {
+    loop {
+        let status = snapshot();
+        let mut line = Line::new();
+        match status.ip {
+            Some(ip) => {
+                let _ = write!(&mut line, "ip={ip}");
+            }
+            None => {
+                let _ = write!(&mut line, "ip=none");
+            }
+        }
+        match (status.yaw_deg, status.pitch_deg) {
+            (Some(yaw), Some(pitch)) => {
+                let _ = write!(
+                    &mut line,
+                    " yaw={yaw:.1} pitch={pitch:.1} spinning={}",
+                    status.spinning
+                );
+            }
+            _ => {
+                let _ = write!(&mut line, " yaw=-- pitch=--");
+            }
+        }
+        match status.lock_remaining_ms {
+            Some(remaining) => {
+                let _ = write!(&mut line, " lock={:.1}s", remaining as f32 / 1000.0);
+            }
+            None => {
+                let _ = write!(&mut line, " lock=free");
+            }
+        }
+        if let Some(percent) = status.battery_percent {
+            let _ = write!(&mut line, " batt={percent}%");
+        }
+        println!("{}", line.as_str());
+        Timer::after(Duration::from_secs(1)).await;
+    }
+}
+
 fn render(display: &mut LcdDisplay, status: &Status) {
     static DRAW_FAILED_LOGGED: AtomicBool = AtomicBool::new(false);
     if display.clear(Rgb565::BLACK).is_err() && !DRAW_FAILED_LOGGED.swap(true, Ordering::Relaxed) {

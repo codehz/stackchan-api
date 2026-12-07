@@ -13,6 +13,7 @@ use esp_hal::Blocking;
 use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
 use esp_println::println;
 
+use crate::motion;
 use crate::provision::store::CredentialError;
 
 const LINE_MAX: usize = 96;
@@ -20,7 +21,7 @@ const LINE_MAX: usize = 96;
 /// Serial CLI. Owns the USB-Serial/JTAG receiver and the credential store.
 #[embassy_executor::task]
 pub async fn cli_task(mut usb: UsbSerialJtag<'static, Blocking>, mut store: Option<Store>) -> ! {
-    println!("serial: wifi show | wifi set <ssid> <password> | wifi clear | reboot");
+    println!("serial: wifi show|set|clear, look <yaw> <pitch> [speed], spin <vel>, stop, home, pose, reboot");
 
     let mut line = [0u8; LINE_MAX];
     let mut len = 0;
@@ -36,7 +37,7 @@ pub async fn cli_task(mut usb: UsbSerialJtag<'static, Blocking>, mut store: Opti
         match byte {
             b'\r' | b'\n' => {
                 if len > 0 {
-                    handle_line(&line[..len], &mut store);
+                    handle_line(&line[..len], &mut store).await;
                     len = 0;
                 }
             }
@@ -50,7 +51,7 @@ pub async fn cli_task(mut usb: UsbSerialJtag<'static, Blocking>, mut store: Opti
     }
 }
 
-fn handle_line(bytes: &[u8], store: &mut Option<Store>) {
+async fn handle_line(bytes: &[u8], store: &mut Option<Store>) {
     let Ok(line) = core::str::from_utf8(bytes) else {
         println!("err: input is not UTF-8");
         return;
@@ -67,11 +68,57 @@ fn handle_line(bytes: &[u8], store: &mut Option<Store>) {
 
     match command {
         "wifi" => handle_wifi(args, store),
+        "look" => handle_look(args).await,
+        "spin" => handle_spin(args).await,
+        "stop" => report_pose(motion::stop().await),
+        "home" => report_pose(motion::home().await),
+        "pose" => report_pose(motion::refresh_pose().await),
         "reboot" => {
             println!("rebooting");
             esp_hal::system::software_reset();
         }
         _ => println!("err: unknown command `{line}`"),
+    }
+}
+
+async fn handle_look(args: &str) {
+    let mut args = args.split_ascii_whitespace();
+    let yaw = args.next().and_then(|value| value.parse::<f32>().ok());
+    let pitch = args.next().and_then(|value| value.parse::<f32>().ok());
+    let speed = args
+        .next()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(500);
+
+    match (yaw, pitch) {
+        (Some(yaw), Some(pitch)) => report_pose(motion::look(yaw, pitch, speed).await),
+        _ => println!("err: usage: look <yaw_deg> <pitch_deg> [speed]"),
+    }
+}
+
+async fn handle_spin(args: &str) {
+    let Some(velocity) = args
+        .split_ascii_whitespace()
+        .next()
+        .and_then(|value| value.parse::<i16>().ok())
+    else {
+        println!("err: usage: spin <yaw_vel -1000..1000>");
+        return;
+    };
+
+    match motion::spin(velocity).await {
+        Ok(()) => println!("spinning {velocity}"),
+        Err(error) => println!("err: motion {error:?}"),
+    }
+}
+
+fn report_pose(result: Result<motion::Pose, motion::MotionError>) {
+    match result {
+        Ok(pose) => println!(
+            "pose yaw={:.1} pitch={:.1} spinning={}",
+            pose.yaw_deg, pose.pitch_deg, pose.spinning
+        ),
+        Err(error) => println!("err: motion {error:?}"),
     }
 }
 

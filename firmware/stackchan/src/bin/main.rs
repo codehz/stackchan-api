@@ -15,10 +15,12 @@ use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
 use esp_hal::ram;
 use esp_hal::timer::timg::TimerGroup;
+use esp_hal::uart::{Config as UartConfig, Uart};
 use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
 use esp_println::println;
 use stackchan::bsp;
 use stackchan::hud;
+use stackchan::motion;
 use stackchan::net::wifi_task;
 use stackchan::provision::{Credentials, Store, cli_task};
 
@@ -56,6 +58,10 @@ async fn main(spawner: Spawner) -> ! {
         Ok(()) => println!("pmu: rails up, LCD reset released"),
         Err(error) => println!("pmu: init failed: {error:?}"),
     }
+    match bsp::enable_servo_power(&mut i2c, &mut delay) {
+        Ok(()) => println!("py32: servo power enabled"),
+        Err(error) => println!("py32: servo power failed: {error:?}"),
+    }
     match bsp::init_display(
         peripherals.SPI2,
         peripherals.GPIO36,
@@ -70,6 +76,21 @@ async fn main(spawner: Spawner) -> ! {
         Err(error) => println!("lcd: {error}"),
     }
 
+    let uart = match Uart::new(
+        peripherals.UART1,
+        UartConfig::default().with_baudrate(1_000_000),
+    ) {
+        Ok(uart) => uart
+            .with_tx(peripherals.GPIO6)
+            .with_rx(peripherals.GPIO7)
+            .into_async(),
+        Err(error) => {
+            println!("motion: UART1 config failed: {error:?}");
+            idle().await
+        }
+    };
+    motion::init(uart).await;
+
     let mut store = match Store::open(peripherals.FLASH) {
         Ok(store) => Some(store),
         Err(error) => {
@@ -80,8 +101,9 @@ async fn main(spawner: Spawner) -> ! {
 
     println!();
     println!(
-        "stackchan {} starting on ESP32-S3",
-        env!("CARGO_PKG_VERSION")
+        "stackchan {} starting on ESP32-S3 (reset: {:?})",
+        env!("CARGO_PKG_VERSION"),
+        esp_hal::system::reset_reason()
     );
     let credentials: Option<Credentials> = match store.as_mut() {
         Some(store) => match store.load() {
@@ -121,10 +143,12 @@ async fn main(spawner: Spawner) -> ! {
         }
     }
 
-    let mut tick: u32 = 0;
+    spawner.spawn(hud::serial_status_task().unwrap());
+    idle().await
+}
+
+async fn idle() -> ! {
     loop {
-        println!("tick {tick}");
-        tick = tick.wrapping_add(1);
-        Timer::after(Duration::from_secs(1)).await;
+        Timer::after(Duration::from_secs(3600)).await;
     }
 }

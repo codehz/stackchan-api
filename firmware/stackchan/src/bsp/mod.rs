@@ -88,6 +88,24 @@ pub fn init_power(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), esp_hal::
     Ok(())
 }
 
+/// Raises the servo power rail: PY32 pin 0 as push-pull output, high.
+pub fn enable_servo_power(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), esp_hal::i2c::master::Error> {
+    const PY32_ADDRESS: u8 = 0x6F;
+    const REG_DIR_LO: u8 = 0x03;
+    const REG_OUT_LO: u8 = 0x05;
+    const REG_PULLUP_LO: u8 = 0x09;
+
+    for register in [REG_DIR_LO, REG_PULLUP_LO, REG_OUT_LO] {
+        let mut value = [0u8];
+        i2c.write_read(PY32_ADDRESS, &[register], &mut value)?;
+        value[0] |= 1;
+        i2c.write(PY32_ADDRESS, &[register, value[0]])?;
+    }
+    // Let the servo rail settle before any SCS traffic.
+    delay.delay_ms(200);
+    Ok(())
+}
+
 /// Battery state-of-charge from the AXP2101 fuel gauge, in percent.
 pub fn battery_percent(i2c: &mut BoardI2c) -> Result<u8, esp_hal::i2c::master::Error> {
     let mut value = [0u8];
