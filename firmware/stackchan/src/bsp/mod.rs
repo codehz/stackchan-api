@@ -17,6 +17,7 @@ pub const AXP2101_ADDRESS: u8 = 0x34;
 pub const AW9523_ADDRESS: u8 = 0x58;
 
 const AXP_REG_BAT_GAUGE: u8 = 0xA4;
+const AXP_REG_BAT_ADC_HI: u8 = 0x34;
 
 /// CoreS3 AXP2101 defaults: audio/camera/screen rails, power-key timing and
 /// the ADC block. Register values from the M5Stack reference init.
@@ -104,6 +105,13 @@ pub fn enable_servo_power(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), e
     // Let the servo rail settle before any SCS traffic.
     delay.delay_ms(200);
     Ok(())
+}
+
+/// Battery voltage in millivolts from the AXP2101 ADC (14-bit, mV).
+pub fn battery_mv(i2c: &mut BoardI2c) -> Result<u16, esp_hal::i2c::master::Error> {
+    let mut adc = [0u8; 2];
+    i2c.write_read(AXP2101_ADDRESS, &[AXP_REG_BAT_ADC_HI], &mut adc)?;
+    Ok((((adc[0] & 0x3F) as u16) << 8) | adc[1] as u16)
 }
 
 /// Battery state-of-charge from the AXP2101 fuel gauge, in percent.

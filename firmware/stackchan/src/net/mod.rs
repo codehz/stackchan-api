@@ -87,6 +87,7 @@ pub async fn wifi_task(
     );
     spawner.spawn(net_status(stack, ssid, rssi).unwrap());
     spawner.spawn(mdns::mdns_task(stack).unwrap());
+    spawner.spawn(crate::http::http_task(stack).unwrap());
 
     // Keeps the controller alive and drives DHCP/socket processing.
     runner.run().await

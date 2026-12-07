@@ -50,7 +50,7 @@ boot: Loaded app from partition at offset 0x10000
 pmu: rails up, LCD reset released
 py32: servo power enabled
 lcd: ILI9342C ready
-pmu: battery 97%
+pmu: battery 95% 4090mV
 motion: servos ready yaw=0.3 pitch=45.3
 
 stackchan 0.1.0 starting on ESP32-S3 (reset: Some(CoreSw))

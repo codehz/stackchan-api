@@ -20,6 +20,7 @@ use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
 use esp_println::println;
 use stackchan::bsp;
 use stackchan::hud;
+use stackchan::lock;
 use stackchan::motion;
 use stackchan::net::wifi_task;
 use stackchan::provision::{Credentials, Store, cli_task};
@@ -90,6 +91,7 @@ async fn main(spawner: Spawner) -> ! {
         }
     };
     motion::init(uart).await;
+    spawner.spawn(lock::lock_task().unwrap());
 
     let mut store = match Store::open(peripherals.FLASH) {
         Ok(store) => Some(store),

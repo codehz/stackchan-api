@@ -31,6 +31,9 @@ mipidsi = "0.10"
 embedded-graphics = "0.8"
 embedded-io-async = "0.7"
 embassy-sync = "0.8"
+picoserve = { version = "0.21", features = ["embassy", "json"] }
+serde = { version = "1", default-features = false, features = ["derive"] }
+heapless = "0.9"
 
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html

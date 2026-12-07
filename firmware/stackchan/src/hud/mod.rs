@@ -10,7 +10,7 @@ use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use critical_section::Mutex;
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::mono_font::ascii::FONT_6X10;
 use embedded_graphics::pixelcolor::Rgb565;
@@ -18,7 +18,7 @@ use embedded_graphics::prelude::*;
 use embedded_graphics::text::Text;
 use esp_println::println;
 
-use crate::bsp::{BoardI2c, LcdDisplay, battery_percent};
+use crate::bsp::{BoardI2c, LcdDisplay, battery_mv, battery_percent};
 
 const REFRESH_MS: u64 = 500;
 const BATTERY_EVERY_FRAMES: u32 = 4;
@@ -46,7 +46,7 @@ impl Ssid {
         &self.bytes[..self.len as usize]
     }
 
-    fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         core::str::from_utf8(self.as_bytes()).unwrap_or("<non-UTF-8>")
     }
 }
@@ -60,8 +60,9 @@ pub struct Status {
     pub yaw_deg: Option<f32>,
     pub pitch_deg: Option<f32>,
     pub spinning: bool,
-    pub lock_remaining_ms: Option<u32>,
+    pub lock_deadline_ms: Option<u64>,
     pub battery_percent: Option<u8>,
+    pub battery_mv: Option<u16>,
     pub camera_ok: Option<bool>,
     pub mic_ok: Option<bool>,
 }
@@ -76,8 +77,9 @@ impl Status {
             yaw_deg: None,
             pitch_deg: None,
             spinning: false,
-            lock_remaining_ms: None,
+            lock_deadline_ms: None,
             battery_percent: None,
+            battery_mv: None,
             camera_ok: None,
             mic_ok: None,
         }
@@ -121,8 +123,11 @@ pub fn set_wifi_up(ip: Ipv4Addr, ssid: &[u8], rssi: i16) {
     });
 }
 
-pub fn set_battery(percent: u8) {
-    update(|status| status.battery_percent = Some(percent));
+pub fn set_battery(percent: u8, millivolts: u16) {
+    update(|status| {
+        status.battery_percent = Some(percent);
+        status.battery_mv = Some(millivolts);
+    });
 }
 
 pub fn set_pose(yaw_deg: f32, pitch_deg: f32, spinning: bool) {
@@ -133,8 +138,17 @@ pub fn set_pose(yaw_deg: f32, pitch_deg: f32, spinning: bool) {
     });
 }
 
-pub fn set_lock(remaining_ms: Option<u32>) {
-    update(|status| status.lock_remaining_ms = remaining_ms);
+pub fn set_lock_deadline(deadline_ms: Option<u64>) {
+    update(|status| status.lock_deadline_ms = deadline_ms);
+}
+
+pub fn lock_remaining_ms() -> Option<u32> {
+    let deadline = snapshot().lock_deadline_ms?;
+    let now = Instant::now().as_millis();
+    deadline
+        .checked_sub(now)
+        .filter(|remaining| *remaining > 0)
+        .map(|remaining| remaining as u32)
 }
 
 pub fn set_camera(ok: bool) {
@@ -150,12 +164,14 @@ pub async fn hud_task(mut display: LcdDisplay, mut i2c: BoardI2c) -> ! {
     let mut frame = 0u32;
     loop {
         if frame.is_multiple_of(BATTERY_EVERY_FRAMES) {
-            match battery_percent(&mut i2c) {
+            let percent = battery_percent(&mut i2c);
+            let millivolts = battery_mv(&mut i2c).unwrap_or(0);
+            match percent {
                 Ok(percent) => {
                     if frame == 0 {
-                        println!("pmu: battery {percent}%");
+                        println!("pmu: battery {percent}% {millivolts}mV");
                     }
-                    set_battery(percent);
+                    set_battery(percent, millivolts);
                 }
                 Err(error) => println!("pmu: battery read failed: {error:?}"),
             }
@@ -192,7 +208,7 @@ pub async fn serial_status_task() -> ! {
                 let _ = write!(&mut line, " yaw=-- pitch=--");
             }
         }
-        match status.lock_remaining_ms {
+        match lock_remaining_ms() {
             Some(remaining) => {
                 let _ = write!(&mut line, " lock={:.1}s", remaining as f32 / 1000.0);
             }
@@ -255,7 +271,7 @@ fn render(display: &mut LcdDisplay, status: &Status) {
         }
     }
 
-    match status.lock_remaining_ms {
+    match lock_remaining_ms() {
         Some(remaining) => {
             let _ = write!(lines[3], "lock {:.1}s", remaining as f32 / 1000.0);
         }
@@ -309,7 +325,7 @@ impl Line {
         }
     }
 
-    fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
     }
 }
