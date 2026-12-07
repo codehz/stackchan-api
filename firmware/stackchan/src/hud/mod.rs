@@ -15,6 +15,7 @@ use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::mono_font::ascii::FONT_6X10;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
+use embedded_graphics::primitives::Rectangle;
 use embedded_graphics::text::Text;
 use esp_println::println;
 
@@ -22,6 +23,9 @@ use crate::bsp::LcdDisplay;
 
 const REFRESH_MS: u64 = 500;
 const BATTERY_EVERY_FRAMES: u32 = 4;
+const LINE_X: i32 = 8;
+const LINE_BASE_Y: i32 = 24;
+const LINE_STEP: i32 = 28;
 
 #[derive(Clone, Copy)]
 pub struct Ssid {
@@ -153,6 +157,8 @@ pub fn set_link(up: bool) {
 #[embassy_executor::task]
 pub async fn hud_task(mut display: LcdDisplay) -> ! {
     let mut frame = 0u32;
+    let mut last = [Line::new(); 5];
+    let mut screen_cleared = false;
     loop {
         if frame.is_multiple_of(BATTERY_EVERY_FRAMES) {
             match crate::bsp::i2c::battery().await {
@@ -165,7 +171,7 @@ pub async fn hud_task(mut display: LcdDisplay) -> ! {
                 Err(error) => println!("pmu: battery read failed: {error:?}"),
             }
         }
-        render(&mut display, &snapshot());
+        render(&mut display, &snapshot(), &mut last, &mut screen_cleared);
         frame = frame.wrapping_add(1);
         Timer::after(Duration::from_millis(REFRESH_MS)).await;
     }
@@ -205,13 +211,21 @@ pub async fn serial_status_task() -> ! {
     }
 }
 
-fn render(display: &mut LcdDisplay, status: &Status) {
+fn render(
+    display: &mut LcdDisplay,
+    status: &Status,
+    last: &mut [Line; 5],
+    screen_cleared: &mut bool,
+) {
     static DRAW_FAILED_LOGGED: AtomicBool = AtomicBool::new(false);
-    if display.clear(Rgb565::BLACK).is_err() && !DRAW_FAILED_LOGGED.swap(true, Ordering::Relaxed) {
-        println!("lcd: drawing failed");
-    }
 
-    let mut lines = [Line::new(), Line::new(), Line::new(), Line::new(), Line::new()];
+    let mut lines = [
+        Line::new(),
+        Line::new(),
+        Line::new(),
+        Line::new(),
+        Line::new(),
+    ];
 
     match status.ip {
         Some(ip) => {
@@ -269,12 +283,53 @@ fn render(display: &mut LcdDisplay, status: &Status) {
         if status.link { " link" } else { "" }
     );
 
-    let style = MonoTextStyle::new(&FONT_6X10, Rgb565::WHITE);
-    let mut y = 24;
-    for line in &lines {
-        let _ = Text::new(line.as_str(), Point::new(8, y), style).draw(display);
-        y += 28;
+    if !*screen_cleared {
+        if display.clear(Rgb565::BLACK).is_err()
+            && !DRAW_FAILED_LOGGED.swap(true, Ordering::Relaxed)
+        {
+            println!("lcd: drawing failed");
+        }
+        *screen_cleared = true;
+        draw_lines(display, &lines);
+        *last = lines;
+        return;
     }
+
+    if lines == *last {
+        return;
+    }
+
+    let mut y = LINE_BASE_Y;
+    for (line, prev) in lines.iter().zip(last.iter()) {
+        if line != prev {
+            erase_line(display, y);
+            draw_line(display, line, y);
+        }
+        y += LINE_STEP;
+    }
+    *last = lines;
+}
+
+fn draw_lines(display: &mut LcdDisplay, lines: &[Line; 5]) {
+    let mut y = LINE_BASE_Y;
+    for line in lines {
+        draw_line(display, line, y);
+        y += LINE_STEP;
+    }
+}
+
+fn draw_line(display: &mut LcdDisplay, line: &Line, baseline_y: i32) {
+    let style = MonoTextStyle::new(&FONT_6X10, Rgb565::WHITE);
+    let _ = Text::new(line.as_str(), Point::new(LINE_X, baseline_y), style).draw(display);
+}
+
+fn erase_line(display: &mut LcdDisplay, baseline_y: i32) {
+    let top = baseline_y - FONT_6X10.baseline as i32;
+    let area = Rectangle::new(
+        Point::new(0, top),
+        Size::new(display.size().width, FONT_6X10.character_size.height),
+    );
+    let _ = display.fill_solid(&area, Rgb565::BLACK);
 }
 
 fn flag(value: Option<bool>) -> &'static str {
@@ -285,6 +340,7 @@ fn flag(value: Option<bool>) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
 struct Line {
     bytes: [u8; 48],
     len: usize,
