@@ -125,15 +125,20 @@ impl MediaHub {
                         return;
                     }
                 };
+                let mut pending = Vec::new();
                 loop {
                     match track.read_rtp().await {
                         Ok((packet, _)) => {
                             if !ptt.load(Ordering::Relaxed) {
+                                pending.clear();
                                 continue;
                             }
                             match encode::decode_opus(&mut decoder, &packet.payload) {
-                                Ok(Some(pcm)) => device.send_pcm_down(pcm).await,
-                                Ok(None) => {}
+                                Ok(samples) => {
+                                    for pcm in encode::drain_pcm_frames(&mut pending, &samples) {
+                                        device.send_pcm_down(pcm).await;
+                                    }
+                                }
                                 Err(error) => eprintln!("webrtc: opus: {error:#}"),
                             }
                         }

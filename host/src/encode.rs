@@ -69,21 +69,31 @@ pub fn encode_pcm(encoder: &mut OpusEncoder, pcm: &[u8; PCM_BYTES]) -> Result<Ve
     Ok(packet[..n].to_vec())
 }
 
-pub fn decode_opus(decoder: &mut OpusDecoder, packet: &[u8]) -> Result<Option<[u8; PCM_BYTES]>> {
-    let mut samples = [0i16; PCM_BYTES / 2];
+pub fn decode_opus(decoder: &mut OpusDecoder, packet: &[u8]) -> Result<Vec<i16>> {
+    if packet.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Browser Opus is 2.5–60 ms. 60 ms at 16 kHz is 960 samples/ch.
+    let mut samples = [0i16; 960];
     let n = decoder
-        .decode_s16(packet, PCM_BYTES / 2, &mut samples)
+        .decode_s16(packet, samples.len(), &mut samples)
         .context("opus decode")?;
-    if n != PCM_BYTES / 2 {
-        return Ok(None);
+    Ok(samples[..n].to_vec())
+}
+
+pub fn drain_pcm_frames(pending: &mut Vec<i16>, incoming: &[i16]) -> Vec<[u8; PCM_BYTES]> {
+    pending.extend_from_slice(incoming);
+    let mut frames = Vec::new();
+    while pending.len() >= PCM_BYTES / 2 {
+        let mut pcm = [0u8; PCM_BYTES];
+        for (index, sample) in pending.drain(..PCM_BYTES / 2).enumerate() {
+            let bytes = sample.to_le_bytes();
+            pcm[index * 2] = bytes[0];
+            pcm[index * 2 + 1] = bytes[1];
+        }
+        frames.push(pcm);
     }
-    let mut pcm = [0u8; PCM_BYTES];
-    for (index, sample) in samples.iter().enumerate() {
-        let bytes = sample.to_le_bytes();
-        pcm[index * 2] = bytes[0];
-        pcm[index * 2 + 1] = bytes[1];
-    }
-    Ok(Some(pcm))
+    frames
 }
 
 fn rgb_to_i420(image: &RgbImage, out: &mut [u8]) {
@@ -115,5 +125,61 @@ fn rgb_to_i420(image: &RgbImage, out: &mut [u8]) {
                     .clamp(0, 255) as u8;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_pcm_frames_packs_10ms_pairs() {
+        let mut pending = Vec::new();
+        let ten_ms = vec![1i16; 160];
+        assert!(drain_pcm_frames(&mut pending, &ten_ms).is_empty());
+        let frames = drain_pcm_frames(&mut pending, &ten_ms);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(pending.len(), 0);
+        assert_eq!(&frames[0][..4], &[1, 0, 1, 0]);
+    }
+
+    #[test]
+    fn browser_48k_stereo_20ms_decodes_to_16k_mono() {
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Voip).unwrap();
+        let mut pcm = vec![0i16; 960 * 2];
+        for i in 0..960 {
+            let sample = ((i as i32 % 40) * 400 - 8000) as i16;
+            pcm[i * 2] = sample;
+            pcm[i * 2 + 1] = sample;
+        }
+        let mut packet = [0u8; MAX_PACKET_BYTES];
+        let n = encoder.encode_s16(&pcm, 960, &mut packet).unwrap();
+        let mut decoder = opus_decoder().unwrap();
+        let samples = decode_opus(&mut decoder, &packet[..n]).unwrap();
+        assert_eq!(samples.len(), 320);
+        let peak = samples.iter().map(|s| s.abs()).max().unwrap();
+        assert!(peak > 100, "decoded peak {peak} looks like silence");
+    }
+
+    #[test]
+    fn browser_48k_stereo_10ms_needs_two_packets() {
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Voip).unwrap();
+        let mut decoder = opus_decoder().unwrap();
+        let mut pending = Vec::new();
+        let mut packet = [0u8; MAX_PACKET_BYTES];
+        let mut frames = Vec::new();
+        for _ in 0..2 {
+            let mut pcm = vec![0i16; 480 * 2];
+            for i in 0..480 {
+                let sample = ((i as i32 % 20) * 800 - 8000) as i16;
+                pcm[i * 2] = sample;
+                pcm[i * 2 + 1] = sample;
+            }
+            let n = encoder.encode_s16(&pcm, 480, &mut packet).unwrap();
+            let samples = decode_opus(&mut decoder, &packet[..n]).unwrap();
+            assert_eq!(samples.len(), 160);
+            frames.extend(drain_pcm_frames(&mut pending, &samples));
+        }
+        assert_eq!(frames.len(), 1);
     }
 }
