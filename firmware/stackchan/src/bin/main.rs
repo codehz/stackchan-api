@@ -7,9 +7,13 @@
 )]
 #![deny(clippy::large_stack_frames)]
 
+extern crate alloc;
+
+use embassy_executor::Spawner;
+use embassy_time::{Duration, Timer};
 use esp_hal::clock::CpuClock;
-use esp_hal::main;
-use esp_hal::time::{Duration, Instant};
+use esp_hal::ram;
+use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
 
 #[panic_handler]
@@ -21,29 +25,31 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 // For more information see: <https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/app_image_format.html#application-description>
 esp_bootloader_esp_idf::esp_app_desc!();
 
-#[allow(
-    clippy::large_stack_frames,
-    reason = "it's not unusual to allocate larger buffers etc. in main"
-)]
-#[main]
-fn main() -> ! {
-    // generator version: 2.0.0
-    // generator parameters: -o esp32s3 -o esp32s3-wroom-1
-
+#[esp_rtos::main]
+async fn main(_spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
-    let _peripherals = esp_hal::init(config);
+    let peripherals = esp_hal::init(config);
+
+    // Internal RAM heap for the Wi-Fi driver and other DMA-visible allocations.
+    esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
+    esp_alloc::heap_allocator!(size: 32 * 1024);
+
+    // 8 MB PSRAM: frame buffers and audio rings live here.
+    esp_alloc::psram_allocator!(peripherals.PSRAM, esp_hal::psram);
+
+    let timg0 = TimerGroup::new(peripherals.TIMG0);
+    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     println!();
-    println!("Hello, stackchan! Rust firmware running on ESP32-S3.");
-    println!("Build: {} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    println!(
+        "stackchan {} starting on ESP32-S3",
+        env!("CARGO_PKG_VERSION")
+    );
 
     let mut tick: u32 = 0;
     loop {
-        println!("tick {tick} (uptime ~{tick}s)");
+        println!("tick {tick}");
         tick = tick.wrapping_add(1);
-        let delay_start = Instant::now();
-        while delay_start.elapsed() < Duration::from_millis(1000) {}
+        Timer::after(Duration::from_secs(1)).await;
     }
-
-    // for inspiration have a look at the examples at https://github.com/esp-rs/esp-hal/tree/esp-hal-v1.2.2/examples
 }
