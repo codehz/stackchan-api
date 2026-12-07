@@ -1,0 +1,98 @@
+//! CoreS3 board support: PMIC rails, the AW9523 reset expander and the LCD.
+//!
+//! Pin map and register values follow M5Stack's CoreS3 reference init; the
+//! panel is an ILI9342C on SPI2 with its reset line behind the AW9523.
+
+use embedded_hal::delay::DelayNs;
+use esp_hal::Blocking;
+use esp_hal::delay::Delay;
+use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+
+pub mod display;
+
+/// Internal I2C bus: SDA = GPIO12, SCL = GPIO11.
+pub type BoardI2c = I2c<'static, Blocking>;
+
+pub const AXP2101_ADDRESS: u8 = 0x34;
+pub const AW9523_ADDRESS: u8 = 0x58;
+
+const AXP_REG_BAT_GAUGE: u8 = 0xA4;
+
+/// CoreS3 AXP2101 defaults: audio/camera/screen rails, power-key timing and
+/// the ADC block. Register values from the M5Stack reference init.
+const AXP_INIT: &[(u8, u8)] = &[
+    (0x92, 13),   // ALDO1 = 1.8 V, AW88298
+    (0x93, 28),   // ALDO2 = 3.3 V, ES7210
+    (0x94, 28),   // ALDO3 = 3.3 V, camera
+    (0x95, 28),   // ALDO4 = 3.3 V, TF card
+    (0x96, 28),   // BLDO1 = 3.3 V, LCD backlight
+    (0x97, 28),   // BLDO2 = 3.3 V, LCD logic
+    (0x90, 0xBF), // enable ALDO1..4 + BLDO1..2
+    (0x27, 0x00), // power-key hold timing
+    (0x10, 0x30), // PMU common config, internal off-discharge
+    (0x12, 0x00), // BATFET disable
+    (0x68, 0x01), // battery detection
+    (0x69, 0x13), // charger LED behavior
+    (0x99, 28),   // DLDO1 = 3.3 V, backlight level
+    (0x30, 0x0F), // ADC enable
+];
+
+const AW_OUTPUT_P0: u8 = 0x02;
+const AW_OUTPUT_P1: u8 = 0x03;
+const AW_DIR_P0: u8 = 0x04;
+const AW_DIR_P1: u8 = 0x05;
+const AW_CONTROL: u8 = 0x11;
+const AW_LEDMODE_P0: u8 = 0x12;
+const AW_LEDMODE_P1: u8 = 0x13;
+
+const AW_P0_OUTPUT: u8 = 0b0000_0111;
+const AW_P1_OUTPUT: u8 = 0b1000_1111;
+const AW_P1_LCD_RESET: u8 = 0b1000_0001;
+const AW_P0_DIR: u8 = 0b0001_1000;
+const AW_P1_DIR: u8 = 0b0000_1100;
+
+pub fn new_i2c(peripheral: esp_hal::peripherals::I2C0<'static>, sda: esp_hal::peripherals::GPIO12<'static>, scl: esp_hal::peripherals::GPIO11<'static>) -> BoardI2c {
+    let config = I2cConfig::default().with_frequency(esp_hal::time::Rate::from_khz(100));
+    I2c::new(peripheral, config)
+        .expect("I2C0 configuration is valid")
+        .with_sda(sda)
+        .with_scl(scl)
+}
+
+/// Applies the AXP2101 CoreS3 defaults and pulses the LCD reset through the
+/// AW9523. Must run before display init: the panel latches a bad state when
+/// its rails come up after the reset.
+pub fn init_power(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), esp_hal::i2c::master::Error> {
+    for &(register, value) in AXP_INIT {
+        i2c.write(AXP2101_ADDRESS, &[register, value])?;
+    }
+
+    // AW9523 defaults: outputs first, then direction, then GPIO mode.
+    for &(register, value) in &[
+        (AW_OUTPUT_P0, AW_P0_OUTPUT),
+        (AW_OUTPUT_P1, AW_P1_OUTPUT),
+        (AW_DIR_P0, AW_P0_DIR),
+        (AW_DIR_P1, AW_P1_DIR),
+        (AW_CONTROL, 0x10),
+        (AW_LEDMODE_P0, 0xFF),
+        (AW_LEDMODE_P1, 0xFF),
+    ] {
+        i2c.write(AW9523_ADDRESS, &[register, value])?;
+    }
+
+    // LCD_RST = P1_1; keep the backlight-boost enable (P1_7) high.
+    i2c.write(AW9523_ADDRESS, &[AW_OUTPUT_P1, AW_P1_LCD_RESET])?;
+    delay.delay_ms(20);
+    i2c.write(AW9523_ADDRESS, &[AW_OUTPUT_P1, AW_P1_OUTPUT])?;
+    delay.delay_ms(120);
+    Ok(())
+}
+
+/// Battery state-of-charge from the AXP2101 fuel gauge, in percent.
+pub fn battery_percent(i2c: &mut BoardI2c) -> Result<u8, esp_hal::i2c::master::Error> {
+    let mut value = [0u8];
+    i2c.write_read(AXP2101_ADDRESS, &[AXP_REG_BAT_GAUGE], &mut value)?;
+    Ok(value[0].min(100))
+}
+
+pub use display::{LcdDisplay, init_display};

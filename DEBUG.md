@@ -47,12 +47,16 @@ ESP-ROM:esp32s3-20210327
 ...
 boot: Loaded app from partition at offset 0x10000
 
+pmu: rails up, LCD reset released
+lcd: ILI9342C ready
+
 stackchan 0.1.0 starting on ESP32-S3
 wifi: no credentials
 wifi: idle until credentials are set
 tick 0
-tick 1
 serial: wifi show | wifi set <ssid> <password> | wifi clear | reboot
+pmu: battery 88%
+tick 1
 ```
 
 ## 一次性安装（复现用）

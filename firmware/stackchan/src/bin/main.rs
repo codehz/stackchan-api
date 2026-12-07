@@ -12,10 +12,13 @@ extern crate alloc;
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
 use esp_hal::clock::CpuClock;
+use esp_hal::delay::Delay;
 use esp_hal::ram;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
 use esp_println::println;
+use stackchan::bsp;
+use stackchan::hud;
 use stackchan::net::wifi_task;
 use stackchan::provision::{Credentials, Store, cli_task};
 
@@ -46,6 +49,26 @@ async fn main(spawner: Spawner) -> ! {
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+
+    let mut i2c = bsp::new_i2c(peripherals.I2C0, peripherals.GPIO12, peripherals.GPIO11);
+    let mut delay = Delay::new();
+    match bsp::init_power(&mut i2c, &mut delay) {
+        Ok(()) => println!("pmu: rails up, LCD reset released"),
+        Err(error) => println!("pmu: init failed: {error:?}"),
+    }
+    match bsp::init_display(
+        peripherals.SPI2,
+        peripherals.GPIO36,
+        peripherals.GPIO37,
+        peripherals.GPIO3,
+        peripherals.GPIO35,
+    ) {
+        Ok(display) => {
+            println!("lcd: ILI9342C ready");
+            spawner.spawn(hud::hud_task(display, i2c).unwrap());
+        }
+        Err(error) => println!("lcd: {error}"),
+    }
 
     let mut store = match Store::open(peripherals.FLASH) {
         Ok(store) => Some(store),
@@ -92,7 +115,10 @@ async fn main(spawner: Spawner) -> ! {
             spawner
                 .spawn(wifi_task(spawner, credentials, peripherals.WIFI).unwrap());
         }
-        None => println!("wifi: idle until credentials are set"),
+        None => {
+            hud::set_wifi_off();
+            println!("wifi: idle until credentials are set");
+        }
     }
 
     let mut tick: u32 = 0;

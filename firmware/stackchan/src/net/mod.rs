@@ -16,6 +16,7 @@ use esp_radio::wifi::{
 };
 use static_cell::StaticCell;
 
+use crate::hud;
 use crate::provision::Credentials;
 
 static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
@@ -37,6 +38,7 @@ pub async fn wifi_task(
         Ok(controller) => controller,
         Err(error) => {
             println!("wifi: init failed: {error:?}");
+            hud::set_wifi_retry(credentials.ssid());
             idle().await
         }
     };
@@ -58,6 +60,7 @@ pub async fn wifi_task(
     );
     if let Err(error) = controller.set_config(&station_config) {
         println!("wifi: set_config failed: {error:?}");
+        hud::set_wifi_retry(credentials.ssid());
         idle().await
     }
 
@@ -70,8 +73,11 @@ pub async fn wifi_task(
             Ok(Err(error)) => println!("wifi: connect failed ({error:?}), retry in 10s"),
             Err(_) => println!("wifi: connect timed out, retry in 10s"),
         }
+        hud::set_wifi_retry(credentials.ssid());
         Timer::after(Duration::from_secs(10)).await;
     }
+    let rssi = controller.rssi().unwrap_or(-128) as i16;
+    let ssid = hud::Ssid::new(credentials.ssid()).expect("credentials are validated on save");
 
     let (stack, mut runner) = embassy_net::new(
         interface,
@@ -79,7 +85,7 @@ pub async fn wifi_task(
         RESOURCES.init(StackResources::new()),
         seed,
     );
-    spawner.spawn(net_status(stack).unwrap());
+    spawner.spawn(net_status(stack, ssid, rssi).unwrap());
     spawner.spawn(mdns::mdns_task(stack).unwrap());
 
     // Keeps the controller alive and drives DHCP/socket processing.
@@ -87,17 +93,19 @@ pub async fn wifi_task(
 }
 
 #[embassy_executor::task]
-async fn net_status(stack: embassy_net::Stack<'static>) {
+async fn net_status(stack: embassy_net::Stack<'static>, ssid: hud::Ssid, rssi: i16) {
     stack.wait_config_up().await;
     if let Some(config) = stack.config_v4() {
         println!(
             "wifi: ip={} gateway={:?} dns={:?}",
             config.address, config.gateway, config.dns_servers
         );
+        hud::set_wifi_up(config.address.address(), ssid.as_bytes(), rssi);
     }
     loop {
         stack.wait_config_down().await;
         println!("wifi: link lost, waiting for DHCP");
+        hud::set_wifi_retry(ssid.as_bytes());
         stack.wait_config_up().await;
     }
 }
