@@ -1,0 +1,37 @@
+# ---- Build artifacts ----
+/target/
+**/target/
+*.bin
+*.elf
+*.map
+sdkconfig
+sdkconfig.old
+
+# esp-generate: user/runtime overrides (machine-specific, not part of the project)
+esp-config.toml
+
+# ---- Rust ----
+# rustfmt backups
+**/*.rs.bk
+# MSVC debug info
+*.pdb
+# Keep Cargo.lock: this workspace ships firmware binaries
+
+# ---- Tooling caches ----
+.omp/
+.fleet/
+.cache/
+*.log
+
+# ---- Editors / IDEs ----
+.vscode/
+.idea/
+.zed/
+.helix/
+.nvim.lua
+*.swp
+*~
+
+# ---- OS ----
+.DS_Store
+Thumbs.db

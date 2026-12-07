@@ -1,0 +1,195 @@
+# stackchan-api
+
+Stack-chan（ESP32-S3）Rust 固件工作区。
+
+当前固件：`firmware/hello` —— `no_std` hello world，每秒通过 USB-Serial-JTAG 打印一次心跳。
+
+## 已验证环境
+
+| 项目 | 值 |
+|---|---|
+| 主机 | CachyOS (Arch), x86_64 |
+| 芯片 | ESP32-S3 rev v0.2 |
+| Flash | 16 MB |
+| USB | Espressif USB JTAG/serial (`303a:1001`) → `/dev/ttyACM0` |
+| Rust 工具链 | `esp` = 1.97.0-nightly（espup 0.19.0 安装） |
+| GCC | `xtensa-esp-elf` 16.1.0_20260609 |
+| esp-clang | esp-21.1.3_20260408 |
+| espflash | 4.7.0（`~/.local/bin/espflash`） |
+| esp-generate | 2.0.0（`~/.local/bin/esp-generate`） |
+| esp-hal | `~1.2.2`（Cargo 实际解析到 1.2.3） |
+| esp-println | 0.18.0，`auto` 后端自动选 USB-Serial-JTAG |
+| 烧录分区 | app 位于 `0x10000`，大小约 80 KB / 16 MB |
+
+## 快速开始
+
+```bash
+source ~/export-esp.sh          # 每个新终端都要执行：设置 xtensa GCC 的 PATH 和 LIBCLANG_PATH
+cd firmware/hello
+cargo run --release             # 编译 + 烧录 + 串口监控（.cargo/config.toml 的 runner）
+```
+
+手动分步：
+
+```bash
+cd firmware/hello
+cargo build --release
+espflash flash --chip esp32s3 --port /dev/ttyACM0 \
+  target/xtensa-esp32s3-none-elf/release/hello
+espflash flash --monitor --chip esp32s3 --port /dev/ttyACM0 \
+  target/xtensa-esp32s3-none-elf/release/hello   # 同时看启动日志
+```
+
+正常启动应看到：
+
+```text
+ESP-ROM:esp32s3-20210327
+...
+boot: Loaded app from partition at offset 0x10000
+
+Hello, stackchan! Rust firmware running on ESP32-S3.
+Build: hello 0.1.0
+tick 0 (uptime ~0s)
+tick 1 (uptime ~1s)
+```
+
+## 一次性安装（复现用）
+
+```bash
+# 1. 工具（此处用官方预编译包，避免长时间 cargo install）
+#    https://github.com/esp-rs/espup/releases        v0.19.0
+#    https://github.com/esp-rs/espflash/releases     v4.7.0
+#    https://github.com/esp-rs/esp-generate/releases v2.0.0
+install -m755 espup espflash esp-generate ~/.local/bin/
+
+# 2. Xtensa 工具链（只装 esp32s3，别用默认 all）
+espup install -t esp32s3
+source ~/export-esp.sh
+
+# 3. 串口权限
+sudo tee /etc/udev/rules.d/99-esp32.rules >/dev/null <<'EOF'
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", MODE="0666"
+EOF
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=tty
+sudo usermod -aG uucp "$USER"     # 可选；需重新登录生效
+
+# 4. 生成工程
+esp-generate --headless -o esp32s3 -o esp32s3-wroom-1 -O firmware hello
+```
+
+## 排查记录（本次实际踩过的坑）
+
+### 1. `cargo build` 报 `can't find crate for core` / `'esp32s3' is not a recognized processor`
+
+完整症状：
+
+```text
+'esp32s3' is not a recognized processor for this target (ignoring processor)
+error[E0463]: can't find crate for `core`
+  = note: the `xtensa-esp32s3-none-elf` target may not be installed
+  = help: consider building the standard library from source with `cargo build -Zbuild-std`
+```
+
+原因：用了普通 stable 工具链，而不是 espup 装的 `esp`（Xtensa）工具链。若 shell 里存在
+`RUSTUP_TOOLCHAIN` 环境变量，它会**覆盖** `rust-toolchain.toml` 的 `channel = "esp"`。
+
+修复：
+
+```bash
+unset RUSTUP_TOOLCHAIN
+cargo +esp build --release      # 或显式指定工具链
+cargo -V                        # 应显示 1.97.0-nightly (1.97.0.0)
+```
+
+### 2. `build.rs` panic：`Xtensa linker ... was not found in PATH`
+
+原因：没有 source espup 生成的环境文件，找不到 `xtensa-esp32-elf-gcc`。
+
+修复：
+
+```bash
+source ~/export-esp.sh
+```
+
+该文件内容（版本号会变）：
+
+```bash
+export LIBCLANG_PATH="$HOME/.rustup/toolchains/esp/xtensa-esp32-elf-clang/esp-21.1.3_20260408/esp-clang/lib"
+export PATH="$HOME/.rustup/toolchains/esp/xtensa-esp-elf/esp-16.1.0_20260609/xtensa-esp-elf/bin:$PATH"
+```
+
+### 3. `rustup target list --toolchain esp` 报 `invalid toolchain name: 'esp'`
+
+这是 rustup 对 espup 自定义工具链的查询怪癖，**不代表工具链没装**：
+
+```bash
+cargo +esp -V                   # 能输出 1.97.0-nightly 即正常
+rustup run esp rustc -V         # 同样可用
+rustup show active-toolchain    # 在 firmware/hello 下应显示 esp
+```
+
+不要因为这条报错去重装 espup。
+
+### 4. `/dev/ttyACM0: Permission denied`
+
+本机 `/dev/ttyACM0` 属于 `root:uucp`、权限 `660`，而用户不在 `uucp` 组。
+`TAG+="uaccess"` 方案在该会话没有生效（没有出现 logind 的 ACL），最终采用 udev 规则直接 `MODE="0666"`：
+
+```bash
+sudo tee /etc/udev/rules.d/99-esp32.rules >/dev/null <<'EOF'
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", MODE="0666"
+EOF
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=tty
+```
+
+临时救急：`sudo chmod 666 /dev/ttyACM0`。
+
+### 5. 找不到 `/dev/ttyUSB0`
+
+该板走芯片原生 USB（USB-Serial-JTAG），不是 CP210x/CH340，所以设备是 `/dev/ttyACM0`。
+确认芯片与端口：
+
+```bash
+espflash board-info --port /dev/ttyACM0
+```
+
+### 6. `espflash monitor` 报 `Failed to initialize input reader`
+
+原因：monitor 需要交互式 TTY，管道/非交互环境会失败。
+在真实终端里直接运行即可；脚本抓日志用：
+
+```bash
+timeout 10 script -qec "espflash flash --monitor --chip esp32s3 --port /dev/ttyACM0 \
+  target/xtensa-esp32s3-none-elf/release/hello" /dev/null
+```
+
+### 7. 单独 `espflash monitor` 看不到应用输出
+
+本次实测：`espflash monitor --after hard-reset` 连上后没有输出；
+`espflash flash --monitor` 能在烧录后完整输出 ROM 日志和 `Hello, stackchan!`。
+需要看日志时优先用 `flash --monitor`，或 `cargo run --release`。
+
+### 8. 烧录后 ROM 日志里的 `rst:0x15 (USB_UART_CHIP_RESET)`
+
+这是 espflash 通过 USB-JTAG 复位芯片的正常现象，不是错误。
+
+### 9. `monitor options were provided, but --monitor/-M flag isn't set`
+
+`espflash flash` 只有在显式加 `--monitor`（或通过 cargo runner）时才会进入监控模式。
+
+## 已知待改进
+
+`firmware/hello/src/bin/main.rs` 的 `#[panic_handler]` 目前是空循环，panic 时无输出。
+后续建议换成 `esp-backtrace`（配 `esp-println`）以便在串口看到 panic 位置。
+
+## 常用路径
+
+| 用途 | 路径 |
+|---|---|
+| 固件工程 | `firmware/hello` |
+| espup 环境文件 | `~/export-esp.sh` |
+| esp 工具链 | `~/.rustup/toolchains/esp` |
+| 串口 udev 规则 | `/etc/udev/rules.d/99-esp32.rules` |
+| 固件 ELF | `firmware/hello/target/xtensa-esp32s3-none-elf/release/hello` |
