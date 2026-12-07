@@ -14,7 +14,9 @@ use embassy_time::{Duration, Timer};
 use esp_hal::clock::CpuClock;
 use esp_hal::ram;
 use esp_hal::timer::timg::TimerGroup;
+use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
 use esp_println::println;
+use stackchan::provision::{Store, cli_task};
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -26,7 +28,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 esp_bootloader_esp_idf::esp_app_desc!();
 
 #[esp_rtos::main]
-async fn main(_spawner: Spawner) -> ! {
+async fn main(spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 
@@ -40,11 +42,33 @@ async fn main(_spawner: Spawner) -> ! {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
+    let mut store = match Store::open(peripherals.FLASH) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            println!("nvs: unavailable ({error:?})");
+            None
+        }
+    };
+
     println!();
     println!(
         "stackchan {} starting on ESP32-S3",
         env!("CARGO_PKG_VERSION")
     );
+    match store.as_mut() {
+        Some(store) => match store.load() {
+            Ok(Some(credentials)) => println!(
+                "wifi: ssid={} (stored)",
+                core::str::from_utf8(credentials.ssid()).unwrap_or("<non-UTF-8>")
+            ),
+            Ok(None) => println!("wifi: no credentials"),
+            Err(error) => println!("wifi: nvs read error: {error:?}"),
+        },
+        None => println!("wifi: no credential store"),
+    }
+
+    let usb = UsbSerialJtag::new(peripherals.USB_DEVICE);
+    spawner.spawn(cli_task(usb, store).unwrap());
 
     let mut tick: u32 = 0;
     loop {

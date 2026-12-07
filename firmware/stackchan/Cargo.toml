@@ -25,6 +25,7 @@ embassy-net = { version = "0.9.1", default-features = false, features = ["dhcpv4
 edge-nal = "0.7.0"
 edge-mdns = { version = "0.9.0", features = ["edge-nal", "embassy-futures", "embassy-sync", "embassy-time", "io"] }
 embassy-time = "0.5"
+nb = "1"
 
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html

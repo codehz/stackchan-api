@@ -1783,6 +1783,7 @@ dependencies = [
  "esp-radio",
  "esp-rtos",
  "esp-storage",
+ "nb 1.1.0",
 ]
 
 [[package]]
