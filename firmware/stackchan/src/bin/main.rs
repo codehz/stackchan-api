@@ -119,6 +119,7 @@ async fn main(spawner: Spawner) -> ! {
         }
     };
     motion::init(uart).await;
+    spawner.spawn(motion::spin_watchdog_task().unwrap());
     camera::start(
         camera::CameraPeripherals {
             lcd_cam: peripherals.LCD_CAM,

@@ -12,13 +12,13 @@ use core::cell::UnsafeCell;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
-use embassy_time::{Duration, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_io_async::{Read, Write};
 use esp_hal::Async;
 use esp_hal::uart::Uart;
 use esp_println::println;
 
-use crate::hud;
+use crate::{bsp, hud};
 
 pub const YAW_SERVO_ID: u8 = 1;
 pub const PITCH_SERVO_ID: u8 = 2;
@@ -50,6 +50,9 @@ const RESPONSE_TIMEOUT_MS: u64 = 20;
 const DRAIN_AFTER_WRITE_MS: u64 = 6;
 const DRAIN_AFTER_EEPROM_MS: u64 = 30;
 const MOVE_TIME_MS: u16 = 0;
+/// A held spin stops if no client refreshes it; a dropped viewer must not
+/// leave the head turning until someone sends `stop`.
+const SPIN_TIMEOUT_MS: u64 = 10_000;
 
 #[derive(Debug)]
 pub enum MotionError {
@@ -58,6 +61,8 @@ pub enum MotionError {
     Timeout,
     Malformed([u8; 4], u8),
     Checksum,
+    /// The servo rail could not be restored after a bus fault.
+    Power,
 }
 
 pub struct Pose {
@@ -69,6 +74,8 @@ pub struct Pose {
 pub struct Motion {
     uart: Uart<'static, Async>,
     pose: Pose,
+    /// Deadline for a held spin; `None` when the yaw axis is not spinning.
+    spin_deadline: Option<Instant>,
 }
 
 /// The UART driver is deliberately not `Send` (it carries interrupt handler
@@ -123,6 +130,29 @@ pub async fn refresh_pose() -> Result<Pose, MotionError> {
     motion().await?.read_pose().await
 }
 
+/// Stops a spin that no client has refreshed, so a crashed viewer cannot keep
+/// the yaw axis turning into its cable or a mechanical stop.
+#[embassy_executor::task]
+pub async fn spin_watchdog_task() -> ! {
+    loop {
+        Timer::after(Duration::from_millis(500)).await;
+        let _busy = BUSY.lock().await;
+        let Ok(motion) = motion().await else {
+            continue;
+        };
+        let expired = motion.pose.spinning
+            && motion
+                .spin_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline);
+        if expired {
+            println!("motion: spin watchdog stopped the head");
+            if let Err(error) = motion.stop().await {
+                println!("motion: watchdog stop failed: {error:?}");
+            }
+        }
+    }
+}
+
 impl Motion {
     fn new(uart: Uart<'static, Async>) -> Self {
         Self {
@@ -132,6 +162,7 @@ impl Motion {
                 pitch_deg: 45.0,
                 spinning: false,
             },
+            spin_deadline: None,
         }
     }
 
@@ -152,7 +183,7 @@ impl Motion {
             }
         }
 
-        match self.read_pose().await {
+        match self.read_pose_raw().await {
             Ok(pose) => {
                 println!(
                     "motion: servos ready yaw={:.1} pitch={:.1}",
@@ -193,11 +224,30 @@ impl Motion {
         let pitch = clamp_pitch(pitch_deg);
         let speed = speed.min(1000);
 
-        if self.pose.spinning {
-            self.set_position_mode(YAW_SERVO_ID).await?;
-            self.pose.spinning = false;
+        for attempt in 0..3 {
+            if self.pose.spinning {
+                self.set_position_mode(YAW_SERVO_ID).await?;
+                self.pose.spinning = false;
+            }
+            self.write_look(yaw, pitch, speed).await?;
+            match self.verify_bus().await {
+                Ok(false) => break,
+                // The read re-enabled the servo rail, so the moves above were
+                // applied to powered-off servos and must be repeated.
+                Ok(true) if attempt < 2 => continue,
+                Ok(true) => return Err(MotionError::Power),
+                Err(error) => return Err(error),
+            }
         }
 
+        self.spin_deadline = None;
+        self.pose.yaw_deg = yaw;
+        self.pose.pitch_deg = pitch;
+        hud::set_pose(yaw, pitch, false);
+        Ok(self.snapshot())
+    }
+
+    async fn write_look(&mut self, yaw: f32, pitch: f32, speed: u16) -> Result<(), MotionError> {
         self.write_position(YAW_SERVO_ID, angle_to_raw(yaw, YAW_ZERO_RAW), MOVE_TIME_MS, speed)
             .await?;
         self.write_position(
@@ -206,12 +256,7 @@ impl Motion {
             MOVE_TIME_MS,
             speed,
         )
-        .await?;
-
-        self.pose.yaw_deg = yaw;
-        self.pose.pitch_deg = pitch;
-        hud::set_pose(yaw, pitch, false);
-        Ok(self.snapshot())
+        .await
     }
 
     /// Open-loop yaw rotation: `yaw_vel` -1000..=1000, 0 stops the yaw axis.
@@ -221,34 +266,63 @@ impl Motion {
             self.stop_yaw().await?;
             return Ok(());
         }
-
-        if !self.pose.spinning {
-            self.set_pwm_mode(YAW_SERVO_ID).await?;
-            self.pose.spinning = true;
-        }
         let encoded = if velocity < 0 {
             (velocity.unsigned_abs()) | PWM_DIRECTION_BIT
         } else {
             velocity as u16
         };
-        self.write_u16(YAW_SERVO_ID, ADDR_GOAL_TIME, encoded).await?;
-        hud::set_pose(self.pose.yaw_deg, self.pose.pitch_deg, true);
-        Ok(())
+
+        for attempt in 0..3 {
+            if !self.pose.spinning {
+                // Mark the mode before the EEPROM switch. If this future is
+                // cancelled half-way, the next look/stop still restores
+                // position mode instead of writing into wheel mode.
+                self.pose.spinning = true;
+                if let Err(error) = self.set_pwm_mode(YAW_SERVO_ID).await {
+                    self.pose.spinning = false;
+                    return Err(error);
+                }
+            }
+            self.write_u16(YAW_SERVO_ID, ADDR_GOAL_TIME, encoded).await?;
+            match self.verify_bus().await {
+                Ok(false) => {
+                    self.spin_deadline =
+                        Some(Instant::now() + Duration::from_millis(SPIN_TIMEOUT_MS));
+                    hud::set_pose(self.pose.yaw_deg, self.pose.pitch_deg, true);
+                    return Ok(());
+                }
+                Ok(true) if attempt < 2 => {
+                    // The read power-cycled the servos; re-enter PWM mode.
+                    self.pose.spinning = false;
+                    continue;
+                }
+                Ok(true) => return Err(MotionError::Power),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(MotionError::Power)
     }
 
     pub async fn stop(&mut self) -> Result<Pose, MotionError> {
         if self.pose.spinning {
             self.stop_yaw().await?;
+        } else {
+            // Confirm the bus is alive even when there is nothing to stop, so
+            // a dead rail is reported instead of a false 200.
+            self.verify_bus().await?;
         }
+        self.spin_deadline = None;
         Ok(self.snapshot())
     }
 
     async fn stop_yaw(&mut self) -> Result<(), MotionError> {
+        // No silent fallback: if the current position cannot be read, holding
+        // a stale angle would be a lie. The checked read re-enables VM EN and
+        // retries once.
         let current = self
-            .read_u16(YAW_SERVO_ID, ADDR_PRESENT_POSITION)
+            .read_u16_checked(YAW_SERVO_ID, ADDR_PRESENT_POSITION)
             .await
-            .map(|raw| raw_to_angle(raw, YAW_ZERO_RAW))
-            .unwrap_or(self.pose.yaw_deg);
+            .map(|raw| raw_to_angle(raw, YAW_ZERO_RAW))?;
 
         self.write_u16(YAW_SERVO_ID, ADDR_GOAL_TIME, 0).await?;
         self.set_position_mode(YAW_SERVO_ID).await?;
@@ -261,17 +335,133 @@ impl Motion {
         .await?;
         self.pose.yaw_deg = current;
         self.pose.spinning = false;
+        self.spin_deadline = None;
         hud::set_pose(self.pose.yaw_deg, self.pose.pitch_deg, false);
         Ok(())
     }
 
+    /// Live pose with a single bus-fault recovery attempt.
     pub async fn read_pose(&mut self) -> Result<Pose, MotionError> {
+        let yaw_raw = self
+            .read_u16_checked(YAW_SERVO_ID, ADDR_PRESENT_POSITION)
+            .await?;
+        let pitch_raw = self
+            .read_u16_checked(PITCH_SERVO_ID, ADDR_PRESENT_POSITION)
+            .await?;
+        self.store_pose(yaw_raw, pitch_raw);
+        Ok(self.snapshot())
+    }
+
+    /// Bring-up read: does not re-enter power recovery while the bus itself is
+    /// being initialized.
+    async fn read_pose_raw(&mut self) -> Result<Pose, MotionError> {
         let yaw_raw = self.read_u16(YAW_SERVO_ID, ADDR_PRESENT_POSITION).await?;
         let pitch_raw = self.read_u16(PITCH_SERVO_ID, ADDR_PRESENT_POSITION).await?;
+        self.store_pose(yaw_raw, pitch_raw);
+        Ok(self.snapshot())
+    }
+
+    fn store_pose(&mut self, yaw_raw: u16, pitch_raw: u16) {
         self.pose.yaw_deg = raw_to_angle(yaw_raw, YAW_ZERO_RAW);
         self.pose.pitch_deg = raw_to_angle(pitch_raw, PITCH_ZERO_RAW);
         hud::set_pose(self.pose.yaw_deg, self.pose.pitch_deg, self.pose.spinning);
-        Ok(self.snapshot())
+    }
+
+    /// Reads a register, re-asserting servo power once if the line is dead.
+    async fn read_u16_checked(&mut self, id: u8, address: u8) -> Result<u16, MotionError> {
+        match self.read_u16(id, address).await {
+            Ok(value) => Ok(value),
+            Err(MotionError::Uart | MotionError::Timeout) => {
+                self.recover_bus().await?;
+                self.read_u16(id, address).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Confirms the bus answers. Returns `true` when the read had to power
+    /// the servos back on, meaning the caller's previous write was lost.
+    async fn verify_bus(&mut self) -> Result<bool, MotionError> {
+        match self.read_u16(YAW_SERVO_ID, ADDR_PRESENT_POSITION).await {
+            Ok(_) => Ok(false),
+            Err(MotionError::Uart | MotionError::Timeout) => {
+                let cycled = self.recover_bus().await?;
+                self.read_u16(YAW_SERVO_ID, ADDR_PRESENT_POSITION).await?;
+                Ok(cycled)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Re-asserts VM EN when the servo bus stops answering and rebuilds the
+    /// servo state if the rail really was off (a PY32 reset drops the latch).
+    async fn recover_bus(&mut self) -> Result<bool, MotionError> {
+        println!("motion: servo bus fault, checking servo power");
+        let cycled = bsp::i2c::ensure_servo_power().await.map_err(|error| {
+            println!("motion: servo power recovery failed: {error:?}");
+            MotionError::Power
+        })?;
+        if !cycled {
+            return Ok(false);
+        }
+
+        // The rail is back but the SCS0009 boot is not done: writes sent before
+        // it answers are silently dropped, so poll a read first instead of
+        // reprogramming a servo that is still starting up.
+        let mut awake = false;
+        for _ in 0..10 {
+            if self
+                .read_u16(YAW_SERVO_ID, ADDR_PRESENT_POSITION)
+                .await
+                .is_ok()
+            {
+                awake = true;
+                break;
+            }
+            Timer::after(Duration::from_millis(100)).await;
+        }
+        if !awake {
+            println!("motion: servos did not answer after power restore");
+            return Err(MotionError::Power);
+        }
+
+        // The servos power-cycled, so mode, torque and goals are gone.
+        self.pose.spinning = false;
+        self.spin_deadline = None;
+        for id in [YAW_SERVO_ID, PITCH_SERVO_ID] {
+            self.set_response_level(id, 1).await?;
+            self.set_position_mode(id).await?;
+            self.write_byte(id, ADDR_TORQUE_ENABLE, 1).await?;
+        }
+
+        // Hold wherever the head physically is; a stale commanded angle must
+        // not snap it across the desk after recovery.
+        let yaw_raw = self
+            .read_u16(YAW_SERVO_ID, ADDR_PRESENT_POSITION)
+            .await
+            .ok();
+        let pitch_raw = self
+            .read_u16(PITCH_SERVO_ID, ADDR_PRESENT_POSITION)
+            .await
+            .ok();
+        if let (Some(yaw_raw), Some(pitch_raw)) = (yaw_raw, pitch_raw) {
+            self.pose.yaw_deg = raw_to_angle(yaw_raw, YAW_ZERO_RAW);
+            self.pose.pitch_deg = raw_to_angle(pitch_raw, PITCH_ZERO_RAW);
+            let _ = self
+                .write_position(YAW_SERVO_ID, yaw_raw, MOVE_TIME_MS, 0)
+                .await;
+            let _ = self
+                .write_position(PITCH_SERVO_ID, pitch_raw, MOVE_TIME_MS, 0)
+                .await;
+            hud::set_pose(self.pose.yaw_deg, self.pose.pitch_deg, false);
+            println!(
+                "motion: servo power restored yaw={:.1} pitch={:.1}",
+                self.pose.yaw_deg, self.pose.pitch_deg
+            );
+        } else {
+            println!("motion: servo power restored, position read failed");
+        }
+        Ok(true)
     }
 
     fn snapshot(&self) -> Pose {

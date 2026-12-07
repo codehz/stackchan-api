@@ -90,22 +90,63 @@ pub fn init_power(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), esp_hal::
     Ok(())
 }
 
-/// Raises the servo power rail: PY32 pin 0 as push-pull output, high.
-pub fn enable_servo_power(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), esp_hal::i2c::master::Error> {
-    const PY32_ADDRESS: u8 = 0x6F;
-    const REG_DIR_LO: u8 = 0x03;
-    const REG_OUT_LO: u8 = 0x05;
-    const REG_PULLUP_LO: u8 = 0x09;
+const PY32_ADDRESS: u8 = 0x6F;
+const PY32_REG_DIR_LO: u8 = 0x03;
+const PY32_REG_OUT_LO: u8 = 0x05;
+const PY32_REG_PULLUP_LO: u8 = 0x09;
+const PY32_SERVO_POWER_BIT: u8 = 1;
 
-    for register in [REG_DIR_LO, REG_PULLUP_LO, REG_OUT_LO] {
+/// Failure to bring up the PY32 VM EN line that powers the servos.
+#[derive(Debug)]
+pub enum ServoPowerError {
+    I2c(esp_hal::i2c::master::Error),
+    /// The output register was written but bit 0 never read back high.
+    NotLatched,
+}
+
+impl From<esp_hal::i2c::master::Error> for ServoPowerError {
+    fn from(error: esp_hal::i2c::master::Error) -> Self {
+        Self::I2c(error)
+    }
+}
+
+/// Drives PY32 pin 0 (VM EN) high. Does not wait for the rail to settle.
+pub fn assert_servo_power(i2c: &mut BoardI2c) -> Result<(), ServoPowerError> {
+    for register in [PY32_REG_DIR_LO, PY32_REG_PULLUP_LO, PY32_REG_OUT_LO] {
         let mut value = [0u8];
         i2c.write_read(PY32_ADDRESS, &[register], &mut value)?;
-        value[0] |= 1;
+        value[0] |= PY32_SERVO_POWER_BIT;
         i2c.write(PY32_ADDRESS, &[register, value[0]])?;
     }
-    // Let the servo rail settle before any SCS traffic.
-    delay.delay_ms(200);
     Ok(())
+}
+
+/// Reads back the VM EN output latch so a write that never latched is visible.
+pub fn servo_power_latched(i2c: &mut BoardI2c) -> Result<bool, ServoPowerError> {
+    let mut value = [0u8];
+    i2c.write_read(PY32_ADDRESS, &[PY32_REG_OUT_LO], &mut value)?;
+    Ok(value[0] & PY32_SERVO_POWER_BIT != 0)
+}
+
+/// Raises the servo power rail and confirms the PY32 actually latched it.
+///
+/// A write can be acknowledged while the output level never changes (the
+/// PY32 may also have reset at runtime); without the readback every later
+/// move would be silently ignored.
+pub fn enable_servo_power(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), ServoPowerError> {
+    for attempt in 0..3 {
+        assert_servo_power(i2c)?;
+        // Let the servo rail settle before any SCS traffic.
+        delay.delay_ms(200);
+        if servo_power_latched(i2c)? {
+            return Ok(());
+        }
+        if attempt == 2 {
+            return Err(ServoPowerError::NotLatched);
+        }
+        delay.delay_ms(20);
+    }
+    Err(ServoPowerError::NotLatched)
 }
 
 /// Battery voltage in millivolts from the AXP2101 ADC (14-bit, mV).

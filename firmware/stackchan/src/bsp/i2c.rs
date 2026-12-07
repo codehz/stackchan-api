@@ -8,8 +8,12 @@ use core::cell::UnsafeCell;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
+use embassy_time::{Duration, Timer};
 
-use super::{BoardI2c, battery_mv, battery_percent};
+use super::{
+    BoardI2c, ServoPowerError, assert_servo_power, battery_mv, battery_percent,
+    servo_power_latched,
+};
 
 struct Store(UnsafeCell<Option<BoardI2c>>);
 
@@ -38,6 +42,41 @@ async fn with<R>(operation: impl FnOnce(&mut BoardI2c) -> R) -> Result<R, BusErr
 pub enum BusError {
     Unavailable,
     I2c(esp_hal::i2c::master::Error),
+    ServoPower(ServoPowerError),
+}
+
+/// Re-asserts the PY32 VM EN (servo rail) if it is no longer latched.
+///
+/// Returns `true` when the rail had to be re-enabled, which means the servos
+/// power-cycled and lost their mode, torque and goal state. The caller must
+/// restore those before trusting any motion command.
+pub async fn ensure_servo_power() -> Result<bool, BusError> {
+    let latched = with(servo_power_latched)
+        .await?
+        .map_err(BusError::ServoPower)?;
+    if latched {
+        return Ok(false);
+    }
+
+    for attempt in 0..3 {
+        match with(assert_servo_power).await?.map_err(BusError::ServoPower) {
+            Ok(()) => {
+                // Same wake-up allowance as boot before the SCS0009 answers.
+                Timer::after(Duration::from_millis(200)).await;
+                let latched = with(servo_power_latched)
+                    .await?
+                    .map_err(BusError::ServoPower)?;
+                if latched {
+                    return Ok(true);
+                }
+            }
+            Err(error) if attempt == 2 => return Err(error),
+            Err(_) => {}
+        }
+        Timer::after(Duration::from_millis(20)).await;
+    }
+
+    Err(BusError::ServoPower(ServoPowerError::NotLatched))
 }
 
 /// Battery state of charge and voltage, read back to back.

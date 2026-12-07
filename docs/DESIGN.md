@@ -184,7 +184,7 @@ flowchart LR
 { "yaw_vel": -800 }
 ```
 
-`yaw_vel == 0` 等价 `stop` 的偏航部分。调用 `spin` 会把偏航切到 PWM 模式；之后任意 `look`/`home`/`stop` 必须切回位置模式。
+`yaw_vel == 0` 等价 `stop` 的偏航部分。调用 `spin` 会把偏航切到 PWM 模式；之后任意 `look`/`home`/`stop` 必须切回位置模式。非零 `spin` 需在 10 s 内重复发送续期，否则固件看门狗自动 `stop`（客户端崩溃不再让头一直转）。
 
 `PUT /v1/rgb`
 
@@ -211,7 +211,7 @@ flowchart LR
 
 ### 6.3 无控制锁
 
-不做持有者 / TTL / 心跳。LAN 上串流已经主导延迟，再套一层锁只会多 round-trip，挡不住同时操作，也换不来互斥。运动与 PTT **后写覆盖**。客户端崩溃后若仍在 `spin`，头会转到下一次 `stop`、`look`、`home` 或 Wi-Fi 断开。
+不做持有者 / TTL / 心跳。LAN 上串流已经主导延迟，再套一层锁只会多 round-trip，挡不住同时操作，也换不来互斥。运动与 PTT **后写覆盖**。客户端崩溃后若仍在 `spin`，头会在 10 s 续期超时后由看门狗 `stop`，Wi-Fi 断开也会 `stop`。
 
 ### 6.4 音频 WebSocket
 
@@ -263,16 +263,19 @@ stateDiagram-v2
   [*] --> Position
   Position --> Position: look / home
   Position --> Spin: spin vel≠0
-  Spin --> Spin: spin vel≠0
-  Spin --> Position: stop / look / home / Wi-Fi 断开
+  Spin --> Spin: spin vel≠0（10 s 内续期）
+  Spin --> Position: stop / look / home / Wi-Fi 断开 / 续期超时
 ```
 
 不变量：
 
 - 俯仰永远位置模式，永远夹在 5°–85°。
 - `spin` 只改偏航。
+- 非零 `spin` 10 s 无续期：看门狗 `stop`。
 - Wi-Fi 断开：走 `stop`。
-- `stop`：偏航 PWM=0 并切回位置，目标角 = 当前读数（读失败则保持最后一次成功姿态）。
+- `stop`：偏航 PWM=0 并切回位置，目标角 = 当前读数；读失败先重新使能 PY32 VM EN 重试一次，仍失败返回错误（不再静默保持旧角）。
+- 舵机总线 Uart/Timeout：重新断言 PY32 VM EN；若舵机确实掉电，重建 response level、位置模式与扭矩，然后重试原命令一次。
+- 每次 `look`/`spin`/`stop` 都读回一次确认总线存活；总线已死则 500，而不是假 200。
 - 堵转：v1 不做官方那套电流检测；靠俯仰夹紧。文档警告手扳电机。
 
 `home`：`look(0, 45)`，不是重写零点。
@@ -336,7 +339,7 @@ v1 不解释任何脚本。允许的命令名（稳定）：
 | STA 掉线 | 停 HTTP 新连接；`stop`；关 PTT；重连 |
 | 摄像头 init 失败 | health `camera=fail`；snapshot/stream 503；运动/音频仍可用 |
 | I2S 失败 | health 标记；WS 立刻关 |
-| 舵机总线无应答 | `look`/`spin` 500；夹角仍在软件层做 |
+| 舵机总线无应答 | 先重新使能 PY32 VM EN 并重建舵机状态；仍无应答则 `look`/`spin`/`stop` 500。启动时回读 VM EN，写未锁存即报错 |
 | 多路 MJPEG 把 CPU 打满 | 降 fps；`stop` 优先于编码 |
 | 内存 | 禁止为慢客户端堆积 JPEG；写不进就丢帧 |
 
@@ -372,7 +375,8 @@ v1 不解释任何脚本。允许的命令名（稳定）：
 | 快照 | `curl -o x.jpg http://IP/v1/camera/snapshot` 能被看图软件打开 |
 | 流 | 浏览器打开 `/` 画面动；第二标签也能看 |
 | 姿态 | `look` yaw ±90、pitch 5 与 85；请求 pitch 0 或 90 时实际停在 5/85 |
-| 连续转 | `spin` 2 s 后 `stop`，头停；断 Wi-Fi 后头停 |
+| 连续转 | `spin` 2 s 后 `stop`，头停；断 Wi-Fi 后头停；`spin` 后不再续期，10 s 内自动停 |
+| 掉电恢复 | 运行中重新上电舵机（或 PY32 复位）后，下一次 `look`/`stop` 自动恢复，不需要重启固件 |
 | 音频 | 能听现场；PTT 喇叭有声；松手静音 |
 | RGB | `PUT /v1/rgb` 灯变，不破坏运动 |
 | 回归 | `DEBUG.md` 的 USB 烧录路径仍可用 |
