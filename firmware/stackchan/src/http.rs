@@ -1,11 +1,10 @@
 //! HTTP API (`/v1/...`) and the placeholder viewer page.
 //!
 //! The API is the scripting ABI: handlers translate requests into the same
-//! motion/lock functions the serial CLI uses. Transport is plain HTTP on
+//! motion functions the serial CLI uses. Transport is plain HTTP on
 //! port 80; the firmware only starts listening once DHCP has an address.
 
 use alloc::boxed::Box;
-use core::convert::Infallible;
 use core::fmt::Write as _;
 use core::future::Future;
 use core::pin::Pin;
@@ -15,8 +14,7 @@ use embassy_time::Instant;
 use esp_println::println;
 use embassy_sync::pubsub::WaitResult;
 use heapless::String;
-use picoserve::extract::{FromRequestParts, Json};
-use picoserve::request::RequestParts;
+use picoserve::extract::Json;
 use picoserve::io::{Read, Write};
 use picoserve::response::chunked::{ChunkWriter, ChunkedResponse, Chunks, ChunksWritten};
 use picoserve::response::ws::{self, Message, WebSocketCallback};
@@ -25,7 +23,6 @@ use picoserve::routing::{get, post, put};
 
 use crate::audio;
 use crate::camera;
-use crate::lock::{self, LockError};
 use crate::motion::{self, Pose};
 use crate::hud;
 
@@ -94,8 +91,6 @@ fn routes() -> picoserve::Router<impl picoserve::routing::PathRouter> {
     picoserve::Router::new()
         .route("/", get(index))
         .route("/v1/health", get(health))
-        .route("/v1/lock", post(acquire_lock).delete(release_lock))
-        .route("/v1/lock/heartbeat", post(heartbeat))
         .route("/v1/motion/look", post(look))
         .route("/v1/motion/spin", post(spin))
         .route("/v1/motion/stop", post(stop))
@@ -111,19 +106,12 @@ async fn index() -> Response<ContentHeaders, ContentBody<&'static str>> {
 }
 
 async fn audio_ws(
-    token: LockToken,
     upgrade: ws::WebSocketUpgrade,
 ) -> impl picoserve::response::IntoResponse {
-    upgrade.on_upgrade(AudioSocket {
-        token: token.to_array(),
-    })
+    upgrade.on_upgrade(AudioSocket)
 }
 
-struct AudioSocket {
-    /// `X-Lock` supplied at the upgrade, usable for PTT frames without a lock
-    /// field.
-    token: Option<[u8; 16]>,
-}
+struct AudioSocket;
 
 impl WebSocketCallback for AudioSocket {
     async fn run<R: Read, W: Write<Error = R::Error>>(
@@ -138,7 +126,6 @@ impl WebSocketCallback for AudioSocket {
 
         let mut buffer = [0u8; 768];
         let mut ptt = false;
-        let mut token = self.token;
 
         loop {
             let message = match rx
@@ -155,16 +142,9 @@ impl WebSocketCallback for AudioSocket {
             };
 
             match message {
-                Message::Text(text) => {
-                    handle_audio_text(text, &mut ptt, &mut token, &mut tx).await?;
-                }
+                Message::Text(text) => handle_audio_text(text, &mut ptt),
                 Message::Binary(bytes) => {
-                    if ptt
-                        && token.is_some_and(|id| {
-                            core::str::from_utf8(&id)
-                                .is_ok_and(|id| lock::check(Some(id)).is_ok())
-                        })
-                    {
+                    if ptt {
                         audio::send_downlink(bytes);
                     }
                 }
@@ -181,29 +161,12 @@ impl WebSocketCallback for AudioSocket {
     }
 }
 
-async fn handle_audio_text<W: Write>(
-    text: &str,
-    ptt: &mut bool,
-    token: &mut Option<[u8; 16]>,
-    tx: &mut ws::SocketTx<W>,
-) -> Result<(), W::Error> {
+fn handle_audio_text(text: &str, ptt: &mut bool) {
     if !text.contains("\"ptt\"") {
-        return Ok(());
+        return;
     }
     let on = text.contains("\"on\":true");
     if on {
-        let Some(id) = extract_lock(text).or(*token) else {
-            tx.send_text("{\"type\":\"error\",\"error\":\"lock_required\"}")
-                .await?;
-            return Ok(());
-        };
-        let id_text = core::str::from_utf8(&id).unwrap_or("");
-        if lock::check(Some(id_text)).is_err() {
-            tx.send_text("{\"type\":\"error\",\"error\":\"lock_required\"}")
-                .await?;
-            return Ok(());
-        }
-        *token = Some(id);
         if !*ptt {
             *ptt = true;
             audio::ptt_begin();
@@ -212,24 +175,6 @@ async fn handle_audio_text<W: Write>(
         *ptt = false;
         audio::ptt_end();
     }
-    Ok(())
-}
-
-fn extract_lock(text: &str) -> Option<[u8; 16]> {
-    let marker = "\"lock\":\"";
-    let start = text.find(marker)? + marker.len();
-    let bytes = text.as_bytes();
-    if start + 16 > bytes.len() || bytes[start + 16] != b'"' {
-        return None;
-    }
-    let mut token = [0u8; 16];
-    for (slot, byte) in token.iter_mut().zip(&bytes[start..start + 16]) {
-        if !byte.is_ascii_hexdigit() {
-            return None;
-        }
-        *slot = *byte;
-    }
-    Some(token)
 }
 
 async fn camera_snapshot() -> ImageResponse {
@@ -295,58 +240,8 @@ struct SpinRequest {
     yaw_vel: i16,
 }
 
-/// `X-Lock` request header, copied out so handler functions stay lifetime-free.
-struct LockToken {
-    bytes: [u8; 16],
-    len: usize,
-}
-
-impl LockToken {
-    fn to_array(&self) -> Option<[u8; 16]> {
-        if self.len == 16 {
-            Some(self.bytes)
-        } else {
-            None
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        if self.len == 0 {
-            return None;
-        }
-        core::str::from_utf8(&self.bytes[..self.len]).ok()
-    }
-}
-
-impl<'r, State> FromRequestParts<'r, State> for LockToken {
-    type Rejection = Infallible;
-
-    async fn from_request_parts(
-        _state: &'r State,
-        parts: &RequestParts<'r>,
-    ) -> Result<Self, Self::Rejection> {
-        let Some(value) = parts.headers().get("x-lock") else {
-            return Ok(Self {
-                bytes: [0; 16],
-                len: 0,
-            });
-        };
-        let raw = value.as_raw();
-        let mut bytes = [0u8; 16];
-        if raw.len() > bytes.len() {
-            return Ok(Self { bytes, len: 0 });
-        }
-        bytes[..raw.len()].copy_from_slice(raw);
-        Ok(Self {
-            bytes,
-            len: raw.len(),
-        })
-    }
-}
-
 async fn health() -> JsonResponse {
     let status = hud::snapshot();
-    let lock_status = lock::status();
     let uptime = Instant::now().as_millis();
 
     let mut body = Body::new();
@@ -405,9 +300,7 @@ async fn health() -> JsonResponse {
 
     let _ = write!(
         &mut body,
-        ",\"lock\":{{\"held\":{},\"expires_in_ms\":{}}},\"camera\":\"{}\",\"audio\":{{\"uplink\":{},\"ptt\":{}}}}}",
-        lock_status.held,
-        lock_status.expires_in_ms,
+        ",\"camera\":\"{}\",\"audio\":{{\"uplink\":{},\"ptt\":{}}}}}",
         if status.camera_ok == Some(true) { "ok" } else { "fail" },
         audio::ready(),
         audio::ptt_active(),
@@ -415,52 +308,7 @@ async fn health() -> JsonResponse {
     json(StatusCode::OK, body)
 }
 
-async fn acquire_lock() -> JsonResponse {
-    match lock::acquire() {
-        Ok(token) => {
-            let mut body = Body::new();
-            let _ = write!(
-                &mut body,
-                "{{\"id\":\"{}\",\"ttl_ms\":{}}}",
-                core::str::from_utf8(&token).unwrap_or("?"),
-                lock::TTL_MS
-            );
-            json(StatusCode::OK, body)
-        }
-        Err(LockError::Locked) => error(StatusCode::LOCKED, "locked"),
-        Err(LockError::Required) => error(StatusCode::CONFLICT, "lock_required"),
-    }
-}
-
-async fn heartbeat(token: LockToken) -> JsonResponse {
-    match lock::heartbeat(token.as_str()) {
-        Ok(()) => {
-            let mut body = Body::new();
-            let _ = write!(&mut body, "{{\"ttl_ms\":{}}}", lock::TTL_MS);
-            json(StatusCode::OK, body)
-        }
-        Err(error) => lock_error(error),
-    }
-}
-
-async fn release_lock(token: LockToken) -> JsonResponse {
-    if lock::release(token.as_str()) {
-        audio::force_ptt_off();
-        if let Err(error) = motion::stop().await {
-            println!("http: stop after release failed: {error:?}");
-        }
-        let mut body = Body::new();
-        let _ = write!(&mut body, "{{\"released\":true}}");
-        json(StatusCode::OK, body)
-    } else {
-        error(StatusCode::CONFLICT, "lock_required")
-    }
-}
-
-async fn look(token: LockToken, Json(request): Json<LookRequest>) -> JsonResponse {
-    if let Err(error) = lock::check(token.as_str()) {
-        return lock_error(error);
-    }
+async fn look(Json(request): Json<LookRequest>) -> JsonResponse {
     match motion::look(
         request.yaw_deg,
         request.pitch_deg,
@@ -473,10 +321,7 @@ async fn look(token: LockToken, Json(request): Json<LookRequest>) -> JsonRespons
     }
 }
 
-async fn spin(token: LockToken, Json(request): Json<SpinRequest>) -> JsonResponse {
-    if let Err(error) = lock::check(token.as_str()) {
-        return lock_error(error);
-    }
+async fn spin(Json(request): Json<SpinRequest>) -> JsonResponse {
     match motion::spin(request.yaw_vel).await {
         Ok(()) => {
             let mut body = Body::new();
@@ -505,20 +350,14 @@ async fn rgb(Json(request): Json<RgbRequest>) -> JsonResponse {
     }
 }
 
-async fn stop(token: LockToken) -> JsonResponse {
-    if let Err(error) = lock::check(token.as_str()) {
-        return lock_error(error);
-    }
+async fn stop() -> JsonResponse {
     match motion::stop().await {
         Ok(pose) => pose_json(pose),
         Err(error) => motion_error(error),
     }
 }
 
-async fn home(token: LockToken) -> JsonResponse {
-    if let Err(error) = lock::check(token.as_str()) {
-        return lock_error(error);
-    }
+async fn home() -> JsonResponse {
     match motion::home().await {
         Ok(pose) => pose_json(pose),
         Err(error) => motion_error(error),
@@ -533,13 +372,6 @@ fn pose_json(pose: Pose) -> JsonResponse {
         pose.yaw_deg, pose.pitch_deg, pose.spinning
     );
     json(StatusCode::OK, body)
-}
-
-fn lock_error(lock_error: LockError) -> JsonResponse {
-    match lock_error {
-        LockError::Required => error(StatusCode::CONFLICT, "lock_required"),
-        LockError::Locked => error(StatusCode::LOCKED, "locked"),
-    }
 }
 
 fn motion_error(motion_error: motion::MotionError) -> JsonResponse {
@@ -600,22 +432,15 @@ const VIEWER_HTML: &str = r##"<!doctype html>
   button.ptt { background: #6d1f1f; }
   button.ptt.on { background: #a52626; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; }
-  #lock { font-variant-numeric: tabular-nums; }
   #health { margin: 0; white-space: pre-wrap; color: #aab; font-size: 12px; }
   .muted { color: #778; }
+  #note { margin: 6px 0 0; color: #c88; font-size: 12px; min-height: 1.2em; }
 </style>
 <main>
   <div class="view">
     <img id="stream" src="/v1/camera/stream" alt="stackchan camera">
   </div>
   <div class="side">
-    <fieldset><legend>控制锁</legend>
-      <div>状态：<span id="lock">未持有</span></div>
-      <div class="row" style="margin-top:6px">
-        <button id="lockBtn">取得控制锁</button>
-        <button id="releaseBtn">释放</button>
-      </div>
-    </fieldset>
     <fieldset><legend>姿态</legend>
       <label>偏航 <input id="yaw" type="range" min="-128" max="128" step="1" value="0"><span id="yawv">0</span></label>
       <label>俯仰 <input id="pitch" type="range" min="5" max="85" step="1" value="45"><span id="pitchv">45</span></label>
@@ -633,7 +458,8 @@ const VIEWER_HTML: &str = r##"<!doctype html>
       <div class="row">
         <button id="ptt" class="ptt">按住说话</button>
       </div>
-      <div class="muted" style="margin-top:6px">按住需要控制锁；松开即停止下行。浏览器只允许在 HTTPS 或 localhost 页面使用麦克风。</div>
+      <div class="muted" style="margin-top:6px">松开即停止下行。浏览器只允许在 HTTPS 或 localhost 页面使用麦克风。</div>
+      <p id="note"></p>
     </fieldset>
     <fieldset><legend>灯环</legend>
       <div class="row">
@@ -648,8 +474,6 @@ const VIEWER_HTML: &str = r##"<!doctype html>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
-let lockId = null;
-let lockTimer = null;
 let ws = null;
 let pttActive = false;
 let playCtx = null;
@@ -658,51 +482,7 @@ let micCtx = null;
 let micNode = null;
 let micPending = [];
 
-function setLockText(text) { $('lock').textContent = text; }
-
-function dropLock() {
-  lockId = null;
-  if (lockTimer) { clearInterval(lockTimer); lockTimer = null; }
-  stopPtt();
-  setLockText('未持有');
-}
-
-async function acquireLock() {
-  if (lockId) return true;
-  const response = await fetch('/v1/lock', { method: 'POST' });
-  if (response.ok) {
-    lockId = (await response.json()).id;
-    setLockText('持有 ' + lockId);
-    lockTimer = setInterval(heartbeat, 1000);
-    return true;
-  }
-  setLockText(response.status === 423 ? '被其他客户端占用' : '获取失败 ' + response.status);
-  return false;
-}
-
-async function heartbeat() {
-  if (!lockId) return;
-  try {
-    const response = await fetch('/v1/lock/heartbeat', { method: 'POST', headers: { 'X-Lock': lockId } });
-    if (!response.ok) dropLock();
-  } catch (e) { /* keep trying */ }
-}
-
-async function api(path, options) {
-  options = options || {};
-  const headers = Object.assign({}, options.headers || {});
-  if (lockId) headers['X-Lock'] = lockId;
-  const response = await fetch(path, Object.assign({}, options, { headers }));
-  if (response.status === 409 || response.status === 423) {
-    setLockText(response.status === 423 ? '被其他客户端占用' : '锁已失效');
-    dropLock();
-  }
-  return response;
-}
-
-window.addEventListener('beforeunload', () => {
-  if (lockId) fetch('/v1/lock', { method: 'DELETE', headers: { 'X-Lock': lockId }, keepalive: true });
-});
+function setNote(text) { $('note').textContent = text || ''; }
 
 function bindRange(id, out) {
   $(id).addEventListener('input', () => { $(out).textContent = $(id).value; });
@@ -710,32 +490,26 @@ function bindRange(id, out) {
 bindRange('yaw', 'yawv');
 bindRange('pitch', 'pitchv');
 
-$('lockBtn').onclick = async () => { await acquireLock(); };
-$('releaseBtn').onclick = async () => {
-  if (!lockId) return;
-  await api('/v1/lock', { method: 'DELETE' });
-  dropLock();
-};
+async function api(path, options) {
+  return fetch(path, options || {});
+}
 
 $('look').onclick = async () => {
-  if (!await acquireLock()) return;
   await api('/v1/motion/look', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ yaw_deg: Number($('yaw').value), pitch_deg: Number($('pitch').value), speed: 500 })
   });
 };
-$('home').onclick = async () => { if (await acquireLock()) await api('/v1/motion/home', { method: 'POST' }); };
-$('stop').onclick = async () => { if (await acquireLock()) await api('/v1/motion/stop', { method: 'POST' }); };
+$('home').onclick = async () => { await api('/v1/motion/home', { method: 'POST' }); };
+$('stop').onclick = async () => { await api('/v1/motion/stop', { method: 'POST' }); };
 
 async function spin(velocity) {
-  if (!await acquireLock()) return;
   await api('/v1/motion/spin', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ yaw_vel: velocity })
   });
 }
 async function stopSpin() {
-  if (!lockId) return;
   await api('/v1/motion/stop', { method: 'POST' });
 }
 for (const [id, velocity] of [['spinL', -700], ['spinR', 700]]) {
@@ -763,7 +537,7 @@ function connectAudio() {
   ws.binaryType = 'arraybuffer';
   ws.onmessage = (event) => {
     if (typeof event.data === 'string') {
-      try { const message = JSON.parse(event.data); if (message.type === 'error') setLockText('对讲：' + message.error); } catch (e) {}
+      try { const message = JSON.parse(event.data); if (message.type === 'error') setNote('对讲：' + message.error); } catch (e) {}
       return;
     }
     if (!pttActive) playPcm(event.data);
@@ -826,26 +600,25 @@ async function startMic() {
 async function startPtt() {
   if (pttActive) return;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    setLockText('对讲需要 HTTPS 或 localhost（当前非安全上下文）');
+    setNote('对讲需要 HTTPS 或 localhost（当前非安全上下文）');
     return;
   }
-  if (!await acquireLock()) return;
   try {
     await startMic();
   } catch (error) {
-    setLockText('麦克风不可用：' + error.message);
+    setNote('麦克风不可用：' + error.message);
     return;
   }
   pttActive = true;
   $('ptt').classList.add('on');
-  wsSend(JSON.stringify({ type: 'ptt', on: true, lock: lockId }));
+  wsSend(JSON.stringify({ type: 'ptt', on: true }));
 }
 
 function stopPtt() {
   if (!pttActive) return;
   pttActive = false;
   $('ptt').classList.remove('on');
-  wsSend(JSON.stringify({ type: 'ptt', on: false, lock: lockId }));
+  wsSend(JSON.stringify({ type: 'ptt', on: false }));
 }
 
 const pttButton = $('ptt');
@@ -857,13 +630,11 @@ pttButton.addEventListener('pointerleave', stopPtt);
 function showHealth(health) {
   const wifi = health.wifi || {};
   const pose = health.pose || {};
-  const lock = health.lock || {};
   $('health').textContent =
     'ip       ' + (wifi.ip || 'none') + '\n' +
     'ssid     ' + (wifi.ssid || '-') + '  ' + (wifi.rssi ?? '-') + ' dBm\n' +
     'battery  ' + (health.battery_mv ?? '-') + ' mV\n' +
     'yaw/pitch ' + (pose.yaw_deg ?? '-') + ' / ' + (pose.pitch_deg ?? '-') + (pose.spinning ? ' SPIN' : '') + '\n' +
-    'lock     ' + (lock.held ? (lock.expires_in_ms / 1000).toFixed(1) + ' s' : 'free') + '\n' +
     'camera   ' + health.camera + '\n' +
     'audio    uplink=' + health.audio.uplink + ' ptt=' + health.audio.ptt;
 }

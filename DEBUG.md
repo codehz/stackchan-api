@@ -58,7 +58,7 @@ stackchan 0.1.0 starting on ESP32-S3 (reset: Some(CoreSw))
 wifi: no credentials
 wifi: idle until credentials are set
 serial: wifi show|set|clear, look <yaw> <pitch> [speed], spin <vel>, stop, home, pose, reboot
-ip=none yaw=0.3 pitch=45.3 spinning=false lock=free batt=97%
+ip=none yaw=0.3 pitch=45.3 spinning=false batt=97%
 ```
 
 ## 一次性安装（复现用）
@@ -190,7 +190,7 @@ timeout 10 script -qec "espflash flash --monitor --chip esp32s3 --port /dev/ttyA
 ## 已知待改进
 
 固件已使用 `esp-backtrace`（配 `esp-println`）输出 panic 与调用栈。
-查看页面：`http://192.168.100.202/`（MJPEG + 控制锁/姿态/PTT/灯环）。
+查看页面：`http://192.168.100.202/`（MJPEG + 姿态/PTT/灯环）。
 
 ## 常用路径
 

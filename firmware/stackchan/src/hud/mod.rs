@@ -10,7 +10,7 @@ use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use critical_section::Mutex;
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{Duration, Timer};
 use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::mono_font::ascii::FONT_6X10;
 use embedded_graphics::pixelcolor::Rgb565;
@@ -60,7 +60,6 @@ pub struct Status {
     pub yaw_deg: Option<f32>,
     pub pitch_deg: Option<f32>,
     pub spinning: bool,
-    pub lock_deadline_ms: Option<u64>,
     pub battery_percent: Option<u8>,
     pub battery_mv: Option<u16>,
     pub camera_ok: Option<bool>,
@@ -77,7 +76,6 @@ impl Status {
             yaw_deg: None,
             pitch_deg: None,
             spinning: false,
-            lock_deadline_ms: None,
             battery_percent: None,
             battery_mv: None,
             camera_ok: None,
@@ -138,19 +136,6 @@ pub fn set_pose(yaw_deg: f32, pitch_deg: f32, spinning: bool) {
     });
 }
 
-pub fn set_lock_deadline(deadline_ms: Option<u64>) {
-    update(|status| status.lock_deadline_ms = deadline_ms);
-}
-
-pub fn lock_remaining_ms() -> Option<u32> {
-    let deadline = snapshot().lock_deadline_ms?;
-    let now = Instant::now().as_millis();
-    deadline
-        .checked_sub(now)
-        .filter(|remaining| *remaining > 0)
-        .map(|remaining| remaining as u32)
-}
-
 pub fn set_camera(ok: bool) {
     update(|status| status.camera_ok = Some(ok));
 }
@@ -206,14 +191,6 @@ pub async fn serial_status_task() -> ! {
                 let _ = write!(&mut line, " yaw=-- pitch=--");
             }
         }
-        match lock_remaining_ms() {
-            Some(remaining) => {
-                let _ = write!(&mut line, " lock={:.1}s", remaining as f32 / 1000.0);
-            }
-            None => {
-                let _ = write!(&mut line, " lock=free");
-            }
-        }
         if let Some(percent) = status.battery_percent {
             let _ = write!(&mut line, " batt={percent}%");
         }
@@ -228,7 +205,7 @@ fn render(display: &mut LcdDisplay, status: &Status) {
         println!("lcd: drawing failed");
     }
 
-    let mut lines = [Line::new(), Line::new(), Line::new(), Line::new(), Line::new(), Line::new()];
+    let mut lines = [Line::new(), Line::new(), Line::new(), Line::new(), Line::new()];
 
     match status.ip {
         Some(ip) => {
@@ -269,26 +246,17 @@ fn render(display: &mut LcdDisplay, status: &Status) {
         }
     }
 
-    match lock_remaining_ms() {
-        Some(remaining) => {
-            let _ = write!(lines[3], "lock {:.1}s", remaining as f32 / 1000.0);
-        }
-        None => {
-            let _ = write!(lines[3], "lock free");
-        }
-    }
-
     match status.battery_percent {
         Some(percent) => {
-            let _ = write!(lines[4], "batt {percent}%");
+            let _ = write!(lines[3], "batt {percent}%");
         }
         None => {
-            let _ = write!(lines[4], "batt --");
+            let _ = write!(lines[3], "batt --");
         }
     }
 
     let _ = write!(
-        lines[5],
+        lines[4],
         "cam {} mic {}",
         flag(status.camera_ok),
         flag(status.mic_ok)

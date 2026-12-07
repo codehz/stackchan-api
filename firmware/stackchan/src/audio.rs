@@ -73,8 +73,7 @@ pub fn ptt_active() -> bool {
     PTT_ACTIVE.load(Ordering::Acquire) > 0
 }
 
-/// Clears PTT state after a lock lapse; the next `ptt on` must re-check the
-/// lock anyway.
+/// Clears PTT state after a link drop; the next `ptt on` re-opens the gate.
 pub fn force_ptt_off() {
     PTT_ACTIVE.store(0, Ordering::Release);
     while DOWNLINK.try_receive().is_ok() {}

@@ -24,7 +24,6 @@ use stackchan::audio;
 use stackchan::bsp;
 use stackchan::camera;
 use stackchan::hud;
-use stackchan::lock;
 use stackchan::motion;
 use stackchan::net::wifi_task;
 use stackchan::provision::{Credentials, Store, cli_task};
@@ -120,7 +119,6 @@ async fn main(spawner: Spawner) -> ! {
         }
     };
     motion::init(uart).await;
-    spawner.spawn(lock::lock_task().unwrap());
     camera::start(
         camera::CameraPeripherals {
             lcd_cam: peripherals.LCD_CAM,
