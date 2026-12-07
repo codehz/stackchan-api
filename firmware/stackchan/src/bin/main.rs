@@ -76,13 +76,13 @@ async fn main(spawner: Spawner) -> ! {
         peripherals.GPIO13,
     ) {
         Ok(audio) => {
+            audio::spawn(&spawner, audio);
             // Let MCLK/BCLK run before touching the ES7210.
             delay.delay_ms(30);
             match audio::init_codecs(&mut i2c, &mut delay) {
                 Ok(()) => println!("audio: ES7210 + AW88298 ready"),
                 Err(error) => println!("audio: codec init failed: {error:?}"),
             }
-            audio::spawn(&spawner, audio);
         }
         Err(error) => println!("audio: I2S setup failed: {error}"),
     }

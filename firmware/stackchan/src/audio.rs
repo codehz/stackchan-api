@@ -2,11 +2,11 @@
 //!
 //! I2S0 runs at 16 kHz, 16-bit stereo with a 4.096 MHz MCLK (256 × fs).
 //! ESP32-S3 TX/RX have separate BCLK/WS; CoreS3 shares one bus, so TX drives
-//! the pins and RX slaves via `signal_loopback`. RX/TX are independent one-shot
-//! DMA loops (1280-byte / 20 ms frames). Mic is downmixed to mono PCM16; the
-//! speaker duplicates mono into both slots. Uplink is muted while PTT is on.
-//! ES7210 SDP `0x11` must be 16-bit I2S (`0x60`); the reset default is 24-bit.
-//! One-shot I2S RX DMA glitches sample 0 of most 20 ms frames; `rx_loop` drops it.
+//! the pins and RX slaves via `signal_loopback`. TX loops a silence buffer so
+//! BCLK/WS never stop; RX is one-shot 20 ms frames. Mic is downmixed to mono
+//! PCM16; the speaker duplicates mono into both slots. Uplink is muted while
+//! PTT is on. ES7210 SDP `0x11` must be 16-bit I2S (`0x60`).
+//! One-shot RX still glitches sample 0 of most frames; `rx_loop` replaces it.
 
 use alloc::boxed::Box;
 use core::future::Future;
@@ -20,13 +20,13 @@ use embassy_time::{Duration, Timer};
 use embedded_hal::delay::DelayNs;
 use esp_hal::Async;
 use esp_hal::delay::Delay;
-use esp_hal::dma::{DmaRxBuf, DmaTxBuf};
+use esp_hal::dma::{DmaLoopBuf, DmaRxBuf};
 use esp_hal::i2s::master::{
     Channels, DataFormat, I2s, I2sRxDmaTransfer, I2sTxDmaTransfer, TdmConfig,
 };
 use esp_hal::peripherals::{DMA_CH0, GPIO0, GPIO13, GPIO14, GPIO33, GPIO34, I2S0};
 use esp_hal::time::Rate;
-use esp_hal::{dma_rx_buffer, dma_tx_buffer};
+use esp_hal::{dma_loop_buffer, dma_rx_buffer};
 use esp_println::println;
 
 use crate::bsp::BoardI2c;
@@ -37,7 +37,7 @@ const STEREO_CHUNK_BYTES: usize = CHUNK_BYTES * 2;
 const RX_FRAME_BYTES: usize = STEREO_CHUNK_BYTES;
 
 type RxTransfer = I2sRxDmaTransfer<'static, Async, DmaRxBuf>;
-type TxTransfer = I2sTxDmaTransfer<'static, Async, DmaTxBuf>;
+type TxTransfer = I2sTxDmaTransfer<'static, Async, DmaLoopBuf>;
 
 pub struct Audio {
     first_rx: RxTransfer,
@@ -96,8 +96,8 @@ pub fn drain_downlink() -> Result<[u8; CHUNK_BYTES], TryReceiveError> {
     DOWNLINK.try_receive()
 }
 
-/// Builds I2S0, routes BCLK/WS from TX, and starts RX+TX DMA so MCLK/BCLK/WS
-/// run before the codecs are touched over I²C.
+/// Builds I2S0, routes BCLK/WS from TX, and starts looping TX + one-shot RX
+/// DMA so MCLK/BCLK/WS run before the codecs are touched over I²C.
 pub fn setup(
     i2s: I2S0<'static>,
     dma: DMA_CH0<'static>,
@@ -124,16 +124,11 @@ pub fn setup(
         .with_dout(dout)
         .build();
 
-    let first_rx_buf = dma_rx_buffer!(RX_FRAME_BYTES).map_err(|_| "RX buffer setup failed")?;
-    let mut first_tx_buf = dma_tx_buffer!(RX_FRAME_BYTES).map_err(|_| "TX buffer setup failed")?;
-    first_tx_buf.as_mut_slice()[..RX_FRAME_BYTES].fill(0);
+    let rx_buf = dma_rx_buffer!(RX_FRAME_BYTES).map_err(|_| "RX buffer setup failed")?;
+    let tx_buf = dma_loop_buffer!(RX_FRAME_BYTES);
 
-    let first_rx = rx
-        .read(first_rx_buf)
-        .map_err(|_| "I2S RX DMA start failed")?;
-    let first_tx = tx
-        .write(first_tx_buf)
-        .map_err(|_| "I2S TX DMA start failed")?;
+    let first_rx = rx.read(rx_buf).map_err(|_| "I2S RX DMA start failed")?;
+    let first_tx = tx.write(tx_buf).map_err(|_| "I2S TX DMA start failed")?;
 
     Ok(Audio { first_rx, first_tx })
 }
@@ -287,7 +282,7 @@ async fn rx_loop(
             let mut mono = [0u8; CHUNK_BYTES];
             downmix(stereo, &mut mono);
             // One-shot I2S RX corrupts the first stereo slot of most DMA buffers
-            // (full-scale click every 20 ms). Replace with the next sample.
+            // even when TX clocks keep running (`reset_rx` on each restart).
             if CHUNK_BYTES >= 4 {
                 mono[0] = mono[2];
                 mono[1] = mono[3];
@@ -306,34 +301,19 @@ async fn rx_loop(
     }
 }
 
-async fn tx_loop(first: TxTransfer) {
-    let silence = [0u8; RX_FRAME_BYTES];
-    let mut transfer = first;
-
+async fn tx_loop(mut transfer: TxTransfer) {
+    let mut was_ptt = false;
     loop {
-        let (result, i2s, mut buffer) = transfer.wait_async().await;
-        if result.is_err() {
-            println!("audio: TX DMA error");
+        let ptt = ptt_active();
+        if ptt {
+            if let Ok(mono) = drain_downlink() {
+                transfer.copy_from_slice(&mono_to_stereo(&mono));
+            }
+        } else if was_ptt {
+            transfer.fill(0);
         }
-
-        let frame = if ptt_active() {
-            match drain_downlink() {
-                Ok(mono) => mono_to_stereo(&mono),
-                Err(_) => silence,
-            }
-        } else {
-            silence
-        };
-        buffer.as_mut_slice()[..RX_FRAME_BYTES].copy_from_slice(&frame);
-
-        transfer = match i2s.write(buffer) {
-            Ok(transfer) => transfer,
-            Err(_) => {
-                println!("audio: TX write failed");
-                Timer::after(Duration::from_millis(50)).await;
-                return;
-            }
-        };
+        was_ptt = ptt;
+        Timer::after(Duration::from_millis(4)).await;
     }
 }
 
