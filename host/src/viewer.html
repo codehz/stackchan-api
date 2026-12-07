@@ -6,8 +6,9 @@
 <style>
   body { margin: 0; background: #101014; color: #e8e8ee; font: 14px/1.4 system-ui, sans-serif; }
   main { display: flex; gap: 16px; padding: 16px; flex-wrap: wrap; }
-  .view { flex: 1 1 640px; min-width: 320px; }
+  .view { flex: 1 1 640px; min-width: 320px; position: relative; }
   .view video { width: 100%; background: #000; border-radius: 8px; }
+  .view audio { position: absolute; width: 0; height: 0; overflow: hidden; }
   .side { flex: 0 0 300px; display: flex; flex-direction: column; gap: 12px; }
   fieldset { border: 1px solid #333; border-radius: 8px; margin: 0; padding: 10px 12px; }
   legend { color: #9aa; }
@@ -26,6 +27,7 @@
 <main>
   <div class="view">
     <video id="stream" autoplay playsinline muted></video>
+    <audio id="remote" autoplay playsinline></audio>
   </div>
   <div class="side">
     <fieldset><legend>姿态</legend>
@@ -66,6 +68,13 @@ let pttActive = false;
 let micSender = null;
 
 function setNote(text) { $('note').textContent = text || ''; }
+
+function playRemote() {
+  const remote = $('remote');
+  if (!remote.srcObject) return;
+  const play = remote.play();
+  if (play) play.catch(() => {});
+}
 
 function bindRange(id, out) {
   $(id).addEventListener('input', () => { $(out).textContent = $(id).value; });
@@ -130,9 +139,8 @@ async function startRtc() {
     if (event.track.kind === 'video') {
       $('stream').srcObject = event.streams[0] || new MediaStream([event.track]);
     } else if (event.track.kind === 'audio') {
-      const sink = new Audio();
-      sink.autoplay = true;
-      sink.srcObject = event.streams[0] || new MediaStream([event.track]);
+      $('remote').srcObject = new MediaStream([event.track]);
+      playRemote();
     }
   };
   const offer = await pc.createOffer();
@@ -152,6 +160,7 @@ async function startRtc() {
 }
 
 async function startPtt() {
+  playRemote();
   if (pttActive) return;
   if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     setNote('对讲需要 HTTPS 或 localhost（当前非安全上下文）');
@@ -215,6 +224,7 @@ setInterval(async () => {
 }, 1000);
 
 startRtc();
+document.addEventListener('pointerdown', playRemote);
 window.addEventListener('pagehide', () => {
   api('/v1/motion/stop', { method: 'POST' });
   api('/v1/audio/ptt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on: false }) });
