@@ -87,7 +87,12 @@ pub async fn wifi_task(
     );
     spawner.spawn(net_status(stack, ssid, rssi).unwrap());
     spawner.spawn(mdns::mdns_task(stack).unwrap());
-    spawner.spawn(crate::http::http_task(stack).unwrap());
+    // Several listeners share port 80: while one connection is being
+    // served, another socket is still in Listen, avoiding the
+    // connection-refused window of a single accept loop.
+    for _ in 0..3 {
+        spawner.spawn(crate::http::http_task(stack).unwrap());
+    }
 
     // Keeps the controller alive and drives DHCP/socket processing.
     runner.run().await

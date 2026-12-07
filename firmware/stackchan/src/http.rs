@@ -25,7 +25,7 @@ type JsonResponse = Response<ContentHeaders, ContentBody<Body>>;
 
 static CONFIG: picoserve::Config = picoserve::Config::const_default().keep_connection_alive();
 
-#[embassy_executor::task]
+#[embassy_executor::task(pool_size = 3)]
 pub async fn http_task(stack: Stack<'static>) -> ! {
     stack.wait_config_up().await;
     let app = picoserve::Router::new()

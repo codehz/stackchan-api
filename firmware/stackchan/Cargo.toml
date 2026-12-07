@@ -21,7 +21,7 @@ esp-radio = { version = "1.0.0-beta.1", features = ["esp32s3", "wifi"] }
 embassy-executor = { version = "0.10", features = ["executor-thread"] }
 esp-alloc = "0.11"
 esp-storage = "0.10"
-embassy-net = { version = "0.9.1", default-features = false, features = ["dhcpv4", "udp", "tcp", "proto-ipv4", "multicast"] }
+embassy-net = { version = "0.9.1", default-features = false, features = ["dhcpv4", "udp", "tcp", "proto-ipv4", "multicast", "auto-icmp-echo-reply"] }
 embassy-time = "0.5"
 nb = "1"
 static_cell = "2"
