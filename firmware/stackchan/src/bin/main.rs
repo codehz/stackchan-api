@@ -104,6 +104,9 @@ async fn main(spawner: Spawner) -> ! {
             bsp::i2c::init(i2c).await;
         }
     }
+    if let Err(error) = bsp::i2c::set_rgb(0, 0, 0).await {
+        println!("rgb: init failed: {error:?}");
+    }
 
     let uart = match Uart::new(
         peripherals.UART1,

@@ -91,37 +91,59 @@ pub async fn battery() -> Result<(u8, u16), BusError> {
 }
 
 /// Fills all 12 RGB LEDs with one colour. `r`, `g`, `b` are 0..=255.
+///
+/// PY32 pin 13 is the WS2812 data line. Factory firmware leaves it driving
+/// green until the host sets direction/pull/drive, LED count, RAM, then the
+/// refresh strobe — same sequence as M5Stack `hal_io_expander.cpp`.
 pub async fn set_rgb(r: u8, g: u8, b: u8) -> Result<(), BusError> {
     const PY32_ADDRESS: u8 = 0x6F;
+    const REG_GPIO_DIR_HI: u8 = 0x04;
+    const REG_GPIO_PU_HI: u8 = 0x0A;
+    const REG_GPIO_PD_HI: u8 = 0x0B;
+    const REG_GPIO_DRV_HI: u8 = 0x14;
     const REG_LED_CFG: u8 = 0x24;
     const REG_LED_RAM: u8 = 0x30;
-    const LED_COUNT_MASK: u8 = 0x3F;
+    const LED_PIN_BIT: u8 = 1 << (13 - 8);
     const LED_REFRESH_BIT: u8 = 1 << 6;
-    const LEDS: usize = 12;
+    const LEDS: u8 = 12;
 
-    let pixel = ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3);
+    let pixel = ((r as u16 & 0xF8) << 8) | ((g as u16 & 0xFC) << 3) | (b as u16 >> 3);
 
     with(|i2c| -> Result<(), esp_hal::i2c::master::Error> {
-        // Preserve whatever configuration the PY32 already has, set the count.
-        let mut config = [0u8; 1];
-        i2c.write_read(PY32_ADDRESS, &[REG_LED_CFG], &mut config)?;
-        let configured = (config[0] & !LED_COUNT_MASK) | LEDS as u8;
-        i2c.write(PY32_ADDRESS, &[REG_LED_CFG, configured])?;
+        rmw_bit(i2c, PY32_ADDRESS, REG_GPIO_DIR_HI, LED_PIN_BIT, true)?;
+        rmw_bit(i2c, PY32_ADDRESS, REG_GPIO_PD_HI, LED_PIN_BIT, false)?;
+        rmw_bit(i2c, PY32_ADDRESS, REG_GPIO_PU_HI, LED_PIN_BIT, true)?;
+        rmw_bit(i2c, PY32_ADDRESS, REG_GPIO_DRV_HI, LED_PIN_BIT, false)?;
+        i2c.write(PY32_ADDRESS, &[REG_LED_CFG, LEDS])?;
 
-        let mut payload = [0u8; 1 + LEDS * 2];
-        payload[0] = REG_LED_RAM;
+        let lo = pixel as u8;
+        let hi = (pixel >> 8) as u8;
         for index in 0..LEDS {
-            payload[1 + index * 2] = (pixel & 0xFF) as u8;
-            payload[2 + index * 2] = (pixel >> 8) as u8;
+            i2c.write(PY32_ADDRESS, &[REG_LED_RAM + index * 2, lo, hi])?;
         }
-        i2c.write(PY32_ADDRESS, &payload)?;
 
-        // Latch: the PY32 clears the trigger bit itself.
-        let mut current = [0u8; 1];
-        i2c.write_read(PY32_ADDRESS, &[REG_LED_CFG], &mut current)?;
-        i2c.write(PY32_ADDRESS, &[REG_LED_CFG, current[0] | LED_REFRESH_BIT])?;
+        let mut cfg = [0u8; 1];
+        i2c.write_read(PY32_ADDRESS, &[REG_LED_CFG], &mut cfg)?;
+        i2c.write(PY32_ADDRESS, &[REG_LED_CFG, cfg[0] | LED_REFRESH_BIT])?;
         Ok(())
     })
     .await?
     .map_err(BusError::I2c)
+}
+
+fn rmw_bit(
+    i2c: &mut BoardI2c,
+    address: u8,
+    register: u8,
+    bit: u8,
+    on: bool,
+) -> Result<(), esp_hal::i2c::master::Error> {
+    let mut value = [0u8; 1];
+    i2c.write_read(address, &[register], &mut value)?;
+    if on {
+        value[0] |= bit;
+    } else {
+        value[0] &= !bit;
+    }
+    i2c.write(address, &[register, value[0]])
 }
