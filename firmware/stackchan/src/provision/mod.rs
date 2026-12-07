@@ -21,7 +21,9 @@ const LINE_MAX: usize = 96;
 /// Serial CLI. Owns the USB-Serial/JTAG receiver and the credential store.
 #[embassy_executor::task]
 pub async fn cli_task(mut usb: UsbSerialJtag<'static, Blocking>, mut store: Option<Store>) -> ! {
-    println!("serial: wifi show|set|clear, look <yaw> <pitch> [speed], spin <vel>, stop, home, pose, reboot");
+    println!(
+        "serial: wifi show|set|clear, look <yaw> <pitch> [speed], spin <vel>, stop, home, pose, reboot"
+    );
 
     let mut line = [0u8; LINE_MAX];
     let mut len = 0;

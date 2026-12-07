@@ -95,13 +95,12 @@ impl Credentials {
         }
         let ssid_len = record[4] as usize;
         let password_len = record[5] as usize;
-        if ssid_len == 0
-            || ssid_len > SSID_MAX
-            || !(PASS_MIN..=PASS_MAX).contains(&password_len)
-        {
+        if ssid_len == 0 || ssid_len > SSID_MAX || !(PASS_MIN..=PASS_MAX).contains(&password_len) {
             return None;
         }
-        if crc32(&record[..CRC_OFFSET]) != u32::from_le_bytes(record[CRC_OFFSET..RECORD_LEN].try_into().ok()?) {
+        if crc32(&record[..CRC_OFFSET])
+            != u32::from_le_bytes(record[CRC_OFFSET..RECORD_LEN].try_into().ok()?)
+        {
             return None;
         }
 
@@ -111,7 +110,9 @@ impl Credentials {
             password: [0; PASS_MAX],
             password_len: password_len as u8,
         };
-        credentials.ssid.copy_from_slice(&record[SSID_OFFSET..PASS_OFFSET]);
+        credentials
+            .ssid
+            .copy_from_slice(&record[SSID_OFFSET..PASS_OFFSET]);
         credentials
             .password
             .copy_from_slice(&record[PASS_OFFSET..CRC_OFFSET]);
@@ -148,7 +149,8 @@ impl Store {
         static mut TABLE: [u8; PARTITION_TABLE_MAX_LEN] = [0; PARTITION_TABLE_MAX_LEN];
         // SAFETY: `Store::open` is called once during boot, before tasks run.
         let table = unsafe { &mut *core::ptr::addr_of_mut!(TABLE) };
-        let table = read_partition_table(&mut flash, table).map_err(|_| StoreError::PartitionTable)?;
+        let table =
+            read_partition_table(&mut flash, table).map_err(|_| StoreError::PartitionTable)?;
         let entry = table
             .find_partition(PartitionType::Data(DataPartitionSubType::Nvs))
             .map_err(|_| StoreError::PartitionTable)?
@@ -174,15 +176,13 @@ impl Store {
 
     pub fn save(&mut self, credentials: &Credentials) -> Result<(), StoreError> {
         let record = AlignedRecord(credentials.to_record());
-        self.flash
-            .erase(self.offset, self.offset + SECTOR_SIZE)?;
+        self.flash.erase(self.offset, self.offset + SECTOR_SIZE)?;
         self.flash.write_nor(self.offset, &record.0)?;
         Ok(())
     }
 
     pub fn clear(&mut self) -> Result<(), StoreError> {
-        self.flash
-            .erase(self.offset, self.offset + SECTOR_SIZE)?;
+        self.flash.erase(self.offset, self.offset + SECTOR_SIZE)?;
         Ok(())
     }
 }

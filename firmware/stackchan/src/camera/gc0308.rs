@@ -120,12 +120,7 @@ fn select_page(i2c: &mut BoardI2c, page: u8) -> Result<(), Gc0308Error> {
     write(i2c, REG_PAGE_SELECT, page)
 }
 
-fn update_bits(
-    i2c: &mut BoardI2c,
-    register: u8,
-    mask: u8,
-    value: u8,
-) -> Result<(), Gc0308Error> {
+fn update_bits(i2c: &mut BoardI2c, register: u8, mask: u8, value: u8) -> Result<(), Gc0308Error> {
     let mut current = [0u8];
     i2c.write_read(ADDRESS, &[register], &mut current)?;
     write(i2c, register, (current[0] & !mask) | (value & mask))

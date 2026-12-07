@@ -32,11 +32,7 @@ async fn network_runner(mut runner: embassy_net::Runner<'static, Interface>) {
 
 /// Connects the station and then runs the network stack forever.
 #[embassy_executor::task]
-pub async fn wifi_task(
-    spawner: Spawner,
-    credentials: Credentials,
-    wifi: WIFI<'static>,
-) -> ! {
+pub async fn wifi_task(spawner: Spawner, credentials: Credentials, wifi: WIFI<'static>) -> ! {
     let interface = Interface::station();
     let seed = {
         let mac = interface.mac_address();
@@ -86,7 +82,11 @@ pub async fn wifi_task(
     loop {
         match with_timeout(Duration::from_secs(15), controller.connect_async()).await {
             Ok(Ok(info)) => {
-                println!("wifi: connected ssid={} channel={}", info.ssid.as_str(), info.channel);
+                println!(
+                    "wifi: connected ssid={} channel={}",
+                    info.ssid.as_str(),
+                    info.channel
+                );
                 disable_power_save(&mut controller);
                 break;
             }

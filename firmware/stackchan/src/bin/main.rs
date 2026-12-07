@@ -10,8 +10,8 @@
 extern crate alloc;
 
 use embassy_executor::Spawner;
-use embedded_hal::delay::DelayNs;
 use embassy_time::{Duration, Timer};
+use embedded_hal::delay::DelayNs;
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
@@ -186,8 +186,7 @@ async fn main(spawner: Spawner) -> ! {
 
     match credentials {
         Some(credentials) => {
-            spawner
-                .spawn(wifi_task(spawner, credentials, peripherals.WIFI).unwrap());
+            spawner.spawn(wifi_task(spawner, credentials, peripherals.WIFI).unwrap());
         }
         None => {
             hud::set_wifi_off();

@@ -19,9 +19,7 @@ use embedded_hal::delay::DelayNs;
 use esp_hal::Async;
 use esp_hal::delay::Delay;
 use esp_hal::dma::DmaRxBuf;
-use esp_hal::i2s::master::{
-    Channels, DataFormat, I2s, I2sRxDmaTransfer, I2sTx, TdmConfig,
-};
+use esp_hal::i2s::master::{Channels, DataFormat, I2s, I2sRxDmaTransfer, I2sTx, TdmConfig};
 use esp_hal::peripherals::{DMA_CH0, GPIO0, GPIO13, GPIO14, GPIO33, GPIO34, I2S0};
 use esp_hal::time::Rate;
 use esp_hal::{dma_rx_buffer, dma_tx_buffer};
@@ -112,12 +110,7 @@ pub fn setup(
     let i2s = I2s::new(i2s, dma, config).map_err(|_| "I2S0 config rejected")?;
     let i2s = i2s.with_mclk(mclk).into_async();
 
-    let rx = i2s
-        .i2s_rx
-        .with_bclk(bclk)
-        .with_ws(ws)
-        .with_din(din)
-        .build();
+    let rx = i2s.i2s_rx.with_bclk(bclk).with_ws(ws).with_din(din).build();
     let tx = i2s.i2s_tx.with_dout(dout).build();
 
     let first_buffer = dma_rx_buffer!(RX_FRAME_BYTES).map_err(|_| "RX buffer setup failed")?;
@@ -125,10 +118,7 @@ pub fn setup(
         .read(first_buffer)
         .map_err(|_| "I2S RX DMA start failed")?;
 
-    Ok(Audio {
-        tx,
-        first_transfer,
-    })
+    Ok(Audio { tx, first_transfer })
 }
 
 /// Initialises both codecs over blocking I²C. Must run after [`setup`].
@@ -204,12 +194,7 @@ fn init_aw88298(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), CodecError>
     Ok(())
 }
 
-fn write_reg8(
-    i2c: &mut BoardI2c,
-    address: u8,
-    register: u8,
-    value: u8,
-) -> Result<(), CodecError> {
+fn write_reg8(i2c: &mut BoardI2c, address: u8, register: u8, value: u8) -> Result<(), CodecError> {
     i2c.write(address, &[register, value])?;
     Ok(())
 }
@@ -242,21 +227,22 @@ pub fn spawn(spawner: &embassy_executor::Spawner, audio: Audio) {
 }
 
 async fn run(audio: Audio) {
-    let Audio {
-        tx,
-        first_transfer,
-    } = audio;
+    let Audio { tx, first_transfer } = audio;
     let publisher = UPLINK.publisher().expect("uplink publisher slot");
-    let (_, _) = embassy_futures::join::join(
-        rx_loop(first_transfer, &publisher),
-        tx_loop(tx),
-    )
-    .await;
+    let (_, _) =
+        embassy_futures::join::join(rx_loop(first_transfer, &publisher), tx_loop(tx)).await;
 }
 
 async fn rx_loop(
     first_transfer: RxTransfer,
-    publisher: &embassy_sync::pubsub::Publisher<'static, CriticalSectionRawMutex, [u8; CHUNK_BYTES], 8, 4, 1>,
+    publisher: &embassy_sync::pubsub::Publisher<
+        'static,
+        CriticalSectionRawMutex,
+        [u8; CHUNK_BYTES],
+        8,
+        4,
+        1,
+    >,
 ) {
     let mut transfer = first_transfer;
 
@@ -272,7 +258,6 @@ async fn rx_loop(
             downmix(stereo, &mut mono);
             let _ = publisher.try_publish(mono);
         }
-
 
         transfer = match i2s.read(buffer) {
             Ok(transfer) => transfer,

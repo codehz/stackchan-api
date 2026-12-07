@@ -76,13 +76,7 @@ pub fn build_response(query: &[u8], ip: Ipv4Addr, reply: &mut [u8]) -> Option<Re
         if qclass & CLASS_MASK != CLASS_IN {
             continue;
         }
-        answers += add_answers(
-            reply,
-            &mut write,
-            &name[..name_len],
-            qtype,
-            ip,
-        )?;
+        answers += add_answers(reply, &mut write, &name[..name_len], qtype, ip)?;
     }
 
     if answers == 0 {
@@ -294,7 +288,11 @@ fn write_name(buffer: &mut [u8], write: &mut usize, name: &[u8]) -> Option<()> {
 /// Reads a (possibly compressed) name into `out`, lower-cased and without the
 /// trailing dot. Returns the offset after the name in the original packet and
 /// the lower-cased length.
-fn read_name(message: &[u8], mut offset: usize, out: &mut [u8; MAX_NAME_LEN]) -> Option<(usize, usize)> {
+fn read_name(
+    message: &[u8],
+    mut offset: usize,
+    out: &mut [u8; MAX_NAME_LEN],
+) -> Option<(usize, usize)> {
     let mut next = 0;
     let mut jumped = false;
     let mut length = 0;

@@ -53,7 +53,11 @@ const AW_P1_LCD_RESET: u8 = 0b1000_0001;
 const AW_P0_DIR: u8 = 0b0001_1000;
 const AW_P1_DIR: u8 = 0b0000_1100;
 
-pub fn new_i2c(peripheral: esp_hal::peripherals::I2C0<'static>, sda: esp_hal::peripherals::GPIO12<'static>, scl: esp_hal::peripherals::GPIO11<'static>) -> BoardI2c {
+pub fn new_i2c(
+    peripheral: esp_hal::peripherals::I2C0<'static>,
+    sda: esp_hal::peripherals::GPIO12<'static>,
+    scl: esp_hal::peripherals::GPIO11<'static>,
+) -> BoardI2c {
     let config = I2cConfig::default().with_frequency(esp_hal::time::Rate::from_khz(100));
     I2c::new(peripheral, config)
         .expect("I2C0 configuration is valid")
@@ -64,7 +68,10 @@ pub fn new_i2c(peripheral: esp_hal::peripherals::I2C0<'static>, sda: esp_hal::pe
 /// Applies the AXP2101 CoreS3 defaults and pulses the LCD reset through the
 /// AW9523. Must run before display init: the panel latches a bad state when
 /// its rails come up after the reset.
-pub fn init_power(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), esp_hal::i2c::master::Error> {
+pub fn init_power(
+    i2c: &mut BoardI2c,
+    delay: &mut Delay,
+) -> Result<(), esp_hal::i2c::master::Error> {
     for &(register, value) in AXP_INIT {
         i2c.write(AXP2101_ADDRESS, &[register, value])?;
     }

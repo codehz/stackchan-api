@@ -27,10 +27,7 @@ pub async fn mdns_task(stack: Stack<'static>) -> ! {
         }
     };
 
-    if stack
-        .join_multicast_group(IpAddress::Ipv4(GROUP))
-        .is_err()
-    {
+    if stack.join_multicast_group(IpAddress::Ipv4(GROUP)).is_err() {
         println!("mdns: failed to join 224.0.0.251");
     }
 
@@ -55,7 +52,11 @@ pub async fn mdns_task(stack: Stack<'static>) -> ! {
     if let Some(len) = packet::build_announcement(ip, &mut announcement) {
         // RFC 6762 §8.3: announce at least twice, one second apart.
         for _ in 0..2 {
-            if socket.send_to(&announcement[..len], group_endpoint).await.is_err() {
+            if socket
+                .send_to(&announcement[..len], group_endpoint)
+                .await
+                .is_err()
+            {
                 println!("mdns: announcement send failed");
             }
             Timer::after(Duration::from_secs(1)).await;

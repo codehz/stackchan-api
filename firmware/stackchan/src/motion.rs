@@ -248,8 +248,13 @@ impl Motion {
     }
 
     async fn write_look(&mut self, yaw: f32, pitch: f32, speed: u16) -> Result<(), MotionError> {
-        self.write_position(YAW_SERVO_ID, angle_to_raw(yaw, YAW_ZERO_RAW), MOVE_TIME_MS, speed)
-            .await?;
+        self.write_position(
+            YAW_SERVO_ID,
+            angle_to_raw(yaw, YAW_ZERO_RAW),
+            MOVE_TIME_MS,
+            speed,
+        )
+        .await?;
         self.write_position(
             PITCH_SERVO_ID,
             angle_to_raw(pitch, PITCH_ZERO_RAW),
@@ -283,7 +288,8 @@ impl Motion {
                     return Err(error);
                 }
             }
-            self.write_u16(YAW_SERVO_ID, ADDR_GOAL_TIME, encoded).await?;
+            self.write_u16(YAW_SERVO_ID, ADDR_GOAL_TIME, encoded)
+                .await?;
             match self.verify_bus().await {
                 Ok(false) => {
                     self.spin_deadline =
@@ -477,12 +483,7 @@ impl Motion {
         self.write_memory(
             id,
             ADDR_MIN_ANGLE_LIMIT,
-            &[
-                0x00,
-                0x00,
-                (RAW_MAX >> 8) as u8,
-                (RAW_MAX & 0xFF) as u8,
-            ],
+            &[0x00, 0x00, (RAW_MAX >> 8) as u8, (RAW_MAX & 0xFF) as u8],
         )
         .await?;
         self.write_byte(id, ADDR_LOCK, 1).await?;
@@ -521,12 +522,7 @@ impl Motion {
         self.write_memory(id, address, &value.to_be_bytes()).await
     }
 
-    async fn write_memory(
-        &mut self,
-        id: u8,
-        address: u8,
-        data: &[u8],
-    ) -> Result<(), MotionError> {
+    async fn write_memory(&mut self, id: u8, address: u8, data: &[u8]) -> Result<(), MotionError> {
         let mut packet = [0u8; 20];
         packet[0] = 0xFF;
         packet[1] = 0xFF;
@@ -542,7 +538,9 @@ impl Motion {
             .write_all(&packet[..=checksum_at])
             .await
             .map_err(|_| MotionError::Uart)?;
-        Write::flush(&mut self.uart).await.map_err(|_| MotionError::Uart)?;
+        Write::flush(&mut self.uart)
+            .await
+            .map_err(|_| MotionError::Uart)?;
         // Servos with response level 2 answer every write; swallow the
         // status packet so it cannot be mistaken for a read response.
         self.drain(DRAIN_AFTER_WRITE_MS).await;
@@ -558,7 +556,9 @@ impl Motion {
             .write_all(&packet)
             .await
             .map_err(|_| MotionError::Uart)?;
-        Write::flush(&mut self.uart).await.map_err(|_| MotionError::Uart)?;
+        Write::flush(&mut self.uart)
+            .await
+            .map_err(|_| MotionError::Uart)?;
 
         let response = with_timeout(
             Duration::from_millis(RESPONSE_TIMEOUT_MS),
@@ -600,7 +600,13 @@ impl Motion {
                 }
                 2 => {
                     header[2] = byte[0];
-                    matched = if byte[0] == id { 3 } else if byte[0] == 0xFF { 1 } else { 0 };
+                    matched = if byte[0] == id {
+                        3
+                    } else if byte[0] == 0xFF {
+                        1
+                    } else {
+                        0
+                    };
                 }
                 _ => {
                     header[3] = byte[0];
@@ -618,9 +624,11 @@ impl Motion {
             .read_exact(&mut body[..length])
             .await
             .map_err(|_| MotionError::Uart)?;
-        let sum = header[2]
-            .wrapping_add(header[3])
-            .wrapping_add(body[..length - 1].iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)));
+        let sum = header[2].wrapping_add(header[3]).wrapping_add(
+            body[..length - 1]
+                .iter()
+                .fold(0u8, |sum, byte| sum.wrapping_add(*byte)),
+        );
         if body[length - 1] != !sum {
             return Err(MotionError::Checksum);
         }
@@ -648,7 +656,10 @@ impl Motion {
         let _ = with_timeout(Duration::from_millis(timeout_ms), async {
             let mut byte = [0u8; 1];
             loop {
-                if embedded_io_async::Read::read(&mut self.uart, &mut byte).await.is_err() {
+                if embedded_io_async::Read::read(&mut self.uart, &mut byte)
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }

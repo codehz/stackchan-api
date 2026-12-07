@@ -115,11 +115,8 @@ pub async fn wait_for_frame() {
 }
 
 fn publish(seq: u32, jpeg: Arc<alloc::vec::Vec<u8>>) -> Option<Arc<alloc::vec::Vec<u8>>> {
-    let previous = critical_section::with(|cs| {
-        LATEST
-            .borrow_ref_mut(cs)
-            .replace(LatestFrame { seq, jpeg })
-    });
+    let previous =
+        critical_section::with(|cs| LATEST.borrow_ref_mut(cs).replace(LatestFrame { seq, jpeg }));
     FRAME_SIGNAL.signal(());
     previous.map(|frame| frame.jpeg)
 }
@@ -132,13 +129,14 @@ struct BounceBuffer([u8; BOUNCE_BYTES]);
 
 /// Starts the capture/encode loop on the second core so JPEG encoding
 /// cannot stall the Wi-Fi and HTTP tasks on core 0.
-pub fn start(peripherals: CameraPeripherals, cpu_control: CPU_CTRL<'static>, int1: FROM_CPU_INTR1<'static>) {
-    esp_rtos::start_second_core(
-        cpu_control,
-        int1,
-        CAMERA_STACK.take(),
-        move || capture_thread(peripherals),
-    );
+pub fn start(
+    peripherals: CameraPeripherals,
+    cpu_control: CPU_CTRL<'static>,
+    int1: FROM_CPU_INTR1<'static>,
+) {
+    esp_rtos::start_second_core(cpu_control, int1, CAMERA_STACK.take(), move || {
+        capture_thread(peripherals)
+    });
 }
 
 fn capture_thread(peripherals: CameraPeripherals) -> ! {

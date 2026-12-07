@@ -11,8 +11,7 @@ use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Timer};
 
 use super::{
-    BoardI2c, ServoPowerError, assert_servo_power, battery_mv, battery_percent,
-    servo_power_latched,
+    BoardI2c, ServoPowerError, assert_servo_power, battery_mv, battery_percent, servo_power_latched,
 };
 
 struct Store(UnsafeCell<Option<BoardI2c>>);
@@ -59,7 +58,10 @@ pub async fn ensure_servo_power() -> Result<bool, BusError> {
     }
 
     for attempt in 0..3 {
-        match with(assert_servo_power).await?.map_err(BusError::ServoPower) {
+        match with(assert_servo_power)
+            .await?
+            .map_err(BusError::ServoPower)
+        {
             Ok(()) => {
                 // Same wake-up allowance as boot before the SCS0009 answers.
                 Timer::after(Duration::from_millis(200)).await;

@@ -7,7 +7,7 @@
 use core::fmt::Write as _;
 use core::task::{Context, Poll, Waker};
 
-use embassy_futures::select::{select, select4, Either, Either4};
+use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpEndpoint, Stack};
@@ -16,7 +16,7 @@ use embassy_time::{Duration, Instant, Ticker, Timer};
 use esp_println::println;
 use heapless::String;
 use stackchan_proto::{
-    self as proto, CmdKind, MediaKind, Request, CONTROL_PORT, MEDIA_PORT, TCP_MAX_FRAME,
+    self as proto, CONTROL_PORT, CmdKind, MEDIA_PORT, MediaKind, Request, TCP_MAX_FRAME,
     UDP_MAX_PACKET,
 };
 use static_cell::StaticCell;
@@ -73,7 +73,12 @@ async fn link_task(stack: Stack<'static>) {
 
         loop {
             prepare_socket(&mut incoming);
-            match select(run_session(&mut session, &udp), incoming.accept(CONTROL_PORT)).await {
+            match select(
+                run_session(&mut session, &udp),
+                incoming.accept(CONTROL_PORT),
+            )
+            .await
+            {
                 Either::First(()) => {
                     reset_socket(&mut session).await;
                     break;
@@ -191,8 +196,7 @@ async fn drive_session(
             Either4::First(()) => match pull_requests(socket, &mut tcp_buf, &mut tcp_have).await {
                 Ok(requests) => {
                     for request in requests {
-                        if let Err(reason) =
-                            handle_request(socket, dest, ptt, peer, request).await
+                        if let Err(reason) = handle_request(socket, dest, ptt, peer, request).await
                         {
                             return reason;
                         }
@@ -234,7 +238,6 @@ async fn drive_session(
             }
         }
     }
-
 }
 
 async fn handle_request(
@@ -245,9 +248,7 @@ async fn handle_request(
     request: Request,
 ) -> Result<(), &'static str> {
     let body = dispatch(request, dest, ptt, peer).await;
-    write_frame(socket, &body)
-        .await
-        .map_err(|()| "write")
+    write_frame(socket, &body).await.map_err(|()| "write")
 }
 
 async fn dispatch(
@@ -257,16 +258,14 @@ async fn dispatch(
     peer: Option<IpEndpoint>,
 ) -> Frame {
     match request.cmd {
-        CmdKind::Hello => {
-            match (peer, request.udp_port) {
-                (Some(endpoint), Some(port)) if port != 0 => {
-                    *dest = Some(IpEndpoint::new(endpoint.addr, port));
-                    println!("link: media -> {}:{}", endpoint.addr, port);
-                    health_reply(request.id)
-                }
-                _ => fail(request.id, "cmd"),
+        CmdKind::Hello => match (peer, request.udp_port) {
+            (Some(endpoint), Some(port)) if port != 0 => {
+                *dest = Some(IpEndpoint::new(endpoint.addr, port));
+                println!("link: media -> {}:{}", endpoint.addr, port);
+                health_reply(request.id)
             }
-        }
+            _ => fail(request.id, "cmd"),
+        },
         CmdKind::Health => health_reply(request.id),
         CmdKind::Look => {
             let (Some(yaw), Some(pitch)) = (request.yaw_deg, request.pitch_deg) else {
@@ -448,7 +447,10 @@ fn ok(id: u32) -> Frame {
 
 fn fail(id: u32, code: &str) -> Frame {
     let mut body = Frame::new();
-    let _ = write!(&mut body, "{{\"id\":{id},\"ok\":false,\"error\":\"{code}\"}}");
+    let _ = write!(
+        &mut body,
+        "{{\"id\":{id},\"ok\":false,\"error\":\"{code}\"}}"
+    );
     body
 }
 
