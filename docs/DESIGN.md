@@ -155,7 +155,7 @@ flowchart LR
 
 - `<img>` 指向 `/v1/camera/stream`
 - 虚拟摇杆 / 滑条：持锁后 `look` 或按住偏航 `spin`，松开 `stop`
-- PTT 按钮：持锁后开音频 WS，文本帧开关 PTT，二进制帧下发 PCM
+- PTT 按钮：持锁后开音频 WS，文本帧开关 PTT，二进制帧下发 PCM（浏览器只在 HTTPS 或 localhost 页面允许麦克风；纯 HTTP 页面会提示不可用）
 - 显示 health：姿态、锁、电量、IP
 - RGB 色块（不需锁）
 
@@ -239,6 +239,7 @@ flowchart LR
 规则：
 
 - 连接本身不要求锁；无锁时 **只收上行**（现场→浏览器），下行 PCM 丢弃，`ptt on` → 文本 `{ "type": "error", "error": "lock_required" }`。
+- `ptt on` 的锁令牌可取升级请求头 `X-Lock: <id>`，或文本帧里附带 `"lock": "<id>"`；两者其一即可。
 - `ptt on` 且持锁：开始把浏览器二进制帧写到喇叭；上行可继续（半双工：PTT 期间 **静音上行**，减轻回授）。
 - `ptt off`、断 WS、丢锁：立即停下行。
 - 多条 WS：上行可扇出到所有连接（尽力）；下行只接受 **持锁连接** 的 PCM。

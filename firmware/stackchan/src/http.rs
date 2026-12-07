@@ -39,16 +39,19 @@ const TIMEOUTS: picoserve::Timeouts = picoserve::Timeouts {
     persistent_start_read_request: embassy_time::Duration::from_secs(2),
     read_request: embassy_time::Duration::from_secs(5),
     // Slow Wi-Fi retransmissions must not abort a stream mid-frame.
-    write: embassy_time::Duration::from_secs(30),
+    write: embassy_time::Duration::from_secs(10),
 };
 
-static CONFIG: picoserve::Config = picoserve::Config::new(TIMEOUTS).keep_connection_alive();
+// Close after each response: a listener tier that waits for a second request
+// on a kept-alive socket is a socket a new client cannot use. LAN handshakes
+// are cheap; camera streams and audio WS are unaffected.
+static CONFIG: picoserve::Config = picoserve::Config::new(TIMEOUTS);
 
-/// Spawns three HTTP listeners sharing port 80. Each listener owns its
+/// Spawns eight HTTP listeners sharing port 80. Each listener owns its
 /// sockets and buffers; while one connection is served the others keep
 /// accepting, so a single client cannot close the door on the rest.
 pub fn spawn(spawner: &embassy_executor::Spawner, stack: Stack<'static>) {
-    for _ in 0..6 {
+    for _ in 0..8 {
         let http_buffer = alloc::boxed::Box::leak(
             alloc::vec![0u8; 2048].into_boxed_slice(),
         );
@@ -82,7 +85,7 @@ struct SendFuture(Pin<Box<dyn Future<Output = ()>>>);
 // SAFETY: see the type comment; the future is polled from one executor only.
 unsafe impl Send for SendFuture {}
 
-#[embassy_executor::task(pool_size = 6)]
+#[embassy_executor::task(pool_size = 8)]
 async fn http_runner(server: SendFuture) {
     server.0.await;
 }
@@ -108,12 +111,19 @@ async fn index() -> Response<ContentHeaders, ContentBody<&'static str>> {
 }
 
 async fn audio_ws(
+    token: LockToken,
     upgrade: ws::WebSocketUpgrade,
 ) -> impl picoserve::response::IntoResponse {
-    upgrade.on_upgrade(AudioSocket)
+    upgrade.on_upgrade(AudioSocket {
+        token: token.to_array(),
+    })
 }
 
-struct AudioSocket;
+struct AudioSocket {
+    /// `X-Lock` supplied at the upgrade, usable for PTT frames without a lock
+    /// field.
+    token: Option<[u8; 16]>,
+}
 
 impl WebSocketCallback for AudioSocket {
     async fn run<R: Read, W: Write<Error = R::Error>>(
@@ -128,7 +138,7 @@ impl WebSocketCallback for AudioSocket {
 
         let mut buffer = [0u8; 768];
         let mut ptt = false;
-        let mut token: Option<[u8; 16]> = None;
+        let mut token = self.token;
 
         loop {
             let message = match rx
@@ -182,7 +192,7 @@ async fn handle_audio_text<W: Write>(
     }
     let on = text.contains("\"on\":true");
     if on {
-        let Some(id) = extract_lock(text) else {
+        let Some(id) = extract_lock(text).or(*token) else {
             tx.send_text("{\"type\":\"error\",\"error\":\"lock_required\"}")
                 .await?;
             return Ok(());
@@ -292,6 +302,14 @@ struct LockToken {
 }
 
 impl LockToken {
+    fn to_array(&self) -> Option<[u8; 16]> {
+        if self.len == 16 {
+            Some(self.bytes)
+        } else {
+            None
+        }
+    }
+
     fn as_str(&self) -> Option<&str> {
         if self.len == 0 {
             return None;
@@ -615,7 +633,7 @@ const VIEWER_HTML: &str = r##"<!doctype html>
       <div class="row">
         <button id="ptt" class="ptt">按住说话</button>
       </div>
-      <div class="muted" style="margin-top:6px">按住需要控制锁；松开即停止下行。</div>
+      <div class="muted" style="margin-top:6px">按住需要控制锁；松开即停止下行。浏览器只允许在 HTTPS 或 localhost 页面使用麦克风。</div>
     </fieldset>
     <fieldset><legend>灯环</legend>
       <div class="row">
@@ -807,6 +825,10 @@ async function startMic() {
 
 async function startPtt() {
   if (pttActive) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setLockText('对讲需要 HTTPS 或 localhost（当前非安全上下文）');
+    return;
+  }
   if (!await acquireLock()) return;
   try {
     await startMic();
