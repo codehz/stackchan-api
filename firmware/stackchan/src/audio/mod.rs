@@ -2,12 +2,15 @@
 //!
 //! I2S0 runs at 16 kHz, 16-bit stereo with a 4.096 MHz MCLK (256 × fs).
 //! ESP32-S3 TX/RX have separate BCLK/WS; CoreS3 shares one bus, so TX drives
-//! the pins and RX slaves via `signal_loopback`. TX streams silence so BCLK/WS
-//! never stop; RX is one-shot 20 ms frames. Mic is downmixed to mono PCM16;
+//! the pins and RX slaves via `signal_loopback`. TX streams so BCLK/WS never
+//! stop; RX is one-shot 20 ms frames. Mic is downmixed to mono PCM16;
 //! the speaker duplicates mono into both slots. Uplink is muted while PTT is
 //! on. ES7210 SDP `0x11` must be 16-bit I2S (`0x60`).
 //! One-shot RX still glitches sample 0 of most frames; `rx_loop` replaces it.
 //! Speaker TX must not loop a 20 ms PCM frame: that double-plays transients.
+//! Stream TX raises `TotalEof` (HAL error) if descriptors run out; `tx_loop`
+//! must keep ≥40 ms queued and must not block waiting for hop PCM while DMA
+//! is already low.
 
 mod codecs;
 
@@ -39,9 +42,12 @@ pub const SAMPLE_RATE_HZ: u32 = 16_000;
 pub const CHUNK_BYTES: usize = 640; // 20 ms of mono PCM16
 const STEREO_CHUNK_BYTES: usize = CHUNK_BYTES * 2;
 const RX_FRAME_BYTES: usize = STEREO_CHUNK_BYTES;
-/// 40 ms of stereo at 5 ms DMA chunks. Four descriptors is the stream-TX minimum.
-const TX_STREAM_BYTES: usize = STEREO_CHUNK_BYTES * 2;
+/// 80 ms of stereo at 5 ms DMA chunks. Four descriptors is the stream-TX minimum.
+const TX_STREAM_BYTES: usize = STEREO_CHUNK_BYTES * 4;
 const TX_CHUNK_BYTES: usize = STEREO_CHUNK_BYTES / 4;
+/// Pad silence only when queued audio drops below this. Above it, wait for hop
+/// PCM so a late 20 ms frame does not insert a gap.
+const TX_WATERMARK_BYTES: usize = STEREO_CHUNK_BYTES * 2;
 
 type RxTransfer = I2sRxDmaTransfer<'static, Async, DmaRxBuf>;
 type TxTransfer = I2sTxDmaTransfer<'static, Async, DmaTxStreamBuf>;
@@ -255,57 +261,98 @@ async fn tx_loop(mut transfer: TxTransfer) {
     let mut off = 0usize;
     let mut len = 0usize;
     loop {
-        if transfer.wait_for_available_async().await.is_err() {
-            println!("audio: TX DMA underrun, restarting");
-            let (i2s, mut buf) = transfer.stop();
-            buf.push_with(|bytes| {
-                bytes.fill(0);
-                bytes.len()
-            });
-            match i2s.write(buf) {
+        if transfer.is_done() {
+            match restart_tx(transfer) {
                 Ok(next) => {
                     transfer = next;
                     off = 0;
                     len = 0;
                     continue;
                 }
-                Err(_) => {
-                    println!("audio: TX restart failed");
-                    return;
-                }
+                Err(()) => return,
             }
         }
+
         if off >= len {
             off = 0;
             len = 0;
+            let queued = TX_STREAM_BYTES.saturating_sub(transfer.available_bytes());
             if ptt_active() {
-                let mono = match drain_downlink() {
-                    Ok(mono) => Some(mono),
-                    Err(_) => {
-                        match select(DOWNLINK.receive(), Timer::after(Duration::from_millis(15)))
-                            .await
+                match drain_downlink() {
+                    Ok(mono) => {
+                        mono_to_stereo(&mono, pending.as_mut());
+                        len = RX_FRAME_BYTES;
+                    }
+                    Err(_) if queued >= TX_WATERMARK_BYTES => {
+                        match select(DOWNLINK.receive(), transfer.wait_for_available_async()).await
                         {
-                            Either::First(mono) => Some(mono),
-                            Either::Second(()) => None,
+                            Either::First(mono) => {
+                                mono_to_stereo(&mono, pending.as_mut());
+                                len = RX_FRAME_BYTES;
+                            }
+                            Either::Second(Ok(())) => continue,
+                            Either::Second(Err(_)) => match restart_tx(transfer) {
+                                Ok(next) => {
+                                    transfer = next;
+                                    continue;
+                                }
+                                Err(()) => return,
+                            },
                         }
                     }
-                };
-                if let Some(mono) = mono {
-                    mono_to_stereo(&mono, pending.as_mut());
-                    len = RX_FRAME_BYTES;
+                    Err(_) => {}
                 }
             }
             if len == 0 {
+                if transfer.available_bytes() == 0 {
+                    if transfer.wait_for_available_async().await.is_err() {
+                        match restart_tx(transfer) {
+                            Ok(next) => {
+                                transfer = next;
+                                continue;
+                            }
+                            Err(()) => return,
+                        }
+                    }
+                    continue;
+                }
                 pending[..TX_CHUNK_BYTES].fill(0);
                 len = TX_CHUNK_BYTES;
             }
         }
+
         let n = transfer.push(&pending[off..len]);
         if n == 0 {
-            Timer::after(Duration::from_millis(1)).await;
+            if transfer.wait_for_available_async().await.is_err() {
+                match restart_tx(transfer) {
+                    Ok(next) => {
+                        transfer = next;
+                        off = 0;
+                        len = 0;
+                        continue;
+                    }
+                    Err(()) => return,
+                }
+            }
             continue;
         }
         off += n;
+    }
+}
+
+fn restart_tx(transfer: TxTransfer) -> Result<TxTransfer, ()> {
+    println!("audio: TX DMA underrun, restarting");
+    let (i2s, mut buf) = transfer.stop();
+    buf.push_with(|bytes| {
+        bytes.fill(0);
+        bytes.len()
+    });
+    match i2s.write(buf) {
+        Ok(next) => Ok(next),
+        Err(_) => {
+            println!("audio: TX restart failed");
+            Err(())
+        }
     }
 }
 
