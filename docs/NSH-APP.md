@@ -45,7 +45,7 @@ NSH 0.8.1（本机 CLI）。当前交付 **Linux（GTK 4）**；Android 预留�
 | hop 客户端 | 新 crate `crates/stackchan-link`（从 `host/src/device.rs` 抽出） |
 | nshm | `app/ext/stackchan-native`，`#[native_module("stackchan-native")]` |
 | debug 中继 | `host/` 保留：axum `/v1` + WebRTC + CLI；改依赖 `stackchan-link` |
-| 画面 | nshm `LiveJpeg`：JPEG → RGBA → `ImageSrc::rgba`；字节不进 QuickJS |
+| 画面 | nshm `LiveJpeg`：JPEG → RGBA → 双缓冲 `ImageSrc::rgba`；字节不进 QuickJS |
 | 音频 | nshm 播/采 16 kHz mono PCM16 LE / 20 ms；Linux cpal |
 | 运行时 | `stackchan-link` 继续 tokio；nshm 自备独立 `Runtime`，不占用 NSH engine 线程 |
 | 进程 | 一进程一台设备；`Session` 单例 |
@@ -184,8 +184,8 @@ Rust `#[component]`，不是 TSX `<Image src={blob}>`。
 
 1. 订阅 `Device::subscribe_jpeg`。
 2. 后台解码 JPEG → 8-bit 直通 RGBA（`image` crate，host 已用）。QVGA：320×240×4 ≈ 300 KiB；只保留最新一帧 `Arc<[u8]>`。
-3. `image(ImageSrc::rgba(w, h, pixels))`。Linux/GTK 按像素绘制。
-4. 无帧：占位底，不闪上一张过期图（`set_jpeg_live(false)` 时清空）。
+3. 两层稳定 `image(ImageSrc::rgba)`：新帧写到下层，`on_load` 后再抬升。Linux 每次 rgba 都是新 URI，换 `src` 会先清纹理；`dynamic()` 换图会拆装 widget。不用 GPU view（Linux 兼容差），不用 canvas（`draw_image` 只有 URI，带不走 RGBA）。
+4. 无帧：两层都清空，占位底，不留上一张过期图（`set_jpeg_live(false)` 时清空）。
 
 快照不进 `LiveJpeg`：`still()` 的 VGA 字节给 TSX 另开预览（一次性，可用临时 `ImageSrc` 或写 cache 文件）。直播 DMA 在 `still` 期间会停，组件应显示「拍照中」。
 

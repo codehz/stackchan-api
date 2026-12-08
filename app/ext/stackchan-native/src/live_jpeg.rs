@@ -1,4 +1,11 @@
 //! Live JPEG preview. Pixels stay in Rust (`ImageSrc::rgba`); no JS copies.
+//!
+//! Two stacked `<image>`s, never remounted. Linux `image::set` drops the
+//! current texture on every new `ImageSrc::rgba` (unique `rgba_key`), so a
+//! single `dynamic(image)` flashes the muted parent between frames. New
+//! pixels go to the lower layer; `on_load` raises it. GPU views are out
+//! (Linux GSK/wgpu). Canvas `draw_image` is URI-only and cannot take an
+//! RGBA buffer.
 
 use std::sync::Arc;
 
@@ -14,10 +21,43 @@ use crate::session::active_media;
 #[derive(Clone, PartialEq, Props)]
 pub struct LiveJpegProps {}
 
+fn rgba_src(frame: Option<RgbaFrame>) -> ImageSrc {
+    match frame {
+        Some(frame) => ImageSrc::rgba(frame.width, frame.height, Arc::clone(&frame.pixels)),
+        None => ImageSrc::from(""),
+    }
+}
+
+fn frame_layer(
+    slot: Signal<Option<RgbaFrame>>,
+    front_a: Signal<bool>,
+    is_a: bool,
+) -> impl IntoElement {
+    let src_slot = slot.clone();
+    let load_slot = slot;
+    let z_front = front_a.clone();
+    let load_front = front_a;
+    image(move || rgba_src(src_slot.get()))
+        .absolute()
+        .inset_0()
+        .w_full()
+        .h_full()
+        .object_fit(ResizeMode::Cover)
+        .fade_duration(0.0)
+        .z_index(move || i32::from(z_front.get() == is_a))
+        .on_load(move |_: &Size<DevicePixels>| {
+            if load_slot.get().is_some() && load_front.get() != is_a {
+                load_front.set(is_a);
+            }
+        })
+}
+
 /// Live QVGA preview. Empty while down, capturing, or between frames.
 #[component]
 pub fn LiveJpeg(_props: LiveJpegProps, _cx: Scope<NoEvent>) -> impl IntoElement {
-    let frame = signal(None::<RgbaFrame>);
+    let slot_a = signal(None::<RgbaFrame>);
+    let slot_b = signal(None::<RgbaFrame>);
+    let front_a = signal(true);
     let capturing = signal(false);
     if let Some(media) = active_media() {
         media.add_view();
@@ -37,15 +77,25 @@ pub fn LiveJpeg(_props: LiveJpegProps, _cx: Scope<NoEvent>) -> impl IntoElement 
 
         spawn({
             let media = Arc::clone(&media);
-            let frame = frame.clone();
+            let slot_a = slot_a.clone();
+            let slot_b = slot_b.clone();
+            let front_a = front_a.clone();
             async move {
                 let mut rx = media.subscribe_decoded();
-                frame.set(rx.borrow().clone());
                 loop {
+                    let next = rx.borrow().clone();
+                    if next.is_none() {
+                        slot_a.set(None);
+                        slot_b.set(None);
+                        front_a.set(true);
+                    } else if front_a.get() {
+                        slot_b.set(next);
+                    } else {
+                        slot_a.set(next);
+                    }
                     if rx.changed().await.is_err() {
                         break;
                     }
-                    frame.set(rx.borrow().clone());
                 }
             }
         });
@@ -72,20 +122,8 @@ pub fn LiveJpeg(_props: LiveJpegProps, _cx: Scope<NoEvent>) -> impl IntoElement 
         .overflow_hidden()
         .rounded_lg()
         .bg(move || theme().muted)
-        .child(dynamic({
-            let frame = frame.clone();
-            move || match frame.get() {
-                Some(frame) => image(ImageSrc::rgba(
-                    frame.width,
-                    frame.height,
-                    Arc::clone(&frame.pixels),
-                ))
-                .w_full()
-                .h_full()
-                .into_element(),
-                None => view().w_full().h_full().into_element(),
-            }
-        }))
+        .child(frame_layer(slot_a, front_a.clone(), true))
+        .child(frame_layer(slot_b, front_a, false))
         .child(when(
             move || capturing.get(),
             || {
