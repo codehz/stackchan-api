@@ -61,12 +61,14 @@ struct Pending {
 
 /// One in-flight command: its encoded datagram is replayed byte for byte on
 /// retry, so a retransmission can never look like a different request.
+/// Media/Still are not replayed while SCCB init is in flight.
 struct PendingEntry {
     packet: [u8; MAX_CONTROL_PACKET],
     len: usize,
     expect_tag: u8,
     reply: oneshot::Sender<Reply>,
     last_sent: Instant,
+    retransmit: bool,
 }
 
 impl Device {
@@ -368,6 +370,10 @@ async fn drive_session(
                         expect_tag: pending_cmd.command.success_tag(),
                         reply: pending_cmd.reply,
                         last_sent: Instant::now(),
+                        retransmit: !matches!(
+                            pending_cmd.command,
+                            Command::Media { .. } | Command::Still
+                        ),
                     },
                 );
             }
@@ -382,6 +388,9 @@ async fn drive_session(
                 }
             }
             _ = keepalive.tick() => {
+                if pending.values().any(|entry| !entry.retransmit) {
+                    continue;
+                }
                 let id = next_id;
                 next_id = next_id.wrapping_add(1).max(HELLO_ID_NEXT);
                 let message = ControlMessage::Request { id, command: Command::Health };
@@ -394,7 +403,7 @@ async fn drive_session(
                 let now = Instant::now();
                 pending.retain(|_, entry| !entry.reply.is_closed());
                 for entry in pending.values_mut() {
-                    if now.duration_since(entry.last_sent) >= CONTROL_RETRY {
+                    if entry.retransmit && now.duration_since(entry.last_sent) >= CONTROL_RETRY {
                         let _ = udp.send_to(&entry.packet[..entry.len], addr).await;
                         entry.last_sent = now;
                     }

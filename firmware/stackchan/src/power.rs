@@ -45,7 +45,8 @@ pub async fn enter_deep_idle() {
     }
     let _ = motion::stop().await;
     audio::force_ptt_off();
-    let _ = set_media(false, false).await;
+    let _ = camera::set_enabled(false).await;
+    let _ = audio::set_enabled(false).await;
     if let Err(error) = bsp::i2c::set_rgb(0, 0, 0).await {
         println!("power: rgb off failed: {error:?}");
     }

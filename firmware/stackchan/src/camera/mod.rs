@@ -18,11 +18,15 @@
 //! uses for `CONFIG_CAMERA_PSRAM_DMA=n`).
 //!
 //! Live path is QVGA JPEG q60, paced by [`CAPTURE_INTERVAL`]. A `still` shot
-//! parks DMA, retargets the sensor window at VGA (GC0308 1:1 subsample; PCLK
+//! pauses DMA, retargets the sensor window at VGA (GC0308 1:1 subsample; PCLK
 //! stays at half rate), encodes one 640×480 frame at q95, then restores the
 //! live resolution. [`Size`] selects the live mode; select it while capture is
 //! parked ([`set_enabled(false)`]) so the capture thread can resize its
 //! scratch buffers before the sensor is re-initialised.
+//!
+//! Hop `media camera=false` parks DMA. After a long park the sensor NACKs
+//! SCCB until AXP `LDO_ONOFF` is rewritten (backlight + ALDO3). A failed
+//! probe then pulses ALDO3 once.
 
 pub mod gc0308;
 
@@ -33,6 +37,8 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use critical_section::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_sync::mutex::Mutex as AsyncMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration as WaitDuration, Timer};
 use esp_hal::dma::aligned::DmaAlignedMut;
@@ -120,6 +126,12 @@ struct LatestFrame {
     jpeg: Arc<alloc::vec::Vec<u8>>,
 }
 
+#[derive(Clone, Copy)]
+enum CamJob {
+    Enable(bool),
+    Still,
+}
+
 static LATEST: Mutex<RefCell<Option<LatestFrame>>> = Mutex::new(RefCell::new(None));
 /// Set on every publish. The link task awaits it instead of polling, so a
 /// new frame is sent as soon as it is encoded.
@@ -128,6 +140,11 @@ static WANTED: AtomicBool = AtomicBool::new(false);
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static STILL: AtomicBool = AtomicBool::new(false);
+/// Serialises hop/serial callers so one job is in flight on [`control_task`].
+static GATE: AsyncMutex<CriticalSectionRawMutex, ()> = AsyncMutex::new(());
+static JOBS: Channel<CriticalSectionRawMutex, CamJob, 1> = Channel::new();
+static ACKS: Channel<CriticalSectionRawMutex, Result<(), &'static str>, 1> = Channel::new();
+static RAILED: AtomicBool = AtomicBool::new(false);
 /// Resolution used by the in-flight still shot; live capture uses [`SIZE`].
 static STILL_SIZE: AtomicU8 = AtomicU8::new(Size::Vga as u8);
 static STILL_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
@@ -146,19 +163,13 @@ fn sensor_size() -> Size {
     Size::from_u8(SENSOR_SIZE.load(Ordering::Acquire))
 }
 
-async fn init_sensor(size: Size) -> Result<(), &'static str> {
-    let init = bsp::i2c::with_i2c(|i2c| {
-        let mut delay = esp_hal::delay::Delay::new();
-        gc0308::init(i2c, &mut delay, size == Size::Vga)
-    })
-    .await;
-    match init {
-        Ok(Ok(())) => {
-            SENSOR_SIZE.store(size as u8, Ordering::Release);
-            Ok(())
-        }
+async fn with_cam<R>(
+    op: impl FnOnce(&mut bsp::BoardI2c) -> Result<R, gc0308::Gc0308Error>,
+) -> Result<R, &'static str> {
+    match bsp::i2c::with_i2c(op).await {
+        Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => {
-            println!("camera: gc0308 init failed: {error:?}");
+            println!("camera: gc0308 {error:?}");
             Err("camera")
         }
         Err(error) => {
@@ -168,47 +179,122 @@ async fn init_sensor(size: Size) -> Result<(), &'static str> {
     }
 }
 
+async fn probe_chip_id() -> Result<(), &'static str> {
+    match with_cam(gc0308::probe_id).await {
+        Ok(id) if id == gc0308::CHIP_ID => Ok(()),
+        Ok(id) => {
+            println!("camera: chip id {id:#04x}, want {:#04x}", gc0308::CHIP_ID);
+            Err("camera")
+        }
+        Err(_) => {
+            println!("camera: chip id NACK");
+            Err("camera")
+        }
+    }
+}
+
+async fn init_sensor(size: Size) -> Result<(), &'static str> {
+    Timer::after(WaitDuration::from_millis(gc0308::POWER_ON_DELAY_MS as u64)).await;
+    probe_chip_id().await?;
+    with_cam(gc0308::soft_reset).await?;
+    Timer::after(WaitDuration::from_millis(
+        gc0308::SOFT_RESET_DELAY_MS as u64,
+    ))
+    .await;
+    with_cam(gc0308::apply_defaults).await?;
+    Timer::after(WaitDuration::from_millis(gc0308::DEFAULTS_SETTLE_MS as u64)).await;
+    with_cam(|i2c| gc0308::configure_stream(i2c, size == Size::Vga)).await?;
+    SENSOR_SIZE.store(size as u8, Ordering::Release);
+    Ok(())
+}
+
 /// Retarget the running sensor at another resolution without the ~300 ms
 /// reset/settle of [`init_sensor`]; fall back to a full init on failure.
 async fn switch_sensor(size: Size) -> Result<(), &'static str> {
     if sensor_size() == size {
         return Ok(());
     }
-    let changed = bsp::i2c::with_i2c(|i2c| gc0308::set_size(i2c, size == Size::Vga)).await;
-    match changed {
-        Ok(Ok(())) => {
+    match with_cam(|i2c| gc0308::set_size(i2c, size == Size::Vga)).await {
+        Ok(()) => {
             SENSOR_SIZE.store(size as u8, Ordering::Release);
             Ok(())
         }
-        Ok(Err(error)) => {
-            println!("camera: gc0308 switch failed: {error:?}, full init");
+        Err(_) => {
+            println!("camera: gc0308 switch failed, full init");
             init_sensor(size).await
-        }
-        Err(error) => {
-            println!("camera: switch i2c failed: {error:?}");
-            Err("camera")
         }
     }
 }
 
-/// Start or park JPEG capture. Do not cycle ALDO3: that NACKs GC0308.
-/// Skip-init after a long park leaves LCD_CAM with no vsync (`filled=0`).
-/// Re-init the sensor on each 0→1 instead; do not hammer SCCB on failure.
+async fn recover_rail() -> Result<(), &'static str> {
+    // Off/on resets a wedged SCCB slave. Drop the I²C lock between edges.
+    if with_cam(|i2c| bsp::set_camera_rail(i2c, false).map_err(gc0308::Gc0308Error::from))
+        .await
+        .is_err()
+    {
+        println!("camera: rail off failed");
+        return Err("camera");
+    }
+    Timer::after(WaitDuration::from_millis(300)).await;
+    if with_cam(|i2c| bsp::set_camera_rail(i2c, true).map_err(gc0308::Gc0308Error::from))
+        .await
+        .is_err()
+    {
+        println!("camera: rail on failed");
+        return Err("camera");
+    }
+    Ok(())
+}
+
+/// Enable/still SCCB runs here so the hop UDP loop is not blocked.
+#[embassy_executor::task]
+async fn control_task() {
+    loop {
+        match JOBS.receive().await {
+            CamJob::Enable(on) => ACKS.send(do_enable(on).await).await,
+            CamJob::Still => ACKS.send(do_still().await).await,
+        }
+    }
+}
+
+pub fn spawn(spawner: &embassy_executor::Spawner) {
+    spawner.spawn(control_task().unwrap());
+}
+
+/// Start or park JPEG capture. Hello does not open the camera.
+/// Wake reasserts AXP rails then inits; a failed probe pulses ALDO3 once.
 pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
+    let _guard = GATE.lock().await;
+    JOBS.send(CamJob::Enable(on)).await;
+    ACKS.receive().await
+}
+
+async fn do_enable(on: bool) -> Result<(), &'static str> {
     if on {
         if WANTED.load(Ordering::Acquire) {
+            hud::set_camera_power(true);
+            PAUSED.store(false, Ordering::Release);
             return Ok(());
         }
-        println!("camera: enable init size={:?}", size());
-        if let Err(error) = init_sensor(size()).await {
-            Timer::after(WaitDuration::from_millis(500)).await;
-            return Err(error);
+        hud::activity();
+        if let Err(error) = bsp::i2c::reassert_power_rails().await {
+            println!("camera: rail reassert failed: {error:?}");
         }
+        println!("camera: enable init size={:?}", size());
+        if init_sensor(size()).await.is_err() {
+            if !RAILED.swap(true, Ordering::AcqRel) {
+                println!("camera: init failed, pulsing ALDO3");
+                recover_rail().await?;
+            }
+            return Err("camera");
+        }
+        RAILED.store(false, Ordering::Release);
         WANTED.store(true, Ordering::Release);
         PAUSED.store(false, Ordering::Release);
         hud::set_camera_power(true);
         Ok(())
     } else {
+        RAILED.store(false, Ordering::Release);
         let was_wanted = WANTED.load(Ordering::Acquire);
         let capturing = CAPTURING.load(Ordering::Acquire);
         WANTED.store(false, Ordering::Release);
@@ -233,6 +319,12 @@ pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
 /// at VGA, captures one 640×480 frame, restores the live resolution, and
 /// resumes so WebRTC can continue.
 pub async fn capture_still() -> Result<(), &'static str> {
+    let _guard = GATE.lock().await;
+    JOBS.send(CamJob::Still).await;
+    ACKS.receive().await
+}
+
+async fn do_still() -> Result<(), &'static str> {
     let begun = Instant::now();
     println!("camera: still begin");
     if !WANTED.load(Ordering::Acquire) {

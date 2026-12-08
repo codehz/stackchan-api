@@ -141,6 +141,7 @@ async fn main(spawner: Spawner) -> ! {
             bsp::i2c::init(i2c).await;
         }
     }
+    camera::spawn(&spawner);
     if let Err(error) = bsp::i2c::set_rgb(0, 0, 0).await {
         println!("rgb: init failed: {error:?}");
     }

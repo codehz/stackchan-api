@@ -544,7 +544,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 | RGB | `PUT /v1/rgb` 灯变，不破坏运动 |
 | 回归 | `DEBUG.md` 的 USB 烧录路径仍可用 |
 | 省电 | `serve` 无浏览器时 health `power.camera=false`；打开查看器后出画；关标签约 10 s 后相机再睡 |
-| 快照唤醒 | 相机已上电时 `snapshot` 返回 **640×480 q95 4:2:0** JPEG（约 1.3 s）；失败约 8 s 内 503。已知缺陷：相机 park 数分钟后 GC0308 不再 ACK SCCB（HEAD 同样复现），需复位设备 |
+| 快照唤醒 | park 后 `snapshot` 约 1 s 返回 **640×480 q95 4:2:0** JPEG。enable 先重写 AXP `LDO_ONOFF`（背光+ALDO3）；失败才 503。中继 `media` 单飞，不在 200 ms watchdog 里叠命令 |
 | 灭屏 | 无相机：无 IP 时 5 min / 有 IP 后 30 s 不遥控则背光灭；`look` 或串口 `pose` 背光亮；打开 WebRTC 背光保持 |
 | 深空闲 | 停 `serve` 后 RGB 灭、舵机 VM EN 关；再 `serve` 后头回到断开前姿态（允许机械偏移） |
 
@@ -562,7 +562,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 - **官方 yaw 位置不是真 360°**：超过 ±128° 必须 `spin`，查看器不能把圆周滑条当成绝对角。
 - **无标定**：若机械零点偏了，`home` 不正对。接受。
 - **明文麦克风**：局域网内能打到中继的人可听。接受。
-- **相机 ALDO3 循环（推迟）**：关 ALDO3 后再开，GC0308 对 0x21 NACK。现行轨保持，只停 DMA/JPEG。背光改 AXP 0x90 用缓存掩码，禁止 RMW，以免清掉 ALDO3。
+- **GC0308 park 后 SCCB**：停 DMA 1–2 min 后从机 NACK，直到 AXP `LDO_ONOFF` 被重写（背光+ALDO3）。enable 自己做这次写入；hello **不开**相机。失败仍只脉冲一次 ALDO3。
 - **编解码器寄存器睡眠（推迟）**：ES7210 CLOCK_OFF / AW88298 PWDN 把共享 I2S TX 打成欠载循环。现行只停 PCM 上行，时钟与芯片保持。
 - **舵机 VM EN**：机械上断电不垂头；重上电后 goal 丢失，hello 后 `look` 上次姿态，角度允许和断电前有偏移。
 - **Wi-Fi 省电 / AMPDU**：STA 必须在 `esp_wifi_start` 后再关 Power Save；与 GL-MT3000 组合时关闭 AMPDU RX/TX，否则大帧/突发仍会丢。这与传输层无关，link 替换后仍要保持。
@@ -659,7 +659,7 @@ stateDiagram-v2
 | 层 | 改动 |
 |---|---|
 | `stackchan-proto` | `Command::Media { camera, audio }` |
-| 固件 `camera` | 核 1 可暂停；enable 时 GC0308 再 init，不关 ALDO3 |
+| 固件 `camera` | 核 1 可暂停；enable 先 `reassert_power_rails`；SCCB 在独立任务；失败脉冲一次 ALDO3 |
 | 固件 `audio` | 停上行发布；不寄存器睡眠 |
 | 固件 `bsp` | 背光 BLDO1/DLDO1（缓存 0x90）、VM EN 关、RGB 0 |
 | 固件 `link` | `media` dispatch；session 结束走深空闲；`hello` 后恢复舵机姿态 |

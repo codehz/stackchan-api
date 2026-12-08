@@ -40,9 +40,9 @@ const REG_SUBSAMPLE_UV0: u8 = 0x58;
 const REG_SUBSAMPLE_UV1: u8 = 0x59;
 
 const SOFT_RESET_PAYLOAD: u8 = 0xF0;
-const POWER_ON_DELAY_MS: u32 = 60;
-const SOFT_RESET_DELAY_MS: u32 = 80;
-const DEFAULTS_SETTLE_MS: u32 = 80;
+pub(crate) const POWER_ON_DELAY_MS: u32 = 60;
+pub(crate) const SOFT_RESET_DELAY_MS: u32 = 80;
+pub(crate) const DEFAULTS_SETTLE_MS: u32 = 80;
 
 const QVGA_SUBSAMPLE_MODE: u8 = 0x22;
 const VGA_SUBSAMPLE_MODE: u8 = 0x11;
@@ -62,27 +62,24 @@ impl From<esp_hal::i2c::master::Error> for Gc0308Error {
     }
 }
 
-/// Resets the sensor, applies the default table and configures YUV422
-/// streaming at the requested subsample ratio.
-pub fn init(i2c: &mut BoardI2c, delay: &mut Delay, vga: bool) -> Result<(), Gc0308Error> {
-    delay.delay_ms(POWER_ON_DELAY_MS);
-
+pub fn probe_id(i2c: &mut BoardI2c) -> Result<u8, Gc0308Error> {
     let mut id = [0u8];
     i2c.write_read(ADDRESS, &[REG_CHIP_ID], &mut id)?;
-    if id[0] != CHIP_ID {
-        return Err(Gc0308Error::BadChipId(id[0]));
-    }
+    Ok(id[0])
+}
 
-    write(i2c, REG_RESET, SOFT_RESET_PAYLOAD)?;
-    delay.delay_ms(SOFT_RESET_DELAY_MS);
+pub fn soft_reset(i2c: &mut BoardI2c) -> Result<(), Gc0308Error> {
+    write(i2c, REG_RESET, SOFT_RESET_PAYLOAD)
+}
 
+pub fn apply_defaults(i2c: &mut BoardI2c) -> Result<(), Gc0308Error> {
     for &(register, value) in DEFAULT_REGS {
         write(i2c, register, value)?;
     }
-    delay.delay_ms(DEFAULTS_SETTLE_MS);
+    Ok(())
+}
 
-    // YUV422 (YUYV): low nibble of OUTPUT_FMT. The sensor's YCbCr is what
-    // baseline JPEG needs, so the device never expands to RGB.
+pub fn configure_stream(i2c: &mut BoardI2c, vga: bool) -> Result<(), Gc0308Error> {
     select_page(i2c, 0)?;
     update_bits(i2c, REG_OUTPUT_FMT, 0x0F, 0b0010)?;
     set_size(i2c, vga)?;
@@ -90,8 +87,22 @@ pub fn init(i2c: &mut BoardI2c, delay: &mut Delay, vga: bool) -> Result<(), Gc03
     // CPU's internal-SRAM → PSRAM copy at full PCLK, and rewriting the divider
     // while the sensor streams wedges its SCCB slave (next init NACKs).
     select_page(i2c, 0)?;
-    update_bits(i2c, REG_PCLK_DIV, 0x70, 0x10)?;
-    Ok(())
+    update_bits(i2c, REG_PCLK_DIV, 0x70, 0x10)
+}
+
+/// Resets the sensor, applies the default table and configures YUV422
+/// streaming at the requested subsample ratio.
+pub fn init(i2c: &mut BoardI2c, delay: &mut Delay, vga: bool) -> Result<(), Gc0308Error> {
+    delay.delay_ms(POWER_ON_DELAY_MS);
+    let id = probe_id(i2c)?;
+    if id != CHIP_ID {
+        return Err(Gc0308Error::BadChipId(id));
+    }
+    soft_reset(i2c)?;
+    delay.delay_ms(SOFT_RESET_DELAY_MS);
+    apply_defaults(i2c)?;
+    delay.delay_ms(DEFAULTS_SETTLE_MS);
+    configure_stream(i2c, vga)
 }
 
 /// Switch resolution without a sensor reset: window and subsample ratio only.

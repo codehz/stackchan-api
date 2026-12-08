@@ -37,6 +37,7 @@ struct MediaState {
     audio: bool,
     last_cam: Option<Instant>,
     last_aud: Option<Instant>,
+    last_fail: Option<Instant>,
 }
 
 impl App {
@@ -53,17 +54,36 @@ impl App {
                 audio: false,
                 last_cam: None,
                 last_aud: None,
+                last_fail: None,
             }),
         }
     }
 
     async fn sync_media(&self) {
+        self.apply_media(false).await;
+    }
+
+    /// One `media` at a time. Watchdog does not stack during a snapshot.
+    async fn ensure_camera(&self) -> bool {
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            self.apply_media(true).await;
+            if self.camera_on().await {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn apply_media(&self, ignore_fail: bool) {
         let peers = self.media.peer_count();
         let snap = self.snapshot_holds.load(Ordering::Relaxed) > 0;
         let cap = self.capture_holds.load(Ordering::Relaxed) > 0;
         let ptt = self.ptt.load(Ordering::Relaxed);
-        let now = Instant::now();
         let mut state = self.media_state.lock().await;
+        let now = Instant::now();
         if peers > 0 {
             state.last_cam = Some(now);
             state.last_aud = Some(now);
@@ -85,6 +105,16 @@ impl App {
         if want_cam == state.camera && want_aud == state.audio {
             return;
         }
+        if !ignore_fail && snap {
+            return;
+        }
+        if !ignore_fail
+            && state
+                .last_fail
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(2))
+        {
+            return;
+        }
         eprintln!(
             "media: set camera {want_cam} audio {want_aud} (was {} {})",
             state.camera, state.audio
@@ -93,14 +123,19 @@ impl App {
             Ok(reply) if device_error(&reply).is_none() => {
                 state.camera = want_cam;
                 state.audio = want_aud;
+                state.last_fail = None;
                 eprintln!("media: ack camera={want_cam} audio={want_aud}");
             }
             Ok(reply) => {
+                state.last_fail = Some(Instant::now());
                 if let Some(code) = device_error(&reply) {
                     eprintln!("media: device {code}");
                 }
             }
-            Err(error) => eprintln!("media: {error:#}"),
+            Err(error) => {
+                state.last_fail = Some(Instant::now());
+                eprintln!("media: {error:#}");
+            }
         }
     }
 
@@ -189,15 +224,9 @@ async fn snapshot(State(app): State<Arc<App>>) -> Response {
     app.snapshot_holds.fetch_add(1, Ordering::AcqRel);
     app.device.clear_jpeg();
     let mut jpeg_rx = app.device.subscribe_jpeg();
-    let mut hot = false;
-    for _ in 0..8 {
-        app.sync_media().await;
-        if app.camera_on().await {
-            hot = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    // Serial `camera test` waits 1 s between park and enable. Hop retries
+    // live here, one `media` per second, not in a 200 ms watchdog loop.
+    let hot = app.ensure_camera().await;
     let jpeg = if hot {
         let still_fut = app.device.still();
         tokio::pin!(still_fut);

@@ -18,6 +18,8 @@ use core::task::{Context, Poll, Waker};
 use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpEndpoint, Stack};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
 use embassy_sync::pubsub::WaitResult;
 use embassy_time::{Duration, Instant, Ticker, Timer};
 use esp_println::println;
@@ -46,8 +48,33 @@ static UDP_TX: StaticCell<[u8; 24 * UDP_MAX_PACKET]> = StaticCell::new();
 static SESSION_DATAGRAM: StaticCell<[u8; UDP_MAX_PACKET]> = StaticCell::new();
 static SESSION_UDP: StaticCell<[u8; UDP_MAX_PACKET]> = StaticCell::new();
 
+struct SlowCmd {
+    id: u32,
+    dest: IpEndpoint,
+    command: Command,
+}
+
+/// Media/Still run off the UDP loop so `drive_session` keeps polling.
+static SLOW_CMDS: Channel<CriticalSectionRawMutex, SlowCmd, 1> = Channel::new();
+static SLOW_REPLIES: Channel<CriticalSectionRawMutex, (u32, IpEndpoint, Reply), 1> = Channel::new();
+
+fn is_slow(command: Command) -> bool {
+    matches!(command, Command::Media { .. } | Command::Still)
+}
+
 pub fn spawn(spawner: &embassy_executor::Spawner, stack: Stack<'static>) {
+    spawner.spawn(slow_cmd_task().unwrap());
     spawner.spawn(link_task(stack).unwrap());
+}
+
+#[embassy_executor::task]
+async fn slow_cmd_task() {
+    let mut ptt = false;
+    loop {
+        let SlowCmd { id, dest, command } = SLOW_CMDS.receive().await;
+        let reply = dispatch(command, &mut ptt).await;
+        SLOW_REPLIES.send((id, dest, reply)).await;
+    }
 }
 
 #[embassy_executor::task]
@@ -179,6 +206,7 @@ async fn drive_session(
     let mut pcm_seq = 0u16;
     let mut subscriber = audio::subscribe();
     let mut health = Ticker::every(Duration::from_secs(1));
+    let mut inflight = false;
 
     loop {
         let audio_wait = async {
@@ -189,15 +217,18 @@ async fn drive_session(
         };
         let idle_at = *last_ctrl + SESSION_IDLE;
 
-        match select4(
-            udp.recv_from(udp_buf),
-            camera::wait_for_frame(),
-            audio_wait,
-            select(health.next(), Timer::at(idle_at)),
+        match select(
+            select4(
+                udp.recv_from(udp_buf),
+                camera::wait_for_frame(),
+                audio_wait,
+                select(health.next(), Timer::at(idle_at)),
+            ),
+            SLOW_REPLIES.receive(),
         )
         .await
         {
-            Either4::First(Ok((len, meta))) => {
+            Either::First(Either4::First(Ok((len, meta)))) => {
                 let src = meta.endpoint;
                 if src.port == 0 {
                     continue;
@@ -208,8 +239,16 @@ async fn drive_session(
                 if packet.get(4) == Some(&(MediaKind::Control as u8)) {
                     if let Some(message) = control::parse_packet(packet) {
                         handle_control(
-                            udp, session, ptt, last_id, last_reply, last_ctrl, datagram, src,
+                            udp,
+                            session,
+                            ptt,
+                            last_id,
+                            last_reply,
+                            last_ctrl,
+                            datagram,
+                            src,
                             message,
+                            &mut inflight,
                         )
                         .await;
                     }
@@ -222,18 +261,23 @@ async fn drive_session(
                     audio::send_downlink(payload);
                 }
             }
-            Either4::First(Err(_)) => {}
-            Either4::Second(()) => match (*session, camera::latest()) {
-                (Some(endpoint), Some((seq, jpeg))) => {
-                    if seq == 1 || seq.is_multiple_of(30) {
-                        println!("link: jpeg seq={seq} {}B", jpeg.len());
-                    }
-                    send_jpeg(udp, endpoint, seq as u16, jpeg.as_slice(), datagram).await;
+            Either::First(Either4::First(Err(_))) => {}
+            Either::First(Either4::Second(())) => {
+                if !camera::wanted() {
+                    continue;
                 }
-                (None, _) => println!("link: frame with no session"),
-                (Some(_), None) => println!("link: frame signal with no jpeg"),
-            },
-            Either4::Third(WaitResult::Message(chunk)) => {
+                match (*session, camera::latest()) {
+                    (Some(endpoint), Some((seq, jpeg))) => {
+                        if seq == 1 || seq.is_multiple_of(30) {
+                            println!("link: jpeg seq={seq} {}B", jpeg.len());
+                        }
+                        send_jpeg(udp, endpoint, seq as u16, jpeg.as_slice(), datagram).await;
+                    }
+                    (None, _) => println!("link: frame with no session"),
+                    (Some(_), None) => println!("link: frame signal with no jpeg"),
+                }
+            }
+            Either::First(Either4::Third(WaitResult::Message(chunk))) => {
                 if let Some(endpoint) = *session
                     && let Some(len) = proto::write_pcm(MediaKind::PcmUp, pcm_seq, &chunk, datagram)
                 {
@@ -241,8 +285,8 @@ async fn drive_session(
                     pcm_seq = pcm_seq.wrapping_add(1);
                 }
             }
-            Either4::Third(WaitResult::Lagged(_)) => {}
-            Either4::Fourth(Either::First(())) => {
+            Either::First(Either4::Third(WaitResult::Lagged(_))) => {}
+            Either::First(Either4::Fourth(Either::First(()))) => {
                 if let Some(dest) = *session {
                     // A missed health tick is harmless: the host keeps its own
                     // staleness timer and the session stays up.
@@ -250,7 +294,15 @@ async fn drive_session(
                     let _ = send_control(udp, dest, &event, datagram).await;
                 }
             }
-            Either4::Fourth(Either::Second(())) => return "idle",
+            Either::First(Either4::Fourth(Either::Second(()))) => return "idle",
+            Either::Second((id, dest, reply)) => {
+                inflight = false;
+                *last_id = Some(id);
+                *last_reply = ControlMessage::Reply { id, reply };
+                if *session == Some(dest) {
+                    let _ = send_control(udp, dest, last_reply, datagram).await;
+                }
+            }
         }
     }
 }
@@ -268,6 +320,7 @@ async fn handle_control(
     datagram: &mut [u8; UDP_MAX_PACKET],
     src: IpEndpoint,
     message: ControlMessage,
+    inflight: &mut bool,
 ) {
     let (id, command) = match message {
         ControlMessage::Request { id, command } => (id, command),
@@ -321,8 +374,33 @@ async fn handle_control(
     *last_ctrl = Instant::now();
 
     if command != Command::Hello && *last_id == Some(id) {
-        // Host retry while the original command is still in flight: resend the
-        // cached reply instead of running the hardware work twice.
+        if *inflight {
+            // Same id still running: reply when the worker finishes.
+            return;
+        }
+    } else if is_slow(command) {
+        if *inflight {
+            return;
+        }
+        if SLOW_CMDS
+            .try_send(SlowCmd {
+                id,
+                dest: src,
+                command,
+            })
+            .is_err()
+        {
+            println!("link: slow cmd busy");
+            let reply = ControlMessage::Reply {
+                id,
+                reply: Reply::Error(ErrorCode::Cmd),
+            };
+            let _ = send_control(udp, src, &reply, datagram).await;
+            return;
+        }
+        *last_id = Some(id);
+        *inflight = true;
+        return;
     } else {
         *last_reply = ControlMessage::Reply {
             id,

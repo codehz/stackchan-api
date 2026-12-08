@@ -54,6 +54,7 @@ pub(super) async fn dispatch(command: Command, ptt: &mut bool) -> Reply {
         }
         Command::Rgb { r, g, b } => {
             hud::activity();
+            let _ = crate::bsp::i2c::reassert_power_rails().await;
             match crate::bsp::i2c::set_rgb(r, g, b).await {
                 Ok(()) => Reply::Ack,
                 Err(rgb_error) => {
@@ -82,6 +83,7 @@ pub(super) async fn dispatch(command: Command, ptt: &mut bool) -> Reply {
             camera,
             audio: audio_on,
         } => {
+            hud::activity();
             println!("link: media camera={camera} audio={audio_on}");
             match power::set_media(camera, audio_on).await {
                 Ok(()) => Reply::Ack,
