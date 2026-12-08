@@ -596,7 +596,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 | `crates/stackchan-link` | hop 客户端（`Device`） |
 | `firmware/stackchan` | 固件 |
 | `host/` | 调试中继 + CLI |
-| `app/` | NSH mixed app（落地后） |
+| `app/` | NSH mixed app（骨架） |
 
 ## 19. 省电
 

@@ -11,6 +11,7 @@ There is **no root Cargo workspace**. Independent packages, each with its own `C
 | `stackchan` | `firmware/stackchan` | `no_std` embassy firmware |
 | `stackchan-host` | `host/` | tokio debug relay + CLI + WebRTC |
 | `stackchan-link` | `crates/stackchan-link` | hop client (`Device`) |
+| `stackchan-native` | `app/ext/stackchan-native` | NSH nshm (`Session` later) |
 | `stackchan-proto` | `crates/stackchan-proto` | shared hop framing (`no_std`, optional `std`) |
 
 Host must stay on the host toolchain. Firmware `rust-toolchain.toml` lives only under `firmware/stackchan/`.
@@ -19,6 +20,7 @@ Host must stay on the host toolchain. Firmware `rust-toolchain.toml` lives only 
 
 ```
 Browser / CLI  --HTTP :8080 + WebRTC VP8/Opus-->  host/  --stackchan-link UDP :3232-->  firmware
+NSH app        --nshm stackchan-native-->         stackchan-link UDP :3232-->  firmware
 ```
 
 - Hop peer **dials** the device (`stackchan.local` by default). Device listens one UDP socket on 3232: `SCN1` binary control (kind 4) and media. One session = the source address of the last `hello`; a new `hello` kicks the old one (`stop` + PTT off, not deep idle).
@@ -93,6 +95,16 @@ cargo run --release --manifest-path host/Cargo.toml -- snapshot -o x.jpg
 
 **Serial (device, not relay):** `wifi show|set <ssid> <password>|clear`, `camera sleep|test`, `servo read|cycle [ms]`, `look`, `spin`, `stop`, `home`, `pose`, `reboot`. `wifi set` stores only (`saved; reboot to apply`); never log the password. `camera test` times sleep→first JPEG; `servo cycle` drops VM EN and logs every read window until the SCS0009 answer (boot is ~680 ms past the latch).
 
+**NSH client** (Linux GTK; hop not wired yet):
+
+```bash
+nsh check app
+nsh test app
+nsh run app --target linux
+```
+
+Keep `nsh-core` / `nsh-base` at the CLI version (0.8.1). The nshm crate has its own empty `[workspace]` so it is not part of a root workspace.
+
 No Makefile, justfile, Docker, or CI. `cargo fmt` / `clippy` / `check` per package. Firmware denies `clippy::mem_forget` and `clippy::large_stack_frames` (`stack-size-threshold = 1024`).
 
 **Format before every commit.** Run `cargo fmt --all` in each of the packages touched, staged or not — a commit must not contain unformatted Rust:
@@ -100,6 +112,7 @@ No Makefile, justfile, Docker, or CI. `cargo fmt` / `clippy` / `check` per packa
 ```bash
 cargo fmt --all --manifest-path host/Cargo.toml
 cargo fmt --all --manifest-path crates/stackchan-link/Cargo.toml
+cargo fmt --all --manifest-path app/ext/stackchan-native/Cargo.toml
 cargo fmt --all --manifest-path crates/stackchan-proto/Cargo.toml
 unset RUSTUP_TOOLCHAIN && cd firmware/stackchan && cargo fmt --all
 ```
@@ -135,9 +148,9 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. The hop is binary (no serde
 **Adding HTTP only:** route in `router()`, `#[derive(Deserialize)]` body, `State<Arc<App>>`. `spin` must stamp `last_spin`; `stop`/`home` clear it.
 
 **Do not:**
-
 - Queue JPEG/PCM when UDP/sockets back up (`try_send` / drop).
 - Encode VP8/Opus per peer.
+- Depend on `webrtc` / `oxideav-vp8` from `stackchan-native` or `stackchan-link`.
 - Put camera GDMA into PSRAM (rainbow banding). Keep the internal-SRAM line bounce in `camera/mod.rs`.
 - Re-enable AMPDU or skip `disable_power_save` after `set_config` / connect (`net/mod.rs`). ESP-IDF re-applies modem sleep inside `esp_wifi_start`; AMPDU on this firmware + GL-MT3000 drops ~600 B+ frames.
 - Change QVGA / JPEG q60 / ~100 ms capture interval without a design reason (encoder-limited ~6 fps).
@@ -148,19 +161,22 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. The hop is binary (no serde
 | File | Why |
 |---|---|
 | `docs/DESIGN.md` | Topology, hop, HTTP, motion, failure table |
+| `docs/NSH-APP.md` | NSH mixed client |
 | `DEBUG.md` | espup, udev, flash, `RUSTUP_TOOLCHAIN` pitfalls |
 | `crates/stackchan-proto/src/lib.rs` | Ports 3232, `CONTROL_VERSION=1`, `CONTROL_MAX_PAYLOAD=65`, `UDP_MAX_PAYLOAD=1200`, `PCM_BYTES=640`, `MAGIC=SCN1` |
 | `crates/stackchan-link/src/lib.rs` | `Device` hop client |
 | `host/src/main.rs` | clap: `serve`, `health`, `look`, `spin`, `stop`, `home`, `rgb`, `snapshot` |
 | `host/src/http.rs` | `/`, `/v1/health`, `/v1/camera/snapshot`, `/v1/motion/*`, `/v1/rgb`, `/v1/audio/ptt`, `/v1/webrtc/offer` |
 | `host/src/viewer.html` | Embedded at compile time (`include_str!`) |
+| `app/nsh.json` | NSH mixed app; nshm path `ext/stackchan-native` |
+| `app/ext/stackchan-native/src/lib.rs` | nshm hello exports |
 | `firmware/stackchan/rust-toolchain.toml` | `channel = "esp"` |
 | `firmware/stackchan/.cargo/config.toml` | `xtensa-esp32s3-none-elf`, `build-std = ["core","alloc"]`, runner |
 | `firmware/stackchan/.cargo/esp-config.toml` | Machine-local, **gitignored**, included by config.toml |
 
 ## Runtime/Tooling Preferences
 
-- **Cargo only.** Host/link/proto: Rust 1.85, edition 2021. Firmware: edition 2024, Cargo `rust-version = "1.95"`, verified `esp` = 1.97.0-nightly (espup).
+- **Cargo only** for hop/firmware. Host/link/proto: Rust 1.85, edition 2021. Firmware: edition 2024, Cargo `rust-version = "1.95"`, verified `esp` = 1.97.0-nightly (espup). NSH nshm: edition 2024, `nsh-core`/`nsh-base` 0.8.1.
 - Firmware target is `xtensa-esp32s3-none-elf`; do not `rustup target add` a stock target.
 - `esp-config.toml` is not in git. Recreate an empty `[env]` file if Cargo complains about the include.
 - Discovery uses the OS resolver (`stackchan.local`). Linux needs Avahi/`nss-mdns`; otherwise pass `--device <ip>`.
@@ -168,13 +184,14 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. The hop is binary (no serde
 
 ## Testing & QA
 
-Only automated tests: `crates/stackchan-proto` unit tests (control byte vectors, version/handshake rejection, header endianness, JPEG fragments, `JpegAssembler` drop-on-gap/timeout), `crates/stackchan-link` loopback tests (handshake, retry bytes, reply-type check), plus host HTTP JSON mapping. No `tests/` dirs, mocks, snapshots, or coverage gate. Firmware has no test modules.
+Only automated tests: `crates/stackchan-proto` unit tests (control byte vectors, version/handshake rejection, header endianness, JPEG fragments, `JpegAssembler` drop-on-gap/timeout), `crates/stackchan-link` loopback tests (handshake, retry bytes, reply-type check), plus host HTTP JSON mapping. NSH: `nsh check app` / `nsh test app`. No `tests/` dirs, mocks, snapshots, or coverage gate. Firmware has no test modules.
 
 ```bash
 cargo test --manifest-path crates/stackchan-proto/Cargo.toml --features std
 cargo check --manifest-path crates/stackchan-proto/Cargo.toml   # default no_std
 cargo test --manifest-path crates/stackchan-link/Cargo.toml
 cargo test --manifest-path host/Cargo.toml                     # compiles; no native codec libs
+nsh check app
 ```
 
 Do not `cargo test` inside `firmware/stackchan` (Xtensa target + flash runner). After firmware edits: `source ~/export-esp.sh && cargo build --release` in that directory.

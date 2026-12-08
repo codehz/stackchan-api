@@ -21,6 +21,7 @@ esp-config.toml
 .omp/
 .fleet/
 .cache/
+**/.nsh/
 *.log
 
 # ---- Editors / IDEs ----

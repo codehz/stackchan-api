@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "stackchan-native",
+      "version": "0.1.0",
+      "path": "ext/stackchan-native",
+      "module": "stackchan-native"
+    }
+  ]
+}

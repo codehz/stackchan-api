@@ -1,0 +1,11 @@
+{
+  "name": "Stack-chan",
+  "id": "com.example.stackchan",
+  "version": "0.1.0",
+  "build": 1,
+  "dependencies": {
+    "stackchan-native": {
+      "path": "ext/stackchan-native"
+    }
+  }
+}

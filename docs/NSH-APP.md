@@ -1,6 +1,6 @@
 # Stack-chan NSH 客户端
 
-状态：设计已拍板，未实现。hop 线规仍以 [`DESIGN.md`](DESIGN.md) 为准；本文只规定专用客户端。
+状态：mixed 骨架已落地；`Session` / 画面 / 音频未实现。hop 线规仍以 [`DESIGN.md`](DESIGN.md) 为准；本文只规定专用客户端。
 
 NSH 0.8.1（本机 CLI）。当前交付 **Linux（GTK 4）**；Android 预留模块边界，不进 v1。
 
@@ -291,8 +291,8 @@ CLI 不改成直连 hop。
 ## 12. 实现顺序（一步一提交）
 
 1. **本文 + `DESIGN.md` 拓扑指针**（已提交）。
-2. **抽出 `crates/stackchan-link`**（本步）：迁 `Device` 与 hop 测试；`host` 改依赖；`health` 类型化、JSON 只留 HTTP。
-3. **`app/` mixed 骨架**：`nsh.json`、`App.tsx` 占位窗、`ext/stackchan-native` hello nshm。`nsh check`。
+2. **抽出 `crates/stackchan-link`**（已提交）。
+3. **`app/` mixed 骨架**（本步）：`nsh.json`、`App.tsx` 占位窗、`ext/stackchan-native` hello nshm。`nsh check`。
 4. **`Session`**：connect / 命令 / health。无画面也能 `look`。
 5. **`LiveJpeg` + `media` 消费者**。
 6. **`PcmIo` + PTT**（Linux cpal）。
@@ -345,5 +345,5 @@ nsh run app --target linux
 | `docs/NSH-APP.md` | 本文：NSH 客户端 |
 | `DEBUG.md` | 烧录与工具链 |
 | `crates/stackchan-link` | hop 客户端 |
-| `app/` | NSH mixed app（实现后） |
+| `app/` | NSH mixed app（骨架） |
 | `host/` | 调试中继 |
