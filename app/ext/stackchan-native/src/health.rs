@@ -51,6 +51,10 @@ pub struct Health {
     pub camera: String,
     pub audio: Audio,
     pub power: Power,
+    #[prop(rename = "udp_rx")]
+    pub udp_rx: u64,
+    #[prop(rename = "udp_drops")]
+    pub udp_drops: u64,
 }
 
 pub fn round_deg(deg: f32) -> f64 {
@@ -65,8 +69,11 @@ pub fn map_pose(pose: HopPose) -> Pose {
     }
 }
 
-pub fn map_health(view: HealthView) -> Health {
-    map_hop_health(view.health)
+pub fn map_health(view: HealthView, udp_rx: u64, udp_drops: u64) -> Health {
+    let mut health = map_hop_health(view.health);
+    health.udp_rx = udp_rx;
+    health.udp_drops = udp_drops;
+    health
 }
 
 fn map_hop_health(health: HopHealth) -> Health {
@@ -101,6 +108,8 @@ fn map_hop_health(health: HopHealth) -> Health {
             screen: health.screen_on,
             servos: health.servos,
         },
+        udp_rx: 0,
+        udp_drops: 0,
     }
 }
 
@@ -146,5 +155,7 @@ mod tests {
         assert_eq!(health.wifi.ip.as_deref(), Some("10.0.0.7"));
         assert_eq!(health.camera, "ok");
         assert_eq!(health.pose.unwrap().yaw_deg, 12.3);
+        assert_eq!(health.udp_rx, 0);
+        assert_eq!(health.udp_drops, 0);
     }
 }

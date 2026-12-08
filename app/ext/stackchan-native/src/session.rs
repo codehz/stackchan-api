@@ -201,10 +201,10 @@ impl Session {
     }
 
     fn snapshot_health(&self) -> Option<Health> {
-        self.device
-            .as_ref()
-            .and_then(Device::health)
-            .map(map_health)
+        let device = self.device.as_ref()?;
+        let view = device.health()?;
+        let (udp_rx, udp_drops) = device.udp_stats();
+        Some(map_health(view, udp_rx, udp_drops))
     }
 
     fn emit_health(&mut self) {

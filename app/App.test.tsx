@@ -51,4 +51,15 @@ test("shows connect", async () => {
   const app = await open("./App.tsx");
   expect(app.texts()).toContain("Stack-chan");
   expect(app.texts()).toContain("down");
+  expect(app.texts()).toContain("Look");
+  expect(app.texts()).toContain("Spin L");
+  expect(app.texts()).toContain("RGB");
+  expect(app.texts()).toContain("Still");
+  expect(app.texts()).toContain("PTT");
+});
+
+test("look control without connect shows device", async () => {
+  const app = await open("./App.tsx");
+  await app.press("Look");
+  expect(app.texts()).toContain("device");
 });

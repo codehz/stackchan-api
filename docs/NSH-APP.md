@@ -1,6 +1,6 @@
 # Stack-chan NSH 客户端
 
-状态：`Session`、`LiveJpeg`、`PcmIo`+PTT 已落地；完整控制面未实现。hop 线规仍以 [`DESIGN.md`](DESIGN.md) 为准；本文只规定专用客户端。
+状态：Linux 控制面已落地（`Session` / `LiveJpeg` / `PcmIo` / look·spin·RGB·still）。hop 线规仍以 [`DESIGN.md`](DESIGN.md) 为准；本文只规定专用客户端。
 
 NSH 0.8.1（本机 CLI）。当前交付 **Linux（GTK 4）**；Android 预留模块边界，不进 v1。
 
@@ -295,8 +295,8 @@ CLI 不改成直连 hop。
 3. **`app/` mixed 骨架**（已提交）。
 4. **`Session`**（已提交）：connect / 命令 / health。无画面也能 `look`。
 5. **`LiveJpeg` + `media` 消费者**（已提交）。
-6. **`PcmIo` + PTT**（本步，Linux cpal）。
-7. **TSX 控制面**：滑条、spin、RGB、快照、host 设置。
+6. **`PcmIo` + PTT**（已提交，Linux cpal）。
+7. **TSX 控制面**（本步）：滑条、spin、RGB、快照、host 设置。
 8. Android（另开）：权限、PcmIo、rgba 评估。
 
 每步可运行：2 之后 debug `serve` 不能坏；4 之后无预览也能转头。
