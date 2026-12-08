@@ -1864,10 +1864,20 @@ dependencies = [
  "oxideav-vp8",
  "serde",
  "serde_json",
+ "stackchan-link",
  "stackchan-proto",
  "tokio",
  "ureq",
  "webrtc",
+]
+
+[[package]]
+name = "stackchan-link"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "stackchan-proto",
+ "tokio",
 ]
 
 [[package]]

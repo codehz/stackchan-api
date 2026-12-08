@@ -593,7 +593,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 | `docs/NSH-APP.md` | NSH 产品客户端 |
 | `DEBUG.md` | 工具链与烧录，不写产品行为 |
 | `crates/stackchan-proto` | 设备 hop 编解码 |
-| `crates/stackchan-link` | hop 客户端（抽出后；现仍在 `host/src/device.rs`） |
+| `crates/stackchan-link` | hop 客户端（`Device`） |
 | `firmware/stackchan` | 固件 |
 | `host/` | 调试中继 + CLI |
 | `app/` | NSH mixed app（落地后） |
@@ -684,7 +684,7 @@ stateDiagram-v2
 | 固件 `link` | `media` dispatch；session 结束走深空闲；`hello` 后恢复舵机姿态 |
 | 固件 `net` | 仅深空闲开 PS；`hello` 后必须再 `disable_power_save` |
 | 固件 `hud` | 背光状态；health `power.*` |
-| `host` `rtc`/`http`/`device` | 消费者计数、10 s 宽限、snapshot 一次性唤醒、`Device::media` |
+| `host` `rtc`/`http` + `stackchan-link` | 消费者计数、10 s 宽限、snapshot 一次性唤醒、`Device::media` |
 
 核 1 捕获循环改为等 `camera wanted` 信号，禁止在关轨后空转 `spin_loop`。
 

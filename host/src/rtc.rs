@@ -25,7 +25,8 @@ use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 
-use crate::device::Device;
+use stackchan_link::Device;
+
 use crate::encode::{self, VideoEncoder};
 
 pub struct MediaHub {

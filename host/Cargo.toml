@@ -19,6 +19,7 @@ opus-pure = "0.2"
 oxideav-vp8 = { version = "0.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+stackchan-link = { path = "../crates/stackchan-link" }
 stackchan-proto = { path = "../crates/stackchan-proto", features = ["std"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 ureq = { version = "2", features = ["json"] }

@@ -13,10 +13,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+use stackchan_link::Device;
 use stackchan_proto::control::Reply;
 use stackchan_proto::PCM_BYTES;
 
-use crate::device::{device_error, pose_body, Device};
+use crate::health_json::{device_error, health_json, pose_body};
 use crate::rtc::MediaHub;
 
 const VIEWER: &str = include_str!("viewer.html");
@@ -204,9 +205,10 @@ fn jpeg_size(jpeg: &[u8]) -> Option<(u16, u16)> {
 }
 
 async fn health(State(app): State<Arc<App>>) -> Response {
-    let Some(mut body) = app.device.health() else {
+    let Some(view) = app.device.health() else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "device");
     };
+    let mut body = health_json(&view);
     let (frames, drops) = app.device.udp_stats();
     body["relay"] = json!({
         "device": app.device.target(),

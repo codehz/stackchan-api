@@ -112,14 +112,14 @@ app TSX           → stackchan-native（nshm specifier）
 
 ## 5. `stackchan-link`
 
-从 `host/src/device.rs` 原样迁出（含 loopback 测试）。公开 API 保持现在的 `Device`：
+从当时的 `host/src/device.rs` 迁出（含 loopback 测试）。公开 API 是 `Device`：
 
 - `Device::spawn(host: String)`：supervisor + 断线重连（解析/`hello` 各 3 s，之后每 2 s）。
 - `command` / `look` / `spin` / `stop` / `home` / `rgb` / `ptt` / `media` / `still`：oneshot，默认 3 s；`still` 8 s。
 - `subscribe_jpeg() -> watch::Receiver<Option<Vec<u8>>>`
 - `subscribe_pcm() -> broadcast::Receiver<[u8; PCM_BYTES]>`
 - `send_pcm_down([u8; PCM_BYTES])`：`try_send`，满则丢。
-- `health() -> Option<HealthView>`：**类型化**结构，不是 `serde_json::Value`。HTTP JSON 只在 `host/src/http.rs` 映射（字段与现 `/v1/health` 设备段一致）。
+- `health() -> Option<HealthView>`：类型化结构。HTTP JSON 只在 `host/src/health_json.rs` 映射（字段与现 `/v1/health` 设备段一致）。
 - `set_jpeg_live` / `clear_jpeg` / `target` / `udp_stats`
 
 不变量（与现实现相同，禁止改语义）：
@@ -132,9 +132,9 @@ app TSX           → stackchan-native（nshm specifier）
 
 `host/src/pcm.rs` 的 WAV / 频谱 / Opus round-trip **留在 host**（调试 `capture`/`play`）。link 只搬运 640 字节帧。
 
-`host` 抽出后变成：`mod device { pub use stackchan_link::*; }` 或直接 `use stackchan_link::Device`。`cargo test --manifest-path crates/stackchan-link/Cargo.toml` 取代现在 `host` 里的 hop 测试；host 测试只留 HTTP/PCM 分析。
+`host` 直接 `use stackchan_link::Device`。hop 测试在 `crates/stackchan-link`；host 测试留 HTTP JSON 与 PCM 分析。
 
-独立 `Cargo.lock`，与现有三包一样，**不**建根 workspace。
+独立 `Cargo.lock`，与现有包一样，**不**建根 workspace。
 
 ---
 
@@ -290,8 +290,8 @@ CLI 不改成直连 hop。
 
 ## 12. 实现顺序（一步一提交）
 
-1. **本文 + `DESIGN.md` 拓扑指针**（本步）。
-2. **抽出 `crates/stackchan-link`**：迁 `Device` 与 hop 测试；`host` 改依赖；`health` 类型化、JSON 只留 HTTP。`cargo test` link + host。
+1. **本文 + `DESIGN.md` 拓扑指针**（已提交）。
+2. **抽出 `crates/stackchan-link`**（本步）：迁 `Device` 与 hop 测试；`host` 改依赖；`health` 类型化、JSON 只留 HTTP。
 3. **`app/` mixed 骨架**：`nsh.json`、`App.tsx` 占位窗、`ext/stackchan-native` hello nshm。`nsh check`。
 4. **`Session`**：connect / 命令 / health。无画面也能 `look`。
 5. **`LiveJpeg` + `media` 消费者**。
@@ -344,6 +344,6 @@ nsh run app --target linux
 | `docs/DESIGN.md` | 设备 hop、固件、省电、debug HTTP/WebRTC |
 | `docs/NSH-APP.md` | 本文：NSH 客户端 |
 | `DEBUG.md` | 烧录与工具链 |
-| `crates/stackchan-link` | hop 客户端（实现后） |
+| `crates/stackchan-link` | hop 客户端 |
 | `app/` | NSH mixed app（实现后） |
 | `host/` | 调试中继 |

@@ -1,8 +1,9 @@
 //! UDP client for the firmware hop: one socket carries control and media.
 //!
-//! Control is one protocol version ([`CONTROL_VERSION`]) with no negotiation:
-//! `hello` succeeds only on a matching-version health reply, and a
-//! version-mismatch answer ends the round with both versions named in the log.
+//! Control is one protocol version ([`CONTROL_VERSION`](stackchan_proto::CONTROL_VERSION))
+//! with no negotiation: `hello` succeeds only on a matching-version health
+//! reply, and a version-mismatch answer ends the round with both versions
+//! named in the log.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -11,9 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
 use stackchan_proto::{
-    control::{self, Command, ControlMessage, ErrorCode, Health, Pose, Reply},
+    control::{self, Command, ControlMessage, ErrorCode, Health, Reply},
     JpegAssembler, MediaHeader, MediaKind, CONTROL_MAX_PAYLOAD, CONTROL_PORT, CONTROL_VERSION,
     DEFAULT_LOOK_SPEED, PCM_BYTES, UDP_HEADER_LEN, UDP_MAX_PACKET,
 };
@@ -37,6 +37,13 @@ const HELLO_ID_NEXT: u32 = 2;
 /// Largest datagram a control message can need.
 const MAX_CONTROL_PACKET: usize = UDP_HEADER_LEN + CONTROL_MAX_PAYLOAD;
 
+/// Fresh health from a command/hello reply (`id` set) or a 1 Hz event (`id` none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HealthView {
+    pub health: Health,
+    pub id: Option<u32>,
+}
+
 #[derive(Clone)]
 pub struct Device {
     inner: Arc<Inner>,
@@ -45,7 +52,7 @@ pub struct Device {
 struct Inner {
     commands: mpsc::Sender<Pending>,
     jpeg: watch::Sender<Option<Vec<u8>>>,
-    health: watch::Sender<Option<(Instant, ControlMessage)>>,
+    health: watch::Sender<Option<(Instant, HealthView)>>,
     pcm_up: broadcast::Sender<[u8; PCM_BYTES]>,
     pcm_down: mpsc::Sender<[u8; PCM_BYTES]>,
     target: Mutex<String>,
@@ -104,13 +111,13 @@ impl Device {
         }
     }
 
-    pub fn health(&self) -> Option<Value> {
+    pub fn health(&self) -> Option<HealthView> {
         let guard = self.inner.health.borrow();
-        let (at, message) = guard.as_ref()?;
+        let (at, view) = guard.as_ref()?;
         if at.elapsed() > HEALTH_STALE {
             return None;
         }
-        Some(health_json(message))
+        Some(*view)
     }
 
     pub fn subscribe_pcm(&self) -> broadcast::Receiver<[u8; PCM_BYTES]> {
@@ -231,13 +238,13 @@ async fn session(
 
     let mut udp_buf = [0u8; UDP_MAX_PACKET];
     let health = hello(&udp, addr, &mut udp_buf).await?;
-    // The hello reply is a full health body: publish it so `/v1/health` is
+    // The hello reply is a full health body: publish it so `health()` is
     // fresh immediately instead of waiting for the next 1 Hz event.
     let _ = inner.health.send_replace(Some((
         Instant::now(),
-        ControlMessage::Reply {
-            id: HELLO_ID,
-            reply: Reply::Health(health),
+        HealthView {
+            health,
+            id: Some(HELLO_ID),
         },
     )));
     drive_session(inner, addr, commands, pcm_down, &udp, &mut udp_buf).await
@@ -463,11 +470,17 @@ fn ingest(inner: &Inner, pending: &mut HashMap<u32, PendingEntry>, message: Cont
         ControlMessage::HealthEvent(health) => {
             let _ = inner
                 .health
-                .send_replace(Some((Instant::now(), ControlMessage::HealthEvent(health))));
+                .send_replace(Some((Instant::now(), HealthView { health, id: None })));
         }
         ControlMessage::Reply { id, reply } => {
-            if matches!(reply, Reply::Health(_)) {
-                let _ = inner.health.send_replace(Some((Instant::now(), message)));
+            if let Reply::Health(health) = reply {
+                let _ = inner.health.send_replace(Some((
+                    Instant::now(),
+                    HealthView {
+                        health,
+                        id: Some(id),
+                    },
+                )));
             }
             let Some(entry) = pending.get(&id) else {
                 return;
@@ -485,84 +498,10 @@ fn ingest(inner: &Inner, pending: &mut HashMap<u32, PendingEntry>, message: Cont
     }
 }
 
-fn health_json(message: &ControlMessage) -> Value {
-    match message {
-        ControlMessage::Reply {
-            id,
-            reply: Reply::Health(health),
-        } => {
-            let mut body = health_value(health);
-            body["id"] = json!(id);
-            body["ok"] = json!(true);
-            body
-        }
-        ControlMessage::HealthEvent(health) => {
-            let mut body = health_value(health);
-            body["ev"] = json!("health");
-            body
-        }
-        _ => json!({}),
-    }
-}
-
-fn health_value(health: &Health) -> Value {
-    json!({
-        "uptime_ms": health.uptime_ms,
-        "wifi": {
-            "ssid": health.ssid.map(|ssid| match core::str::from_utf8(ssid.as_bytes()) {
-                Ok(text) => json!(text),
-                Err(_) => json!("<non-UTF-8>"),
-            }),
-            "ip": health.ipv4.map(|octets| {
-                format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
-            }),
-            "rssi": health.rssi,
-        },
-        "battery_mv": health.battery_mv,
-        "pose": health.pose.map(pose_value),
-        "camera": if health.camera_ok { "ok" } else { "fail" },
-        "audio": { "uplink": health.uplink, "ptt": health.ptt },
-        "power": {
-            "camera": health.camera_power,
-            "audio": health.audio_power,
-            "screen": health.screen_on,
-            "servos": health.servos,
-        },
-    })
-}
-
-/// One decimal place, as the retired device JSON printed it.
-fn round_deg(deg: f32) -> f64 {
-    (f64::from(deg) * 10.0).round_ties_even() / 10.0
-}
-
-pub fn pose_value(pose: Pose) -> Value {
-    json!({
-        "yaw_deg": round_deg(pose.yaw_deg),
-        "pitch_deg": round_deg(pose.pitch_deg),
-        "spinning": pose.spinning,
-    })
-}
-
-/// The short HTTP error code for a device failure reply.
-pub fn device_error(reply: &Reply) -> Option<String> {
-    match reply {
-        Reply::Error(code) => Some(code.as_str().to_string()),
-        _ => None,
-    }
-}
-
-pub fn pose_body(reply: Reply) -> Value {
-    match reply {
-        Reply::Pose(pose) => pose_value(pose),
-        _ => json!({}),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stackchan_proto::control::Ssid;
+    use stackchan_proto::control::{Pose, Ssid};
 
     fn sample_health() -> Health {
         Health {
@@ -583,24 +522,6 @@ mod tests {
             audio_power: true,
             screen_on: true,
             servos: true,
-        }
-    }
-
-    fn empty_health() -> Health {
-        Health {
-            uptime_ms: 0,
-            ssid: None,
-            ipv4: None,
-            rssi: None,
-            battery_mv: None,
-            pose: None,
-            camera_ok: false,
-            uplink: false,
-            ptt: false,
-            camera_power: false,
-            audio_power: false,
-            screen_on: false,
-            servos: false,
         }
     }
 
@@ -824,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn health_json_keeps_http_shape() {
+    fn health_view_distinguishes_reply_and_event() {
         let (inner, _commands, _pcm) = test_inner();
         let device = Device {
             inner: Arc::clone(&inner),
@@ -832,91 +753,24 @@ mod tests {
 
         inner.health.send_replace(Some((
             Instant::now(),
-            ControlMessage::Reply {
-                id: 7,
-                reply: Reply::Health(sample_health()),
+            HealthView {
+                health: sample_health(),
+                id: Some(7),
             },
         )));
-        let body = device.health().unwrap();
-        assert_eq!(body["id"], 7);
-        assert_eq!(body["ok"], true);
-        assert_eq!(body["uptime_ms"], 4242);
-        assert_eq!(body["wifi"]["ssid"], "lab");
-        assert_eq!(body["wifi"]["ip"], "10.0.0.7");
-        assert_eq!(body["wifi"]["rssi"], -53);
-        assert_eq!(body["battery_mv"], 4012);
-        assert_eq!(body["pose"]["yaw_deg"], 12.3);
-        assert_eq!(body["pose"]["pitch_deg"], 45.0);
-        assert_eq!(body["pose"]["spinning"], true);
-        assert_eq!(body["camera"], "ok");
-        assert_eq!(body["audio"]["uplink"], true);
-        assert_eq!(body["audio"]["ptt"], false);
-        assert_eq!(body["power"]["camera"], true);
-        assert_eq!(body["power"]["audio"], true);
-        assert_eq!(body["power"]["screen"], true);
-        assert_eq!(body["power"]["servos"], true);
+        let reply = device.health().unwrap();
+        assert_eq!(reply.id, Some(7));
+        assert_eq!(reply.health.uptime_ms, 4242);
 
-        let mut non_utf8 = sample_health();
-        non_utf8.ssid = Some(Ssid::new(&[0xFF, 0xFE]).unwrap());
         inner.health.send_replace(Some((
             Instant::now(),
-            ControlMessage::HealthEvent(non_utf8),
+            HealthView {
+                health: sample_health(),
+                id: None,
+            },
         )));
         let event = device.health().unwrap();
-        assert_eq!(event["ev"], "health");
-        assert_eq!(event["wifi"]["ssid"], "<non-UTF-8>");
-        assert!(event.get("id").is_none());
-        assert!(event.get("ok").is_none());
-
-        inner.health.send_replace(Some((
-            Instant::now(),
-            ControlMessage::Reply {
-                id: 8,
-                reply: Reply::Health(empty_health()),
-            },
-        )));
-        let empty = device.health().unwrap();
-        assert!(empty["wifi"]["ssid"].is_null());
-        assert!(empty["wifi"]["ip"].is_null());
-        assert!(empty["wifi"]["rssi"].is_null());
-        assert!(empty["battery_mv"].is_null());
-        assert!(empty["pose"].is_null());
-        assert_eq!(empty["camera"], "fail");
-        assert_eq!(empty["audio"]["uplink"], false);
-        assert_eq!(empty["power"]["servos"], false);
-    }
-
-    #[test]
-    fn device_error_maps_wire_codes() {
-        assert_eq!(
-            device_error(&Reply::Error(ErrorCode::Cmd)).as_deref(),
-            Some("cmd")
-        );
-        assert_eq!(
-            device_error(&Reply::Error(ErrorCode::Servo)).as_deref(),
-            Some("servo")
-        );
-        assert_eq!(
-            device_error(&Reply::Error(ErrorCode::Rgb)).as_deref(),
-            Some("rgb")
-        );
-        assert_eq!(
-            device_error(&Reply::Error(ErrorCode::Camera)).as_deref(),
-            Some("camera")
-        );
-        assert_eq!(
-            device_error(&Reply::Error(ErrorCode::Audio)).as_deref(),
-            Some("audio")
-        );
-        assert_eq!(device_error(&Reply::Ack), None);
-        assert_eq!(device_error(&Reply::Pose(empty_pose())), None);
-    }
-
-    fn empty_pose() -> Pose {
-        Pose {
-            yaw_deg: 0.0,
-            pitch_deg: 45.0,
-            spinning: false,
-        }
+        assert_eq!(event.id, None);
+        assert_eq!(event.health.rssi, Some(-53));
     }
 }

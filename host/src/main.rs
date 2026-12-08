@@ -1,7 +1,7 @@
 //! Linux relay: one UDP hop to the device, HTTP + WebRTC to browsers/CLI.
 
-mod device;
 mod encode;
+mod health_json;
 mod http;
 mod pcm;
 mod rtc;
@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use stackchan_link::Device;
 
-use crate::device::Device;
 use crate::http::App;
 use crate::rtc::MediaHub;
 

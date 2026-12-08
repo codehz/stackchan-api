@@ -1,0 +1,13 @@
+[package]
+name = "stackchan-link"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "UDP hop client for stackchan (SCN1 control + media)"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = "1"
+stackchan-proto = { path = "../stackchan-proto", features = ["std"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
