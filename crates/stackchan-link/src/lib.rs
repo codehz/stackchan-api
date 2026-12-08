@@ -59,6 +59,8 @@ struct Inner {
     udp_frames: AtomicU64,
     udp_drops: AtomicU64,
     jpeg_live: AtomicBool,
+    /// `true` ends the supervisor; a new `Device` starts a new one.
+    stop: watch::Sender<bool>,
 }
 
 struct Pending {
@@ -95,9 +97,18 @@ impl Device {
             udp_frames: AtomicU64::new(0),
             udp_drops: AtomicU64::new(0),
             jpeg_live: AtomicBool::new(false),
+            stop: watch::channel(false).0,
         });
         tokio::spawn(supervisor(inner.clone(), host, command_rx, pcm_down_rx));
         Self { inner }
+    }
+
+    /// Stops the supervisor. UDP goes quiet; firmware 10 s idle is the rest.
+    pub fn shutdown(&self) {
+        self.inner.stop.send_replace(true);
+        self.inner.jpeg_live.store(false, Ordering::Release);
+        let _ = self.inner.jpeg.send_replace(None);
+        let _ = self.inner.health.send_replace(None);
     }
 
     pub fn subscribe_jpeg(&self) -> watch::Receiver<Option<Vec<u8>>> {
@@ -210,15 +221,42 @@ async fn supervisor(
     mut pcm_down: mpsc::Receiver<[u8; PCM_BYTES]>,
 ) {
     loop {
-        match session(&inner, &host, &mut commands, &mut pcm_down).await {
-            Ok(()) => eprintln!("device: session closed"),
-            Err(error) => eprintln!("device: {error:#}"),
+        if stopped(&inner) {
+            return;
+        }
+        tokio::select! {
+            _ = until_stop(&inner) => return,
+            result = session(&inner, &host, &mut commands, &mut pcm_down) => {
+                match result {
+                    Ok(()) => eprintln!("device: session closed"),
+                    Err(error) => eprintln!("device: {error:#}"),
+                }
+            }
         }
         let _ = inner.jpeg.send_replace(None);
         inner.jpeg_live.store(false, Ordering::Release);
         let _ = inner.health.send_replace(None);
         inner.target.lock().await.clear();
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        if stopped(&inner) {
+            return;
+        }
+        tokio::select! {
+            _ = until_stop(&inner) => return,
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
+}
+
+fn stopped(inner: &Inner) -> bool {
+    *inner.stop.borrow()
+}
+
+async fn until_stop(inner: &Inner) {
+    let mut rx = inner.stop.subscribe();
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -228,7 +266,10 @@ async fn session(
     commands: &mut mpsc::Receiver<Pending>,
     pcm_down: &mut mpsc::Receiver<[u8; PCM_BYTES]>,
 ) -> Result<()> {
-    let addr = resolve(host).await?;
+    let addr = tokio::select! {
+        _ = until_stop(inner) => return Ok(()),
+        result = resolve(host) => result?,
+    };
     let udp = UdpSocket::bind("0.0.0.0:0").await.context("udp bind")?;
     {
         let mut target = inner.target.lock().await;
@@ -237,7 +278,10 @@ async fn session(
     eprintln!("device: session {addr}");
 
     let mut udp_buf = [0u8; UDP_MAX_PACKET];
-    let health = hello(&udp, addr, &mut udp_buf).await?;
+    let health = tokio::select! {
+        _ = until_stop(inner) => return Ok(()),
+        result = hello(&udp, addr, &mut udp_buf) => result?,
+    };
     // The hello reply is a full health body: publish it so `health()` is
     // fresh immediately instead of waiting for the next 1 Hz event.
     let _ = inner.health.send_replace(Some((
@@ -345,6 +389,7 @@ async fn drive_session(
 
     loop {
         tokio::select! {
+            _ = until_stop(inner) => return Ok(()),
             result = udp.recv_from(udp_buf) => {
                 let (len, from) = result.context("udp recv")?;
                 // Stale sessions, stray scanners and other peers never touch
@@ -545,6 +590,7 @@ mod tests {
             udp_frames: AtomicU64::new(0),
             udp_drops: AtomicU64::new(0),
             jpeg_live: AtomicBool::new(false),
+            stop: watch::channel(false).0,
         });
         (inner, command_rx, pcm_down_rx)
     }
@@ -772,5 +818,25 @@ mod tests {
         let event = device.health().unwrap();
         assert_eq!(event.id, None);
         assert_eq!(event.health.rssi, Some(-53));
+    }
+
+    #[tokio::test]
+    async fn drive_session_returns_on_shutdown() {
+        let (_peer, addr) = bind().await;
+        let relay = bind().await.0;
+        let (inner, mut commands, mut pcm_down) = test_inner();
+        let task = {
+            let inner = Arc::clone(&inner);
+            tokio::spawn(async move {
+                let mut buf = [0u8; UDP_MAX_PACKET];
+                drive_session(&inner, addr, &mut commands, &mut pcm_down, &relay, &mut buf).await
+            })
+        };
+        inner.stop.send_replace(true);
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

@@ -11,7 +11,7 @@ There is **no root Cargo workspace**. Independent packages, each with its own `C
 | `stackchan` | `firmware/stackchan` | `no_std` embassy firmware |
 | `stackchan-host` | `host/` | tokio debug relay + CLI + WebRTC |
 | `stackchan-link` | `crates/stackchan-link` | hop client (`Device`) |
-| `stackchan-native` | `app/ext/stackchan-native` | NSH nshm (`Session` later) |
+| `stackchan-native` | `app/ext/stackchan-native` | NSH nshm (`Session`) |
 | `stackchan-proto` | `crates/stackchan-proto` | shared hop framing (`no_std`, optional `std`) |
 
 Host must stay on the host toolchain. Firmware `rust-toolchain.toml` lives only under `firmware/stackchan/`.
@@ -95,7 +95,7 @@ cargo run --release --manifest-path host/Cargo.toml -- snapshot -o x.jpg
 
 **Serial (device, not relay):** `wifi show|set <ssid> <password>|clear`, `camera sleep|test`, `servo read|cycle [ms]`, `look`, `spin`, `stop`, `home`, `pose`, `reboot`. `wifi set` stores only (`saved; reboot to apply`); never log the password. `camera test` times sleep→first JPEG; `servo cycle` drops VM EN and logs every read window until the SCS0009 answer (boot is ~680 ms past the latch).
 
-**NSH client** (Linux GTK; hop not wired yet):
+**NSH client** (Linux GTK; `Session` dials hop directly):
 
 ```bash
 nsh check app
@@ -103,7 +103,7 @@ nsh test app
 nsh run app --target linux
 ```
 
-Keep `nsh-core` / `nsh-base` at the CLI version (0.8.1). The nshm crate has its own empty `[workspace]` so it is not part of a root workspace.
+Keep `nsh-core` / `nsh-base` at the CLI version (0.8.1). The nshm crate has its own empty `[workspace]` so it is not part of a root workspace. Hop I/O runs on nshm's tokio runtime; do not `block_on` on the engine thread.
 
 No Makefile, justfile, Docker, or CI. `cargo fmt` / `clippy` / `check` per package. Firmware denies `clippy::mem_forget` and `clippy::large_stack_frames` (`stack-size-threshold = 1024`).
 
@@ -126,7 +126,7 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. The hop is binary (no serde
 **Errors**
 
 - Host: `anyhow::Result` + `.context(...)`. HTTP maps link failure to `503 {"error":"device"}` and `Reply::Error(ErrorCode)` to `500 {"error": <code>}`. Never leak `anyhow` strings.
-- Firmware link: `Reply::Error(ErrorCode)` with short codes (`cmd`, `servo`, `rgb`, …); a known request with short arguments is `0x83 cmd`, never a command with defaults.
+- NSH `Session`: same short codes on `Error.code`; never leak `anyhow` strings.
 - Typed enums at domain edges (`MotionError`, `CodecError`). Hardware recovery is explicit (`recover_bus`, PY32 VM EN readback); no silent success.
 
 **Async / state**

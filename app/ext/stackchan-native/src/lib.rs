@@ -1,22 +1,24 @@
 //! App-owned nshm (`nsh.json` `"dependencies"`): TSX imports `stackchan-native`.
 //!
-//! Hop/`Session` land here later. Do not depend on WebRTC. Keep `nsh-core` at
-//! the CLI's 0.8.1.
+//! Hop I/O is [`session::Session`] over `stackchan-link`. Do not depend on
+//! WebRTC. Keep `nsh-core` at the CLI's 0.8.1.
+
+mod health;
+mod runtime;
+mod session;
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+pub use health::{Audio, Health, Pose, Power, Wifi};
+pub use session::Session;
+
 /// What the nshm exports to TSX, imported from `stackchan-native`.
 #[native_module("stackchan-native")]
 fn native(registry: &mut Registry) {
-    registry
-        .register::<Badge>()
-        .module::<Format>()
-        .class::<Counter>();
+    registry.register::<Badge>().class::<Session>();
 }
 
-// A component: `<Badge label="…" onPress={…} />`. The function's doc comment
-// is the component's in TS, the fields' its props'.
 /// The props of [`Badge`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct BadgeProps {
@@ -42,49 +44,4 @@ pub fn Badge(props: BadgeProps, cx: Scope<BadgeEvent>) -> impl IntoElement {
         .active(|s| s.bg(move || theme().primary.opacity(0.9)))
         .on_press(move || cx.emit(BadgeEvent::Press))
         .child(text(props.label).text_color(move || theme().primary_foreground))
-}
-
-/// Text helpers.
-#[module]
-pub struct Format;
-
-// A module: `Format.times(3)`. The struct's doc comment is the module's in
-// TS (`#[module]` on it and on this block).
-#[module]
-impl Format {
-    /// "once", "twice", "3 times".
-    pub fn times(count: u32) -> String {
-        match count {
-            1 => "once".to_owned(),
-            2 => "twice".to_owned(),
-            n => format!("{n} times"),
-        }
-    }
-}
-
-/// A count kept in Rust.
-#[class]
-pub struct Counter {
-    count: u32,
-}
-
-// A class: `new Counter()`, `counter.increment()`, `counter.count`.
-#[class]
-impl Counter {
-    /// A counter at 0.
-    pub fn new() -> Self {
-        Counter { count: 0 }
-    }
-
-    /// Adds one; the new count.
-    pub fn increment(&mut self) -> u32 {
-        self.count += 1;
-        self.count
-    }
-
-    /// The count.
-    #[getter]
-    pub fn count(&self) -> u32 {
-        self.count
-    }
 }
