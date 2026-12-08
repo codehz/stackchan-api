@@ -62,7 +62,7 @@ impl From<esp_hal::i2c::master::Error> for Gc0308Error {
     }
 }
 
-/// Resets the sensor, applies the default table and configures RGB565
+/// Resets the sensor, applies the default table and configures YUV422
 /// streaming at the requested subsample ratio.
 pub fn init(i2c: &mut BoardI2c, delay: &mut Delay, vga: bool) -> Result<(), Gc0308Error> {
     delay.delay_ms(POWER_ON_DELAY_MS);
@@ -81,17 +81,25 @@ pub fn init(i2c: &mut BoardI2c, delay: &mut Delay, vga: bool) -> Result<(), Gc03
     }
     delay.delay_ms(DEFAULTS_SETTLE_MS);
 
-    // RGB565: low nibble of OUTPUT_FMT.
+    // YUV422 (YUYV): low nibble of OUTPUT_FMT. The sensor's YCbCr is what
+    // baseline JPEG needs, so the device never expands to RGB.
     select_page(i2c, 0)?;
-    update_bits(i2c, REG_OUTPUT_FMT, 0x0F, 0b0110)?;
-    set_output_size(i2c, vga)?;
-    if vga {
-        // 1:1 streaming outruns the CPU's internal-SRAM → PSRAM copy at full
-        // PCLK. Halve it for VGA (same bits esp32-camera sets on ESP32).
-        select_page(i2c, 0)?;
-        update_bits(i2c, REG_PCLK_DIV, 0x70, 0x10)?;
-    }
+    update_bits(i2c, REG_OUTPUT_FMT, 0x0F, 0b0010)?;
+    set_size(i2c, vga)?;
+    // Keep PCLK at half rate for both modes: 1:1 VGA streaming outruns the
+    // CPU's internal-SRAM → PSRAM copy at full PCLK, and rewriting the divider
+    // while the sensor streams wedges its SCCB slave (next init NACKs).
+    select_page(i2c, 0)?;
+    update_bits(i2c, REG_PCLK_DIV, 0x70, 0x10)?;
     Ok(())
+}
+
+/// Switch resolution without a sensor reset: window and subsample ratio only.
+/// Used to swap QVGA live ↔ VGA still while the sensor keeps streaming (the
+/// full [`init`] costs ~300 ms in reset-settle delays). PCLK stays put: see
+/// [`init`].
+pub fn set_size(i2c: &mut BoardI2c, vga: bool) -> Result<(), Gc0308Error> {
+    set_output_size(i2c, vga)
 }
 
 /// Same 648×488 window: VGA is 1:1 subsample, QVGA is 1/2 on both axes.

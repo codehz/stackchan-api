@@ -439,13 +439,15 @@ stateDiagram-v2
 
 ## 10. 摄像头
 
-- 直播分辨率 **320×240**（QVGA subsample）。快照临时切 **640×480**（GC0308 1:1 subsample）q95，拍完恢复。VGA 下 PCLK 减半（0x28 bits6:4 = 1）：1:1 的字节率超过 CPU 从内部 SRAM 搬到 PSRAM 的速度，全速时 GDMA 会耗尽描述符并停掉相机。
+- 直播分辨率 **320×240**（QVGA subsample）。快照临时切 **640×480**（GC0308 1:1 subsample）q95 4:2:0，拍完恢复。
+- 传感器输出 **YUV422（YUYV）**；JPEG 直接吃 Y/Cb/Cr，省掉 RGB565→RGB888（VGA 约 166 ms）和编码器的 RGB→YCbCr。编码输入大小从 921 KB 降到 614 KB。
+- 分辨率切换只写窗口/子采样寄存器（不软复位、不改 PCLK），约 5 ms；完整 `init` 的复位+settle 约 300 ms。PCLK 固定 1/2（0x28 bits6:4 = 1）：运行时改分频会让 GC0308 的 SCCB 从机挂死。
 - 帧缓冲在 PSRAM，双缓冲。核 1 采集 + JPEG。
 - 发布最新完整 JPEG 到共享槽；`link` 只取 latest，自己分片。慢网络不得在固件里排队多帧。
 - 目标 **5–12 fps**，JPEG 跟不上就降帧。
 - LCD **不**接摄像头预览。
 
-JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
+JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）对外不变。
 
 ---
 
@@ -542,7 +544,7 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 | RGB | `PUT /v1/rgb` 灯变，不破坏运动 |
 | 回归 | `DEBUG.md` 的 USB 烧录路径仍可用 |
 | 省电 | `serve` 无浏览器时 health `power.camera=false`；打开查看器后出画；关标签约 10 s 后相机再睡 |
-| 快照唤醒 | 相机睡着时 `snapshot` 仍返回 **640×480 q95** JPEG（可 >2 s）；失败约 8 s 内 503 |
+| 快照唤醒 | 相机已上电时 `snapshot` 返回 **640×480 q95 4:2:0** JPEG（约 1.3 s）；失败约 8 s 内 503。已知缺陷：相机 park 数分钟后 GC0308 不再 ACK SCCB（HEAD 同样复现），需复位设备 |
 | 灭屏 | 无相机：无 IP 时 5 min / 有 IP 后 30 s 不遥控则背光灭；`look` 或串口 `pose` 背光亮；打开 WebRTC 背光保持 |
 | 深空闲 | 停 `serve` 后 RGB 灭、舵机 VM EN 关；再 `serve` 后头回到断开前姿态（允许机械偏移） |
 

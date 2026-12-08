@@ -1,20 +1,25 @@
-//! GC0308 capture, RGB565 → JPEG, and the shared latest-frame slot.
+//! GC0308 capture, YUV422 → JPEG, and the shared latest-frame slot.
 //!
 //! Capture runs on the second core on a slave-mode LCD_CAM receiver. The
 //! GDMA bounces through a small internal-SRAM ring buffer; the capture
-//! thread copies each completed line out to the RGB888 scratch buffer in
-//! PSRAM while the sensor keeps streaming. Each frame is then baseline-JPEG
-//! encoded and the newest JPEG is published for the UDP hop.
+//! thread copies each completed line out to the PSRAM scratch buffer while
+//! the sensor keeps streaming. Each frame is then baseline-JPEG encoded and
+//! the newest JPEG is published for the UDP hop.
+//!
+//! The sensor streams YUV422 (YUYV) rather than RGB565: JPEG is YCbCr, so
+//! encoding from the sensor's own Y/Cb/Cr skips both the RGB565→RGB888
+//! expansion (≈166 ms for VGA) and the encoder's RGB→YCbCr conversion. It
+//! also halves the PSRAM buffer traffic.
 //!
 //! The DMA must not land directly in PSRAM: on the ESP32-S3 the GDMA loses
 //! bytes to PSRAM under concurrent cache/Wi-Fi traffic, which shifts the
-//! RGB565 byte stream and produces the "rainbow band" capture glitches.
+//! pixel byte stream and produces the "rainbow band" capture glitches.
 //! Internal SRAM absorbs those bus stalls (the same workaround esp32-camera
 //! uses for `CONFIG_CAMERA_PSRAM_DMA=n`).
 //!
 //! Live path is QVGA JPEG q60, paced by [`CAPTURE_INTERVAL`]. A `still` shot
-//! parks DMA, temporarily re-initialises the sensor at VGA (GC0308 1:1
-//! subsample, half PCLK), encodes one 640×480 frame at q95, then restores the
+//! parks DMA, retargets the sensor window at VGA (GC0308 1:1 subsample; PCLK
+//! stays at half rate), encodes one 640×480 frame at q95, then restores the
 //! live resolution. [`Size`] selects the live mode; select it while capture is
 //! parked ([`set_enabled(false)`]) so the capture thread can resize its
 //! scratch buffers before the sensor is re-initialised.
@@ -39,7 +44,7 @@ use esp_hal::system::Stack;
 use esp_hal::time::{Duration, Instant, Rate};
 use esp_println::println;
 use esp_rtos::CurrentThreadHandle;
-use jpeg_encoder::{ColorType, Encoder};
+use jpeg_encoder::{Encoder, ImageBuffer, JpegColorType, SamplingFactor};
 use static_cell::ConstStaticCell;
 
 use crate::bsp;
@@ -126,6 +131,8 @@ static STILL: AtomicBool = AtomicBool::new(false);
 /// Resolution used by the in-flight still shot; live capture uses [`SIZE`].
 static STILL_SIZE: AtomicU8 = AtomicU8::new(Size::Vga as u8);
 static STILL_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Resolution the sensor is currently programmed for.
+static SENSOR_SIZE: AtomicU8 = AtomicU8::new(Size::Qvga as u8);
 
 pub fn wanted() -> bool {
     WANTED.load(Ordering::Acquire)
@@ -135,6 +142,10 @@ pub fn clear_latest() {
     critical_section::with(|cs| *LATEST.borrow_ref_mut(cs) = None);
 }
 
+fn sensor_size() -> Size {
+    Size::from_u8(SENSOR_SIZE.load(Ordering::Acquire))
+}
+
 async fn init_sensor(size: Size) -> Result<(), &'static str> {
     let init = bsp::i2c::with_i2c(|i2c| {
         let mut delay = esp_hal::delay::Delay::new();
@@ -142,13 +153,39 @@ async fn init_sensor(size: Size) -> Result<(), &'static str> {
     })
     .await;
     match init {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(())) => {
+            SENSOR_SIZE.store(size as u8, Ordering::Release);
+            Ok(())
+        }
         Ok(Err(error)) => {
             println!("camera: gc0308 init failed: {error:?}");
             Err("camera")
         }
         Err(error) => {
             println!("camera: i2c failed: {error:?}");
+            Err("camera")
+        }
+    }
+}
+
+/// Retarget the running sensor at another resolution without the ~300 ms
+/// reset/settle of [`init_sensor`]; fall back to a full init on failure.
+async fn switch_sensor(size: Size) -> Result<(), &'static str> {
+    if sensor_size() == size {
+        return Ok(());
+    }
+    let changed = bsp::i2c::with_i2c(|i2c| gc0308::set_size(i2c, size == Size::Vga)).await;
+    match changed {
+        Ok(Ok(())) => {
+            SENSOR_SIZE.store(size as u8, Ordering::Release);
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            println!("camera: gc0308 switch failed: {error:?}, full init");
+            init_sensor(size).await
+        }
+        Err(error) => {
+            println!("camera: switch i2c failed: {error:?}");
             Err("camera")
         }
     }
@@ -196,22 +233,27 @@ pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
 /// at VGA, captures one 640×480 frame, restores the live resolution, and
 /// resumes so WebRTC can continue.
 pub async fn capture_still() -> Result<(), &'static str> {
+    let begun = Instant::now();
     println!("camera: still begin");
     if !WANTED.load(Ordering::Acquire) {
         println!("camera: still needs media on");
         return Err("camera");
     }
     pause_capture().await;
+    let parked = begun.elapsed();
     // Stills are always VGA; live streaming keeps its own (usually QVGA)
-    // mode. The sensor window is re-initialised while DMA is parked and is
-    // restored before live capture resumes.
+    // mode. The sensor window is retargeted while DMA is parked (no reset)
+    // and restored before live capture resumes.
     let live = size();
     let switch_live = live != Size::Vga;
+    let mut switch_ms = 0u64;
     if switch_live {
-        if let Err(error) = init_sensor(Size::Vga).await {
+        let at = Instant::now();
+        if let Err(error) = switch_sensor(Size::Vga).await {
             resume_live();
             return Err(error);
         }
+        switch_ms = at.elapsed().as_millis();
     }
     clear_latest();
     STILL_DONE.reset();
@@ -219,18 +261,26 @@ pub async fn capture_still() -> Result<(), &'static str> {
     STILL.store(true, Ordering::Release);
     PAUSED.store(false, Ordering::Release);
     let finished = embassy_time::with_timeout(WaitDuration::from_secs(6), STILL_DONE.wait()).await;
+    let shot_ms = begun.elapsed().as_millis();
     pause_capture().await;
     STILL.store(false, Ordering::Release);
+    let mut restore_ms = 0u64;
     if switch_live {
-        if let Err(error) = init_sensor(live).await {
+        let at = Instant::now();
+        if let Err(error) = switch_sensor(live).await {
             println!("camera: live restore failed: {error}");
             WANTED.store(false, Ordering::Release);
         }
+        restore_ms = at.elapsed().as_millis();
     }
     resume_live();
     match finished {
         Ok(()) => {
-            println!("camera: still done");
+            println!(
+                "camera: still done total={}ms park={}ms switch={switch_ms}ms shot={shot_ms}ms restore={restore_ms}ms",
+                begun.elapsed().as_millis(),
+                parked.as_millis()
+            );
             Ok(())
         }
         Err(_) => {
@@ -346,7 +396,6 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
 
     let mut camera = camera;
     let mut raw = alloc::vec::Vec::new();
-    let mut rgb = alloc::vec::Vec::new();
     let mut jpeg = alloc::vec::Vec::with_capacity(JPEG_CAPACITY);
     let mut seq = 0u32;
     let mut dropped = 0u32;
@@ -384,17 +433,9 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
         let width = size.width();
         let height = size.height();
         let frame_bytes = width * height * 2;
-        let rgb_len = width * height * 3;
-        // QVGA converts straight into RGB888 while draining; VGA cannot keep
-        // up with conversion and copies raw RGB565 first.
-        let direct = size == Size::Qvga;
-        if !direct && raw.len() < frame_bytes {
+        if raw.len() < frame_bytes {
             raw.resize(frame_bytes, 0);
             println!("camera: raw scratch {}B for {width}x{height}", raw.len());
-        }
-        if rgb.len() < rgb_len {
-            rgb.resize(rgb_len, 0);
-            println!("camera: rgb scratch {}B for {width}x{height}", rgb.len());
         }
         let quality = if still { STILL_QUALITY } else { JPEG_QUALITY };
 
@@ -406,6 +447,7 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
             next_capture = Instant::now() + CAPTURE_INTERVAL;
         }
 
+        let capture_at = Instant::now();
         let deadline = Instant::now() + CAPTURE_TIMEOUT;
         let mut transfer = match camera.receive(stream) {
             Ok(transfer) => transfer,
@@ -421,9 +463,8 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
         // was armed: the sensor free-runs, so the first bytes are an
         // arbitrary row. Wait for a vsync-only EOF, then start clean.
         // Phase 2 drains exactly one frame while the DMA keeps filling the
-        // internal bounce ring. QVGA converts inline; VGA copies raw RGB565
-        // and converts after DMA stops, so the drain loop stays at memcpy
-        // speed.
+        // internal bounce ring. The YUV422 bytes are copied verbatim, so the
+        // drain loop stays at memcpy speed for both sizes.
         let (filled, synced, skipped, sync_ms) = (|| {
             let mut skipped = 0usize;
             let mut synced = false;
@@ -461,20 +502,9 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
                         continue;
                     }
                     let take = core::cmp::min(chunk.len(), frame_bytes - filled);
-                    if direct {
-                        // A properly synced frame is even; odd leftovers mean
-                        // a short frame, so resync.
-                        if !take.is_multiple_of(2) {
-                            return (filled, synced, skipped, 0);
-                        }
-                        let out_start = filled / 2 * 3;
-                        let out_end = out_start + take / 2 * 3;
-                        rgb565_to_rgb888(&chunk[..take], &mut rgb[out_start..out_end]);
-                    } else {
-                        // Keep the DMA drain loop at memcpy speed; convert
-                        // after the transfer has stopped.
-                        raw[filled..filled + take].copy_from_slice(&chunk[..take]);
-                    }
+                    // YUV422 needs no expansion: keep the DMA drain at
+                    // memcpy speed and let the encoder read the raw pairs.
+                    raw[filled..filled + take].copy_from_slice(&chunk[..take]);
                     take
                 };
                 if transfer.consume(take) != take {
@@ -489,6 +519,7 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
         let (returned_camera, returned_stream) = transfer.stop();
         camera = returned_camera;
         stream = returned_stream;
+        let drain_ms = capture_at.elapsed().as_millis();
 
         if filled != frame_bytes {
             dropped = dropped.wrapping_add(1);
@@ -503,16 +534,18 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
         }
 
         let started = Instant::now();
-        if !direct {
-            rgb565_to_rgb888(&raw[..frame_bytes], &mut rgb[..rgb_len]);
-        }
         jpeg.clear();
-        match Encoder::new(&mut jpeg, quality).encode(
-            &rgb[..rgb_len],
-            width as u16,
-            height as u16,
-            ColorType::Rgb,
-        ) {
+        let mut encoder = Encoder::new(&mut jpeg, quality);
+        if still {
+            // Encoder::new picks 4:4:4 at q>=90; 4:2:0 is 2.25x fewer DCT
+            // blocks and the chroma loss is invisible in a snapshot.
+            encoder.set_sampling_factor(SamplingFactor::F_2_2);
+        }
+        match encoder.encode_image(Yuv422Image {
+            data: &raw[..frame_bytes],
+            width: width as u16,
+            height: height as u16,
+        }) {
             Ok(()) => {
                 seq = seq.wrapping_add(1);
                 let encoded_len = jpeg.len();
@@ -534,7 +567,7 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
                 hud::set_camera(true);
                 if still {
                     println!(
-                        "camera: still seq={seq} jpeg={encoded_len}B {width}x{height} encode={}us",
+                        "camera: still seq={seq} jpeg={encoded_len}B {width}x{height} drain={drain_ms}ms encode={}us",
                         started.elapsed().as_micros()
                     );
                     STILL.store(false, Ordering::Release);
@@ -580,15 +613,43 @@ fn make_stream() -> Result<DmaRxStreamBuf, esp_hal::dma::DmaBufError> {
     DmaRxStreamBuf::new(descriptors, buffer)
 }
 
-fn rgb565_to_rgb888(source: &[u8], destination: &mut [u8]) {
-    for (pixel, output) in source.chunks_exact(2).zip(destination.chunks_exact_mut(3)) {
-        // The LCD_CAM byte order default emits RGB565 high byte first.
-        let value = u16::from_be_bytes([pixel[0], pixel[1]]);
-        let r = ((value >> 11) & 0x1F) as u8;
-        let g = ((value >> 5) & 0x3F) as u8;
-        let b = (value & 0x1F) as u8;
-        output[0] = (r << 3) | (r >> 2);
-        output[1] = (g << 2) | (g >> 4);
-        output[2] = (b << 3) | (b >> 2);
+/// YUV422 (YUYV: four bytes per pixel pair, `Y0 Cb Y1 Cr`) as a JPEG YCbCr
+/// image source.
+///
+/// The GC0308 already streams YCbCr, so the encoder can read it directly and
+/// skip both the RGB565→RGB888 expansion and its own RGB→YCbCr math.
+struct Yuv422Image<'a> {
+    data: &'a [u8],
+    width: u16,
+    height: u16,
+}
+
+impl ImageBuffer for Yuv422Image<'_> {
+    fn get_jpeg_color_type(&self) -> JpegColorType {
+        JpegColorType::Ycbcr
+    }
+
+    fn width(&self) -> u16 {
+        self.width
+    }
+
+    fn height(&self) -> u16 {
+        self.height
+    }
+
+    fn fill_buffers(&self, y: u16, buffers: &mut [alloc::vec::Vec<u8>; 4]) {
+        let width = usize::from(self.width);
+        let start = usize::from(y) * width * 2;
+        let line = &self.data[start..start + width * 2];
+        for pair in line.chunks_exact(4) {
+            buffers[0].push(pair[0]);
+            buffers[0].push(pair[2]);
+            // One chroma sample covers the pair; 4:2:0 subsampling then takes
+            // every other row, so the duplicate is never encoded twice.
+            buffers[1].push(pair[1]);
+            buffers[1].push(pair[1]);
+            buffers[2].push(pair[3]);
+            buffers[2].push(pair[3]);
+        }
     }
 }
