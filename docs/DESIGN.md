@@ -15,7 +15,7 @@
 成功标准（v2，受信局域网、一个人操作时）：
 
 - 串口配好 Wi-Fi 后，中继能解析 `stackchan.local`（或 `--device`）并维持一个 hop 会话。
-- 电脑或手机打开中继页，看到约 320×240 的持续画面，并能拉一张 **QVGA q95** JPEG 快照（拍照时暂停直播）。
+- 电脑或手机打开中继页，看到约 320×240 的持续画面，并能拉一张 **VGA 640×480 q95** JPEG 快照（拍照时暂停直播，拍完恢复 QVGA 直播）。
 - 能绝对转头（偏航约 ±128°、俯仰 5°–85°），能按住让偏航连续转，松手或断线后头停。
 - 能听到现场声。在 **localhost 或 HTTPS** 下按住说话能从喇叭出声；纯 HTTP 局域网页可以看/转头，对讲会被浏览器拒绝（见 §13）。
 - 本机屏显示 IP / 姿态 / 电量，串口也能看到同一信息。相机热路径开启时背光常亮；无 DHCP IP 时 5 min 后关背光，拿到 IP 后改为 30 s 无本机串口/远程运动/RGB/PTT 则关背光。
@@ -205,7 +205,7 @@ flowchart LR
 | `07` | rgb | `r:u8`, `g:u8`, `b:u8` | 12 灯同色 |
 | `08` | ptt | `on:bool` | 开/关下行喇叭；开时静音上行 |
 | `09` | media | 位图 `u8`：bit0 camera、bit1 audio | 打开或关闭对应热路径 |
-| `0A` | still | （无） | 暂停直播 DMA，编一张 QVGA q95 JPEG，再恢复直播；回复 ack |
+| `0A` | still | （无） | 暂停直播 DMA，临时切到 VGA，编一张 640×480 q95 JPEG，再恢复直播分辨率；回复 ack |
 
 回复：
 
@@ -294,7 +294,7 @@ JPEG：一帧一个 `seq`，按 1200 字节切开。中继按 `seq` 拼；缺任
 - PTT：`getUserMedia` 接到 PeerConnection 音频发送；非 secure context 时按钮禁用并提示
 - RGB 色块
 - 显示 health：姿态、电量、设备 IP、中继统计
-- 拍照：`GET /v1/camera/snapshot`，页内显示 320×240 q95 JPEG（拍摄期间直播暂停）
+- 拍照：`GET /v1/camera/snapshot`，页内显示 640×480 q95 JPEG（拍摄期间直播暂停）
 
 Web 是默认调试入口，不是长期产品壳。未来专用客户端打同一套 `/v1`（或后加的本机 socket），不经浏览器。
 
@@ -305,7 +305,7 @@ Web 是默认调试入口，不是长期产品壳。未来专用客户端打同�
 | 方法 | 路径 | 语义 |
 |---|---|---|
 | GET | `/v1/health` | 新鲜（≤3 s）的设备 health + 中继字段；过期或无会话 → 503 |
-| GET | `/v1/camera/snapshot` | `image/jpeg` **320×240 q95**。中继发 hop `still`：固件暂停直播、拍一张、恢复 QVGA。无相机消费者时先 `media camera=true`。等待上限 **8 s**（命令）+ **10 s**（拼帧）；失败 503 `"camera"`。直播缓存不再当作快照 |
+| GET | `/v1/camera/snapshot` | `image/jpeg` **640×480 q95**。中继发 hop `still`：固件暂停直播、切 VGA 拍一张、恢复 QVGA 直播。无相机消费者时先 `media camera=true`。等待上限 **8 s**（命令）+ **10 s**（拼帧）；失败 503 `"camera"`。直播缓存不再当作快照 |
 | POST | `/v1/motion/look` | 原样转发 `look` |
 | POST | `/v1/motion/spin` | 原样转发 `spin` |
 | POST | `/v1/motion/stop` | 原样转发 `stop` |
@@ -346,7 +346,7 @@ Web 是默认调试入口，不是长期产品壳。未来专用客户端打同�
 ### 7.3 WebRTC
 
 - 库：[`webrtc`](https://github.com/webrtc-rs/webrtc)（纯 Rust）。
-- 视频：JPEG → VP8（oxideav-vp8），QVGA，设备出帧节奏（约 5–12 fps），不插帧。
+- 视频：JPEG → VP8（oxideav-vp8），QVGA，设备出帧节奏（约 5–12 fps），不插帧。快照 JPEG 为 VGA，不进 VP8。
 - 音频：PCM16 16 kHz ↔ Opus（opus-pure），20 ms。
 - ICE：只放 host 候选。一次 offer/answer，不 trickle。
 - 编码：全局一条视频轨、一条上行音频轨；每个浏览器一个 `PeerConnection`，共享同一 `TrackLocal`。
@@ -439,7 +439,7 @@ stateDiagram-v2
 
 ## 10. 摄像头
 
-- 工作分辨率 **320×240**。快照同分辨率 q95。GC0308 1:1 VGA subsample 在本板 LCD_CAM 上无 vsync，故不做 640×480。
+- 直播分辨率 **320×240**（QVGA subsample）。快照临时切 **640×480**（GC0308 1:1 subsample）q95，拍完恢复。VGA 下 PCLK 减半（0x28 bits6:4 = 1）：1:1 的字节率超过 CPU 从内部 SRAM 搬到 PSRAM 的速度，全速时 GDMA 会耗尽描述符并停掉相机。
 - 帧缓冲在 PSRAM，双缓冲。核 1 采集 + JPEG。
 - 发布最新完整 JPEG 到共享槽；`link` 只取 latest，自己分片。慢网络不得在固件里排队多帧。
 - 目标 **5–12 fps**，JPEG 跟不上就降帧。
@@ -499,7 +499,7 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 | 中继 VP8 编码失败 | 记日志，跳过该帧 |
 | 内存（设备） | 禁止为慢对端堆积 JPEG |
 
-容量假设（单设备、2.4 GHz）：1 条设备 hop + 中继侧 2 路 WebRTC。不承诺 ≥3 路高帧率。JPEG 典型 8–20 KB @ QVGA q60，UDP 约 8–17 个分片/帧。
+容量假设（单设备、2.4 GHz）：1 条设备 hop + 中继侧 2 路 WebRTC。不承诺 ≥3 路高帧率。JPEG 典型 8–20 KB @ QVGA q60，UDP 约 8–17 个分片/帧；VGA q95 快照约 50–120 KB，约 40–100 个分片。
 
 ---
 
@@ -542,7 +542,7 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 | RGB | `PUT /v1/rgb` 灯变，不破坏运动 |
 | 回归 | `DEBUG.md` 的 USB 烧录路径仍可用 |
 | 省电 | `serve` 无浏览器时 health `power.camera=false`；打开查看器后出画；关标签约 10 s 后相机再睡 |
-| 快照唤醒 | 相机睡着时 `snapshot` 仍返回 **320×240 q95** JPEG（可 >200 ms）；失败约 8 s 内 503 |
+| 快照唤醒 | 相机睡着时 `snapshot` 仍返回 **640×480 q95** JPEG（可 >2 s）；失败约 8 s 内 503 |
 | 灭屏 | 无相机：无 IP 时 5 min / 有 IP 后 30 s 不遥控则背光灭；`look` 或串口 `pose` 背光亮；打开 WebRTC 背光保持 |
 | 深空闲 | 停 `serve` 后 RGB 灭、舵机 VM EN 关；再 `serve` 后头回到断开前姿态（允许机械偏移） |
 
@@ -599,7 +599,7 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 
 宽限期 **10 s**：WebRTC 从 1→0、capture/ptt/play 结束后，对应轨保持开 10 s，抗重连抖动。
 
-**snapshot 例外**：`still`（QVGA q95）→ 等 JPEG → 若没有其他相机消费者则**立刻** `camera=false`，不走 10 s。命令上限 **8 s**、拼帧 **10 s**；超时 503 `"camera"`。直播期间拍照会暂停 DMA。GC0308 1:1 VGA subsample 在本板 LCD_CAM 上无 vsync。
+**snapshot 例外**：`still`（VGA 640×480 q95）→ 等 JPEG → 若没有其他相机消费者则**立刻** `camera=false`，不走 10 s。命令上限 **8 s**、拼帧 **10 s**；超时 503 `"camera"`。直播期间拍照会暂停 DMA，并在 VGA 与 QVGA 之间重新初始化 GC0308。
 
 `media_pump` 在两轨都关时不应空转解码：无 JPEG/PCM 可订阅即可。
 

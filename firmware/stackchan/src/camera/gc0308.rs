@@ -20,6 +20,7 @@ const REG_PAGE_SELECT: u8 = 0xFE;
 const REG_RESET: u8 = 0xFE;
 const REG_OUTPUT_FMT: u8 = 0x24;
 const REG_IO_OUTPUT: u8 = 0xF2;
+const REG_PCLK_DIV: u8 = 0x28;
 
 const REG_ROW_START_H: u8 = 0x05;
 const REG_ROW_START_L: u8 = 0x06;
@@ -61,9 +62,9 @@ impl From<esp_hal::i2c::master::Error> for Gc0308Error {
     }
 }
 
-/// Resets the sensor, applies the default table and configures QVGA
-/// RGB565 streaming.
-pub fn init(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), Gc0308Error> {
+/// Resets the sensor, applies the default table and configures RGB565
+/// streaming at the requested subsample ratio.
+pub fn init(i2c: &mut BoardI2c, delay: &mut Delay, vga: bool) -> Result<(), Gc0308Error> {
     delay.delay_ms(POWER_ON_DELAY_MS);
 
     let mut id = [0u8];
@@ -83,7 +84,13 @@ pub fn init(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), Gc0308Error> {
     // RGB565: low nibble of OUTPUT_FMT.
     select_page(i2c, 0)?;
     update_bits(i2c, REG_OUTPUT_FMT, 0x0F, 0b0110)?;
-    set_output_size(i2c, false)?;
+    set_output_size(i2c, vga)?;
+    if vga {
+        // 1:1 streaming outruns the CPU's internal-SRAM → PSRAM copy at full
+        // PCLK. Halve it for VGA (same bits esp32-camera sets on ESP32).
+        select_page(i2c, 0)?;
+        update_bits(i2c, REG_PCLK_DIV, 0x70, 0x10)?;
+    }
     Ok(())
 }
 

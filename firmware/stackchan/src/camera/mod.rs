@@ -12,9 +12,12 @@
 //! Internal SRAM absorbs those bus stalls (the same workaround esp32-camera
 //! uses for `CONFIG_CAMERA_PSRAM_DMA=n`).
 //!
-//! Live path is QVGA JPEG q60, paced by [`CAPTURE_INTERVAL`]. A `still`
-//! shot parks DMA, encodes one QVGA frame at q95, then resumes live.
-//! GC0308 1:1 subsample (VGA) produced no vsync on this LCD_CAM path.
+//! Live path is QVGA JPEG q60, paced by [`CAPTURE_INTERVAL`]. A `still` shot
+//! parks DMA, temporarily re-initialises the sensor at VGA (GC0308 1:1
+//! subsample, half PCLK), encodes one 640×480 frame at q95, then restores the
+//! live resolution. [`Size`] selects the live mode; select it while capture is
+//! parked ([`set_enabled(false)`]) so the capture thread can resize its
+//! scratch buffers before the sensor is re-initialised.
 
 pub mod gc0308;
 
@@ -22,7 +25,7 @@ mod gc0308_regs;
 
 use alloc::sync::Arc;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use critical_section::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
@@ -37,7 +40,7 @@ use esp_hal::time::{Duration, Instant, Rate};
 use esp_println::println;
 use esp_rtos::CurrentThreadHandle;
 use jpeg_encoder::{ColorType, Encoder};
-use static_cell::{ConstStaticCell, StaticCell};
+use static_cell::ConstStaticCell;
 
 use crate::bsp;
 use crate::hud;
@@ -45,20 +48,64 @@ use crate::hud;
 /// more than the live q60 path.
 static CAMERA_STACK: ConstStaticCell<Stack<{ 48 * 1024 }>> = ConstStaticCell::new(Stack::new());
 
-pub const FRAME_WIDTH: usize = 320;
-pub const FRAME_HEIGHT: usize = 240;
-const FRAME_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT * 2;
-const RGB_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT * 3;
+/// Capture resolution. The sensor window stays 648×488; VGA is the GC0308
+/// 1:1 subsample and also halves PCLK (the full-rate stream outruns the
+/// internal-SRAM → PSRAM copy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Size {
+    Qvga,
+    Vga,
+}
+
+impl Size {
+    pub const fn width(self) -> usize {
+        match self {
+            Self::Qvga => 320,
+            Self::Vga => 640,
+        }
+    }
+
+    pub const fn height(self) -> usize {
+        match self {
+            Self::Qvga => 240,
+            Self::Vga => 480,
+        }
+    }
+
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Vga,
+            _ => Self::Qvga,
+        }
+    }
+}
+
+static SIZE: AtomicU8 = AtomicU8::new(Size::Qvga as u8);
+
+pub fn size() -> Size {
+    Size::from_u8(SIZE.load(Ordering::Acquire))
+}
+
+/// Selects the capture size for the next sensor init. Park capture first:
+/// the capture thread resizes its RGB scratch buffer on wake.
+pub fn set_size(size: Size) {
+    SIZE.store(size as u8, Ordering::Release);
+}
+
 const JPEG_QUALITY: u8 = 60;
 const STILL_QUALITY: u8 = 95;
-const JPEG_CAPACITY: usize = 192 * 1024;
+/// Large enough for a VGA q95 still without a reallocation mid-encode.
+const JPEG_CAPACITY: usize = 512 * 1024;
 /// Minimum spacing between live captures. Still shots skip this pace.
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(100);
-/// One QVGA RGB565 line per bounce descriptor.
-const LINE_BYTES: usize = FRAME_WIDTH * 2;
-const BOUNCE_DESCRIPTORS: usize = 24;
-const BOUNCE_BYTES: usize = BOUNCE_DESCRIPTORS * LINE_BYTES;
-const CAPTURE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Bounce chunk size and count in internal SRAM. VGA streams ~4× the QVGA
+/// byte rate; the ring must absorb CPU/PSRAM stalls for a few milliseconds or
+/// GDMA hits DescriptorEmpty and stops (no further vsync EOF).
+const BOUNCE_CHUNK_BYTES: usize = 2048;
+const BOUNCE_DESCRIPTORS: usize = 32;
+const BOUNCE_BYTES: usize = BOUNCE_DESCRIPTORS * BOUNCE_CHUNK_BYTES;
+const CAPTURE_TIMEOUT: Duration = Duration::from_millis(3000);
 const PIXEL_CLOCK_HZ: u32 = 20_000_000;
 
 pub type CameraPeripherals = crate::bsp::CameraPins;
@@ -76,6 +123,8 @@ static WANTED: AtomicBool = AtomicBool::new(false);
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static STILL: AtomicBool = AtomicBool::new(false);
+/// Resolution used by the in-flight still shot; live capture uses [`SIZE`].
+static STILL_SIZE: AtomicU8 = AtomicU8::new(Size::Vga as u8);
 static STILL_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 pub fn wanted() -> bool {
@@ -86,6 +135,25 @@ pub fn clear_latest() {
     critical_section::with(|cs| *LATEST.borrow_ref_mut(cs) = None);
 }
 
+async fn init_sensor(size: Size) -> Result<(), &'static str> {
+    let init = bsp::i2c::with_i2c(|i2c| {
+        let mut delay = esp_hal::delay::Delay::new();
+        gc0308::init(i2c, &mut delay, size == Size::Vga)
+    })
+    .await;
+    match init {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
+            println!("camera: gc0308 init failed: {error:?}");
+            Err("camera")
+        }
+        Err(error) => {
+            println!("camera: i2c failed: {error:?}");
+            Err("camera")
+        }
+    }
+}
+
 /// Start or park JPEG capture. Do not cycle ALDO3: that NACKs GC0308.
 /// Skip-init after a long park leaves LCD_CAM with no vsync (`filled=0`).
 /// Re-init the sensor on each 0→1 instead; do not hammer SCCB on failure.
@@ -94,24 +162,10 @@ pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
         if WANTED.load(Ordering::Acquire) {
             return Ok(());
         }
-        println!("camera: enable init");
-        let init = bsp::i2c::with_i2c(|i2c| {
-            let mut delay = esp_hal::delay::Delay::new();
-            gc0308::init(i2c, &mut delay)
-        })
-        .await;
-        match init {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                println!("camera: gc0308 init failed: {error:?}");
-                Timer::after(WaitDuration::from_millis(500)).await;
-                return Err("camera");
-            }
-            Err(error) => {
-                println!("camera: i2c failed: {error:?}");
-                Timer::after(WaitDuration::from_millis(500)).await;
-                return Err("camera");
-            }
+        println!("camera: enable init size={:?}", size());
+        if let Err(error) = init_sensor(size()).await {
+            Timer::after(WaitDuration::from_millis(500)).await;
+            return Err(error);
         }
         WANTED.store(true, Ordering::Release);
         PAUSED.store(false, Ordering::Release);
@@ -138,8 +192,9 @@ pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
     }
 }
 
-/// One QVGA JPEG at still quality. Parks live DMA, then resumes so WebRTC
-/// can continue.
+/// One VGA JPEG at still quality. Parks live DMA, re-initialises the sensor
+/// at VGA, captures one 640×480 frame, restores the live resolution, and
+/// resumes so WebRTC can continue.
 pub async fn capture_still() -> Result<(), &'static str> {
     println!("camera: still begin");
     if !WANTED.load(Ordering::Acquire) {
@@ -147,13 +202,31 @@ pub async fn capture_still() -> Result<(), &'static str> {
         return Err("camera");
     }
     pause_capture().await;
+    // Stills are always VGA; live streaming keeps its own (usually QVGA)
+    // mode. The sensor window is re-initialised while DMA is parked and is
+    // restored before live capture resumes.
+    let live = size();
+    let switch_live = live != Size::Vga;
+    if switch_live {
+        if let Err(error) = init_sensor(Size::Vga).await {
+            resume_live();
+            return Err(error);
+        }
+    }
     clear_latest();
     STILL_DONE.reset();
+    STILL_SIZE.store(Size::Vga as u8, Ordering::Release);
     STILL.store(true, Ordering::Release);
     PAUSED.store(false, Ordering::Release);
     let finished = embassy_time::with_timeout(WaitDuration::from_secs(6), STILL_DONE.wait()).await;
     pause_capture().await;
     STILL.store(false, Ordering::Release);
+    if switch_live {
+        if let Err(error) = init_sensor(live).await {
+            println!("camera: live restore failed: {error}");
+            WANTED.store(false, Ordering::Release);
+        }
+    }
     resume_live();
     match finished {
         Ok(()) => {
@@ -232,6 +305,7 @@ pub fn start(
 }
 
 fn capture_thread(peripherals: CameraPeripherals) -> ! {
+    println!("camera: capture thread start");
     let config = CamConfig::default()
         .with_frequency(Rate::from_hz(PIXEL_CLOCK_HZ))
         .with_byte_order(ByteOrder::default())
@@ -259,16 +333,20 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
     };
 
     let mut stream = match make_stream() {
-        Ok(stream) => stream,
-        Err(()) => {
-            println!("camera: DMA bounce allocation failed");
+        Ok(stream) => {
+            println!("camera: dma ring {BOUNCE_BYTES}B/{BOUNCE_DESCRIPTORS} desc ready");
+            stream
+        }
+        Err(error) => {
+            println!("camera: DMA bounce allocation failed: {error:?}");
             hud::set_camera(false);
             park()
         }
     };
 
     let mut camera = camera;
-    let mut rgb = alloc::vec![0u8; RGB_BYTES];
+    let mut raw = alloc::vec::Vec::new();
+    let mut rgb = alloc::vec::Vec::new();
     let mut jpeg = alloc::vec::Vec::with_capacity(JPEG_CAPACITY);
     let mut seq = 0u32;
     let mut dropped = 0u32;
@@ -298,9 +376,26 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
         }
         CAPTURING.store(true, Ordering::Release);
 
-        let width = FRAME_WIDTH;
-        let height = FRAME_HEIGHT;
-        let frame_bytes = FRAME_BYTES;
+        let size = if still {
+            Size::from_u8(STILL_SIZE.load(Ordering::Acquire))
+        } else {
+            size()
+        };
+        let width = size.width();
+        let height = size.height();
+        let frame_bytes = width * height * 2;
+        let rgb_len = width * height * 3;
+        // QVGA converts straight into RGB888 while draining; VGA cannot keep
+        // up with conversion and copies raw RGB565 first.
+        let direct = size == Size::Qvga;
+        if !direct && raw.len() < frame_bytes {
+            raw.resize(frame_bytes, 0);
+            println!("camera: raw scratch {}B for {width}x{height}", raw.len());
+        }
+        if rgb.len() < rgb_len {
+            rgb.resize(rgb_len, 0);
+            println!("camera: rgb scratch {}B for {width}x{height}", rgb.len());
+        }
         let quality = if still { STILL_QUALITY } else { JPEG_QUALITY };
 
         if !still {
@@ -325,59 +420,72 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
         // Phase 1 drops the partial frame that was in flight when the DMA
         // was armed: the sensor free-runs, so the first bytes are an
         // arbitrary row. Wait for a vsync-only EOF, then start clean.
-        // Phase 2 copies exactly one frame into `rgb` while the DMA keeps
-        // filling the internal bounce ring, which is what makes the capture
-        // immune to PSRAM bus stalls.
-        let filled = (|| {
+        // Phase 2 drains exactly one frame while the DMA keeps filling the
+        // internal bounce ring. QVGA converts inline; VGA copies raw RGB565
+        // and converts after DMA stops, so the drain loop stays at memcpy
+        // speed.
+        let (filled, synced, skipped, sync_ms) = (|| {
+            let mut skipped = 0usize;
+            let mut synced = false;
             loop {
                 let (chunk_len, eof) = {
                     let (chunk, eof) = transfer.peek_until_eof();
                     (chunk.len(), eof)
                 };
                 if chunk_len != 0 {
+                    skipped += chunk_len;
                     transfer.consume(chunk_len);
                 } else if eof {
                     transfer.consume(0);
                 }
                 if eof {
+                    synced = true;
                     break;
                 }
                 if Instant::now() >= deadline {
-                    return 0;
+                    return (0, synced, skipped, 0);
                 }
                 core::hint::spin_loop();
             }
 
+            let sync_done = Instant::now();
             let mut filled = 0usize;
             while filled < frame_bytes {
                 let take = {
                     let chunk = transfer.peek();
                     if chunk.is_empty() {
                         if Instant::now() >= deadline {
-                            return 0;
+                            return (filled, synced, skipped, 0);
                         }
                         core::hint::spin_loop();
                         continue;
                     }
                     let take = core::cmp::min(chunk.len(), frame_bytes - filled);
-                    // A line is 640 bytes, so a properly synced frame is
-                    // even. Odd leftovers mean a short frame; resync.
-                    if !take.is_multiple_of(2) {
-                        return 0;
+                    if direct {
+                        // A properly synced frame is even; odd leftovers mean
+                        // a short frame, so resync.
+                        if !take.is_multiple_of(2) {
+                            return (filled, synced, skipped, 0);
+                        }
+                        let out_start = filled / 2 * 3;
+                        let out_end = out_start + take / 2 * 3;
+                        rgb565_to_rgb888(&chunk[..take], &mut rgb[out_start..out_end]);
+                    } else {
+                        // Keep the DMA drain loop at memcpy speed; convert
+                        // after the transfer has stopped.
+                        raw[filled..filled + take].copy_from_slice(&chunk[..take]);
                     }
-                    let out_start = filled / 2 * 3;
-                    let out_end = out_start + take / 2 * 3;
-                    rgb565_to_rgb888(&chunk[..take], &mut rgb[out_start..out_end]);
                     take
                 };
                 if transfer.consume(take) != take {
-                    return 0;
+                    return (filled, synced, skipped, 0);
                 }
                 filled += take;
             }
-            filled
+            (filled, synced, skipped, sync_done.elapsed().as_millis())
         })();
 
+        let camera_stopped = transfer.is_done();
         let (returned_camera, returned_stream) = transfer.stop();
         camera = returned_camera;
         stream = returned_stream;
@@ -387,7 +495,7 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
             resume_drops = resume_drops.wrapping_add(1);
             if resume_drops <= 5 || dropped == 1 || dropped.is_multiple_of(30) {
                 println!(
-                    "camera: capture resync (dropped={dropped} filled={filled} need={frame_bytes} resume_drops={resume_drops} after={}ms)",
+                    "camera: capture resync (dropped={dropped} filled={filled} need={frame_bytes} synced={synced} skipped={skipped} stopped={camera_stopped} sync_ms={sync_ms} size={width}x{height} resume_drops={resume_drops} after={}ms)",
                     resume_at.elapsed().as_millis()
                 );
             }
@@ -395,8 +503,10 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
         }
 
         let started = Instant::now();
+        if !direct {
+            rgb565_to_rgb888(&raw[..frame_bytes], &mut rgb[..rgb_len]);
+        }
         jpeg.clear();
-        let rgb_len = width * height * 3;
         match Encoder::new(&mut jpeg, quality).encode(
             &rgb[..rgb_len],
             width as u16,
@@ -432,7 +542,7 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
                     STILL_DONE.signal(());
                 } else if first_after_resume || seq == 1 || seq.is_multiple_of(30) {
                     println!(
-                        "camera: seq={seq} jpeg={encoded_len}B encode={}us resume={}ms drops={resume_drops}",
+                        "camera: seq={seq} jpeg={encoded_len}B {width}x{height} encode={}us resume={}ms drops={resume_drops}",
                         started.elapsed().as_micros(),
                         resume_at.elapsed().as_millis()
                     );
@@ -454,16 +564,20 @@ fn park() -> ! {
     }
 }
 
-fn make_stream() -> Result<DmaRxStreamBuf, ()> {
-    static DESCRIPTORS: StaticCell<BounceDescriptors> = StaticCell::new();
-    static BUFFER: StaticCell<BounceBuffer> = StaticCell::new();
-    let descriptors = DESCRIPTORS.init(BounceDescriptors(
-        [const { DmaDescriptor::EMPTY }; BOUNCE_DESCRIPTORS],
-    ));
-    let buffer = BUFFER.init(BounceBuffer([0; BOUNCE_BYTES]));
+fn make_stream() -> Result<DmaRxStreamBuf, esp_hal::dma::DmaBufError> {
+    // `ConstStaticCell` builds both arrays in place: a `[0; 64 KiB]` temporary
+    // would overflow the capture thread's 48 KiB stack before `make_stream`
+    // could log anything.
+    static DESCRIPTORS: ConstStaticCell<BounceDescriptors> = ConstStaticCell::new(
+        BounceDescriptors([const { DmaDescriptor::EMPTY }; BOUNCE_DESCRIPTORS]),
+    );
+    static BUFFER: ConstStaticCell<BounceBuffer> =
+        ConstStaticCell::new(BounceBuffer([0; BOUNCE_BYTES]));
+    let descriptors = DESCRIPTORS.take();
+    let buffer = BUFFER.take();
     let descriptors = unsafe { DmaAlignedMut::new_unchecked(&mut descriptors.0[..]) };
     let buffer = unsafe { DmaAlignedMut::new_unchecked(&mut buffer.0[..]) };
-    DmaRxStreamBuf::new(descriptors, buffer).map_err(|_| ())
+    DmaRxStreamBuf::new(descriptors, buffer)
 }
 
 fn rgb565_to_rgb888(source: &[u8], destination: &mut [u8]) {

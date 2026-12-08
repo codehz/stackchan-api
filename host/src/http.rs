@@ -183,6 +183,11 @@ async fn snapshot(State(app): State<Arc<App>>) -> Response {
                         still_pending = false;
                         match result {
                             Ok(reply) if device_error(&reply).is_none() => {
+                                // The still JPEG is published before the ack;
+                                // take the latest frame instead of an older live one.
+                                if let Some(jpeg) = jpeg_rx.borrow().clone() {
+                                    best = Some(jpeg);
+                                }
                                 if best.is_some() {
                                     return best;
                                 }

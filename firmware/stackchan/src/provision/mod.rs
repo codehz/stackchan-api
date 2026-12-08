@@ -24,7 +24,7 @@ const LINE_MAX: usize = 96;
 #[embassy_executor::task]
 pub async fn cli_task(mut usb: UsbSerialJtag<'static, Blocking>, mut store: Option<Store>) -> ! {
     println!(
-        "serial: wifi show|set|clear, camera sleep|test, servo read|cycle [ms], look <yaw> <pitch> [speed], spin <vel>, stop, home, pose, reboot"
+        "serial: wifi show|set|clear, camera sleep|size qvga|vga|test [qvga|vga]|still, servo read|cycle [ms], look <yaw> <pitch> [speed], spin <vel>, stop, home, pose, reboot"
     );
 
     let mut line = [0u8; LINE_MAX];
@@ -89,33 +89,90 @@ async fn handle_line(bytes: &[u8], store: &mut Option<Store>) {
 }
 
 async fn handle_camera(args: &str) {
-    match args {
-        "sleep" => match camera::set_enabled(false).await {
+    let mut words = args.split_ascii_whitespace();
+    match (words.next(), words.next()) {
+        (Some("sleep"), None) => match camera::set_enabled(false).await {
             Ok(()) => println!("camera: parked"),
             Err(error) => println!("err: camera {error}"),
         },
-        "test" => {
+        (Some("size"), value) => {
+            let Some(size) = parse_size(value) else {
+                println!("err: usage: camera size qvga|vga");
+                return;
+            };
             let _ = camera::set_enabled(false).await;
+            camera::set_size(size);
+            println!(
+                "camera: size {size:?} {}x{} (parked, test or media to apply)",
+                size.width(),
+                size.height()
+            );
+        }
+        (Some("still"), None) => {
+            if !camera::wanted()
+                && let Err(error) = camera::set_enabled(true).await
+            {
+                println!("err: camera {error}");
+                return;
+            }
+            let started = embassy_time::Instant::now();
+            match camera::capture_still().await {
+                Ok(()) => match camera::latest() {
+                    Some((seq, jpeg)) => println!(
+                        "camera: still frame after {} ms seq={seq} jpeg={}B",
+                        started.elapsed().as_millis(),
+                        jpeg.len()
+                    ),
+                    None => println!("camera: still frame missing"),
+                },
+                Err(error) => println!("err: camera {error}"),
+            }
+        }
+        (Some("test"), value) => {
+            let size = match value {
+                None => camera::size(),
+                Some(value) => match parse_size(Some(value)) {
+                    Some(size) => size,
+                    None => {
+                        println!("err: usage: camera test [qvga|vga]");
+                        return;
+                    }
+                },
+            };
+            let _ = camera::set_enabled(false).await;
+            camera::set_size(size);
             Timer::after(Duration::from_millis(1000)).await;
+            camera::clear_latest();
             let started = embassy_time::Instant::now();
             match camera::set_enabled(true).await {
                 Ok(()) => {
-                    let deadline = started + Duration::from_secs(3);
+                    let deadline = started + Duration::from_secs(10);
                     while camera::latest().is_none() && embassy_time::Instant::now() < deadline {
                         Timer::after(Duration::from_millis(1)).await;
                     }
                     match camera::latest() {
-                        Some(_) => println!(
-                            "camera: first frame after {} ms",
-                            started.elapsed().as_millis()
+                        Some((seq, jpeg)) => println!(
+                            "camera: first frame after {} ms seq={seq} jpeg={}B {}x{}",
+                            started.elapsed().as_millis(),
+                            jpeg.len(),
+                            size.width(),
+                            size.height()
                         ),
-                        None => println!("camera: first frame timeout after 3000 ms"),
+                        None => println!("camera: first frame timeout after 10000 ms"),
                     }
                 }
                 Err(error) => println!("err: camera {error}"),
             }
         }
-        _ => println!("err: usage: camera sleep|test"),
+        _ => println!("err: usage: camera sleep|size qvga|vga|test [qvga|vga]|still"),
+    }
+}
+
+fn parse_size(value: Option<&str>) -> Option<camera::Size> {
+    match value {
+        Some("qvga") => Some(camera::Size::Qvga),
+        Some("vga") => Some(camera::Size::Vga),
+        _ => None,
     }
 }
 
