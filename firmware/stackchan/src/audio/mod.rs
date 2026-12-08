@@ -165,6 +165,11 @@ pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
         if WANTED.load(Ordering::Acquire) {
             return Ok(());
         }
+        if AUDIO_READY.load(Ordering::Acquire) {
+            WANTED.store(true, Ordering::Release);
+            crate::hud::set_audio_power(true);
+            return Ok(());
+        }
         let result = crate::bsp::i2c::with_i2c(|i2c| {
             let mut delay = Delay::new();
             codecs::init_es7210(i2c, &mut delay)?;

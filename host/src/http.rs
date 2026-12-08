@@ -82,6 +82,7 @@ impl App {
             || state
                 .last_aud
                 .is_some_and(|at| now.duration_since(at) < MEDIA_GRACE);
+        self.device.set_jpeg_live(want_cam);
         if want_cam == state.camera && want_aud == state.audio {
             return;
         }
@@ -91,7 +92,6 @@ impl App {
         );
         match self.device.media(want_cam, want_aud).await {
             Ok(reply) if device_error(&reply).is_none() => {
-                self.device.set_jpeg_live(want_cam);
                 state.camera = want_cam;
                 state.audio = want_aud;
                 eprintln!("media: ack camera={want_cam} audio={want_aud}");
@@ -426,7 +426,10 @@ async fn offer(State(app): State<Arc<App>>, Json(body): Json<OfferBody>) -> Resp
         .answer_offer(body.sdp, app.device.clone(), Arc::clone(&app.ptt))
         .await
     {
-        Ok(sdp) => Json(json!({ "sdp": sdp, "type": "answer" })).into_response(),
+        Ok(sdp) => {
+            app.sync_media().await;
+            Json(json!({ "sdp": sdp, "type": "answer" })).into_response()
+        }
         Err(error) => {
             eprintln!("webrtc offer: {error:#}");
             json_error(StatusCode::SERVICE_UNAVAILABLE, "webrtc")

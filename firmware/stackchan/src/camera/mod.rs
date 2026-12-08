@@ -81,7 +81,6 @@ static LATEST: Mutex<RefCell<Option<LatestFrame>>> = Mutex::new(RefCell::new(Non
 static FRAME_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static WANTED: AtomicBool = AtomicBool::new(false);
 static CAPTURING: AtomicBool = AtomicBool::new(false);
-static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 pub fn wanted() -> bool {
     WANTED.load(Ordering::Acquire)
@@ -92,34 +91,31 @@ pub fn clear_latest() {
 }
 
 /// Start or park JPEG capture. Do not cycle ALDO3: that NACKs GC0308.
+/// Skip-init after a long park leaves LCD_CAM with no vsync (`filled=0`).
+/// Re-init the sensor on each 0→1 instead; do not hammer SCCB on failure.
 pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
     if on {
         if WANTED.load(Ordering::Acquire) {
             return Ok(());
         }
-        if !INITIALIZED.load(Ordering::Acquire) {
-            println!("camera: enable init");
-            let init = bsp::i2c::with_i2c(|i2c| {
-                let mut delay = esp_hal::delay::Delay::new();
-                gc0308::init(i2c, &mut delay)
-            })
-            .await;
-            match init {
-                Ok(Ok(())) => INITIALIZED.store(true, Ordering::Release),
-                Ok(Err(error)) => {
-                    println!("camera: gc0308 init failed: {error:?}");
-                    return Err("camera");
-                }
-                Err(error) => {
-                    println!("camera: i2c failed: {error:?}");
-                    return Err("camera");
-                }
+        println!("camera: enable init");
+        let init = bsp::i2c::with_i2c(|i2c| {
+            let mut delay = esp_hal::delay::Delay::new();
+            gc0308::init(i2c, &mut delay)
+        })
+        .await;
+        match init {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                println!("camera: gc0308 init failed: {error:?}");
+                Timer::after(WaitDuration::from_millis(500)).await;
+                return Err("camera");
             }
-        } else {
-            println!(
-                "camera: enable skip-init capturing={}",
-                CAPTURING.load(Ordering::Acquire)
-            );
+            Err(error) => {
+                println!("camera: i2c failed: {error:?}");
+                Timer::after(WaitDuration::from_millis(500)).await;
+                return Err("camera");
+            }
         }
         WANTED.store(true, Ordering::Release);
         hud::set_camera_power(true);
@@ -139,14 +135,10 @@ pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
         if CAPTURING.load(Ordering::Acquire) {
             println!("camera: park still capturing after 500 ms");
         }
+        hud::set_camera(false);
         hud::set_camera_power(false);
         Ok(())
     }
-}
-
-/// Record the sensor initialization performed during boot.
-pub fn mark_initialized(initialized: bool) {
-    INITIALIZED.store(initialized, Ordering::Release);
 }
 
 /// Latest encoded frame: sequence number and a shared JPEG.
@@ -248,37 +240,6 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
                 println!("camera: dma park seq={seq} dropped={dropped}");
             }
             CAPTURING.store(false, Ordering::Release);
-            // receive/stop must keep running while JPEG is parked. A long
-            // unarmed gap makes the next live receive see no vsync
-            // (filled=0 for the whole 3 s snapshot budget).
-            let deadline = Instant::now() + Duration::from_millis(80);
-            match camera.receive(stream) {
-                Ok(mut transfer) => {
-                    loop {
-                        let (chunk_len, eof) = {
-                            let (chunk, eof) = transfer.peek_until_eof();
-                            (chunk.len(), eof)
-                        };
-                        if chunk_len != 0 {
-                            transfer.consume(chunk_len);
-                        } else if eof {
-                            transfer.consume(0);
-                        }
-                        if eof || Instant::now() >= deadline {
-                            break;
-                        }
-                        core::hint::spin_loop();
-                    }
-                    let (returned_camera, returned_stream) = transfer.stop();
-                    camera = returned_camera;
-                    stream = returned_stream;
-                }
-                Err((error, returned_camera, returned_stream)) => {
-                    println!("camera: keepalive receive failed: {error:?}");
-                    camera = returned_camera;
-                    stream = returned_stream;
-                }
-            }
             CurrentThreadHandle::get().delay_until(Instant::now() + Duration::from_millis(50));
             continue;
         }

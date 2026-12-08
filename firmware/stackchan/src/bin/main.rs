@@ -62,14 +62,8 @@ async fn main(spawner: Spawner) -> ! {
         Err(error) => println!("py32: servo power failed: {error:?}"),
     }
     match camera::gc0308::init(&mut i2c, &mut delay) {
-        Ok(()) => {
-            camera::mark_initialized(true);
-            println!("camera: GC0308 ready");
-        }
-        Err(error) => {
-            camera::mark_initialized(false);
-            println!("camera: init failed: {error:?}");
-        }
+        Ok(()) => println!("camera: GC0308 ready"),
+        Err(error) => println!("camera: init failed: {error:?}"),
     }
 
     match audio::setup(board.audio) {

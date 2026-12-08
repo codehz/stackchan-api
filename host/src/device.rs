@@ -103,8 +103,8 @@ impl Device {
     }
 
     pub fn set_jpeg_live(&self, live: bool) {
-        self.inner.jpeg_live.store(live, Ordering::Release);
-        if !live {
+        let was = self.inner.jpeg_live.swap(live, Ordering::AcqRel);
+        if !live && was {
             let _ = self.inner.jpeg.send_replace(None);
         }
     }
@@ -428,9 +428,6 @@ fn handle_udp(
     match header.kind {
         MediaKind::Control => None,
         MediaKind::Jpeg => {
-            if !inner.jpeg_live.load(Ordering::Acquire) {
-                return None;
-            }
             if let Some(frame) = assembler.push(header, payload) {
                 inner.udp_frames.fetch_add(1, Ordering::Relaxed);
                 let _ = inner.jpeg.send_replace(Some(frame));
