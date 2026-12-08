@@ -223,11 +223,16 @@ async fn drive_session(
                 }
             }
             Either4::First(Err(_)) => {}
-            Either4::Second(()) => {
-                if let (Some(endpoint), Some((seq, jpeg))) = (*session, camera::latest()) {
+            Either4::Second(()) => match (*session, camera::latest()) {
+                (Some(endpoint), Some((seq, jpeg))) => {
+                    if seq == 1 || seq.is_multiple_of(30) {
+                        println!("link: jpeg seq={seq} {}B", jpeg.len());
+                    }
                     send_jpeg(udp, endpoint, seq as u16, jpeg.as_slice(), datagram);
                 }
-            }
+                (None, _) => println!("link: frame with no session"),
+                (Some(_), None) => println!("link: frame signal with no jpeg"),
+            },
             Either4::Third(WaitResult::Message(chunk)) => {
                 if let Some(endpoint) = *session
                     && let Some(len) = proto::write_pcm(MediaKind::PcmUp, pcm_seq, &chunk, datagram)
@@ -350,9 +355,11 @@ fn send_jpeg(
     let count = proto::jpeg_frag_count(jpeg.len());
     for frag_idx in 0..count {
         let Some(len) = proto::write_jpeg_fragment(seq, jpeg, frag_idx, datagram) else {
+            println!("link: jpeg encode fail seq={seq} frag={frag_idx}/{count}");
             return;
         };
         if !try_send_udp(udp, &datagram[..len], dest) {
+            println!("link: jpeg udp drop seq={seq} frag={frag_idx}/{count}");
             return;
         }
     }

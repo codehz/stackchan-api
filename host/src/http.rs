@@ -85,13 +85,16 @@ impl App {
         if want_cam == state.camera && want_aud == state.audio {
             return;
         }
+        eprintln!(
+            "media: set camera {want_cam} audio {want_aud} (was {} {})",
+            state.camera, state.audio
+        );
         match self.device.media(want_cam, want_aud).await {
             Ok(reply) if device_error(&reply).is_none() => {
-                if !want_cam {
-                    self.device.clear_jpeg();
-                }
+                self.device.set_jpeg_live(want_cam);
                 state.camera = want_cam;
                 state.audio = want_aud;
+                eprintln!("media: ack camera={want_cam} audio={want_aud}");
             }
             Ok(reply) => {
                 if let Some(code) = device_error(&reply) {
@@ -141,12 +144,19 @@ async fn health(State(app): State<Arc<App>>) -> Response {
 
 async fn snapshot(State(app): State<Arc<App>>) -> Response {
     if let Some(jpeg) = app.device.snapshot_jpeg() {
+        eprintln!("snapshot: cache {}B", jpeg.len());
         return (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response();
     }
+    let started = Instant::now();
+    eprintln!("snapshot: waking");
     app.snapshot_holds.fetch_add(1, Ordering::AcqRel);
     app.device.clear_jpeg();
     let mut jpeg_rx = app.device.subscribe_jpeg();
     app.sync_media().await;
+    eprintln!(
+        "snapshot: media requested after {}ms",
+        started.elapsed().as_millis()
+    );
     let woke = tokio::time::timeout(SNAPSHOT_WAKE, async {
         loop {
             if jpeg_rx.changed().await.is_err() {
@@ -155,6 +165,7 @@ async fn snapshot(State(app): State<Arc<App>>) -> Response {
             if let Some(jpeg) = jpeg_rx.borrow().clone() {
                 return Some(jpeg);
             }
+            eprintln!("snapshot: jpeg watch None");
         }
     })
     .await
@@ -164,9 +175,20 @@ async fn snapshot(State(app): State<Arc<App>>) -> Response {
     app.sync_media().await;
     match woke {
         Some(jpeg) => {
+            eprintln!(
+                "snapshot: jpeg {}B in {}ms",
+                jpeg.len(),
+                started.elapsed().as_millis()
+            );
             (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response()
         }
-        None => json_error(StatusCode::SERVICE_UNAVAILABLE, "camera"),
+        None => {
+            eprintln!(
+                "snapshot: timeout after {}ms",
+                started.elapsed().as_millis()
+            );
+            json_error(StatusCode::SERVICE_UNAVAILABLE, "camera")
+        }
     }
 }
 

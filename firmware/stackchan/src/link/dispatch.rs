@@ -82,6 +82,7 @@ pub(super) async fn dispatch(command: Command, ptt: &mut bool) -> Reply {
             camera,
             audio: audio_on,
         } => {
+            println!("link: media camera={camera} audio={audio_on}");
             match power::set_media(camera, audio_on).await {
                 Ok(()) => Reply::Ack,
                 Err("camera") => Reply::Error(ErrorCode::Camera),

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,6 +51,7 @@ struct Inner {
     target: Mutex<String>,
     udp_frames: AtomicU64,
     udp_drops: AtomicU64,
+    jpeg_live: AtomicBool,
 }
 
 struct Pending {
@@ -84,6 +85,7 @@ impl Device {
             target: Mutex::new(String::new()),
             udp_frames: AtomicU64::new(0),
             udp_drops: AtomicU64::new(0),
+            jpeg_live: AtomicBool::new(false),
         });
         tokio::spawn(supervisor(inner.clone(), host, command_rx, pcm_down_rx));
         Self { inner }
@@ -94,7 +96,17 @@ impl Device {
     }
 
     pub fn snapshot_jpeg(&self) -> Option<Vec<u8>> {
+        if !self.inner.jpeg_live.load(Ordering::Acquire) {
+            return None;
+        }
         self.inner.jpeg.borrow().clone()
+    }
+
+    pub fn set_jpeg_live(&self, live: bool) {
+        self.inner.jpeg_live.store(live, Ordering::Release);
+        if !live {
+            let _ = self.inner.jpeg.send_replace(None);
+        }
     }
 
     pub fn health(&self) -> Option<Value> {
@@ -192,6 +204,7 @@ async fn supervisor(
             Err(error) => eprintln!("device: {error:#}"),
         }
         let _ = inner.jpeg.send_replace(None);
+        inner.jpeg_live.store(false, Ordering::Release);
         let _ = inner.health.send_replace(None);
         inner.target.lock().await.clear();
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -415,6 +428,9 @@ fn handle_udp(
     match header.kind {
         MediaKind::Control => None,
         MediaKind::Jpeg => {
+            if !inner.jpeg_live.load(Ordering::Acquire) {
+                return None;
+            }
             if let Some(frame) = assembler.push(header, payload) {
                 inner.udp_frames.fetch_add(1, Ordering::Relaxed);
                 let _ = inner.jpeg.send_replace(Some(frame));
@@ -596,6 +612,7 @@ mod tests {
             target: Mutex::new(String::new()),
             udp_frames: AtomicU64::new(0),
             udp_drops: AtomicU64::new(0),
+            jpeg_live: AtomicBool::new(false),
         });
         (inner, command_rx, pcm_down_rx)
     }

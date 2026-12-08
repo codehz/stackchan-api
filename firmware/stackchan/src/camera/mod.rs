@@ -94,7 +94,11 @@ pub fn clear_latest() {
 /// Start or park JPEG capture. Do not cycle ALDO3: that NACKs GC0308.
 pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
     if on {
+        if WANTED.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if !INITIALIZED.load(Ordering::Acquire) {
+            println!("camera: enable init");
             let init = bsp::i2c::with_i2c(|i2c| {
                 let mut delay = esp_hal::delay::Delay::new();
                 gc0308::init(i2c, &mut delay)
@@ -111,20 +115,29 @@ pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
                     return Err("camera");
                 }
             }
+        } else {
+            println!(
+                "camera: enable skip-init capturing={}",
+                CAPTURING.load(Ordering::Acquire)
+            );
         }
-        // The sensor stays powered and free-runs while DMA capture is parked.
-        // Reapplying reset/default registers on resume only discards frames.
         WANTED.store(true, Ordering::Release);
         hud::set_camera_power(true);
         Ok(())
     } else {
+        let was_wanted = WANTED.load(Ordering::Acquire);
+        let capturing = CAPTURING.load(Ordering::Acquire);
         WANTED.store(false, Ordering::Release);
         clear_latest();
+        println!("camera: park wanted={was_wanted} capturing={capturing}");
         for _ in 0..25 {
             if !CAPTURING.load(Ordering::Acquire) {
                 break;
             }
             Timer::after(WaitDuration::from_millis(20)).await;
+        }
+        if CAPTURING.load(Ordering::Acquire) {
+            println!("camera: park still capturing after 500 ms");
         }
         hud::set_camera_power(false);
         Ok(())
@@ -223,12 +236,58 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
     let mut seq = 0u32;
     let mut dropped = 0u32;
     let mut next_capture = Instant::now();
+    let mut parked = true;
+    let mut resume_at = Instant::now();
+    let mut resume_drops = 0u32;
+    let mut first_after_resume = false;
 
     loop {
         if !WANTED.load(Ordering::Acquire) {
+            if !parked {
+                parked = true;
+                println!("camera: dma park seq={seq} dropped={dropped}");
+            }
             CAPTURING.store(false, Ordering::Release);
+            // receive/stop must keep running while JPEG is parked. A long
+            // unarmed gap makes the next live receive see no vsync
+            // (filled=0 for the whole 3 s snapshot budget).
+            let deadline = Instant::now() + Duration::from_millis(80);
+            match camera.receive(stream) {
+                Ok(mut transfer) => {
+                    loop {
+                        let (chunk_len, eof) = {
+                            let (chunk, eof) = transfer.peek_until_eof();
+                            (chunk.len(), eof)
+                        };
+                        if chunk_len != 0 {
+                            transfer.consume(chunk_len);
+                        } else if eof {
+                            transfer.consume(0);
+                        }
+                        if eof || Instant::now() >= deadline {
+                            break;
+                        }
+                        core::hint::spin_loop();
+                    }
+                    let (returned_camera, returned_stream) = transfer.stop();
+                    camera = returned_camera;
+                    stream = returned_stream;
+                }
+                Err((error, returned_camera, returned_stream)) => {
+                    println!("camera: keepalive receive failed: {error:?}");
+                    camera = returned_camera;
+                    stream = returned_stream;
+                }
+            }
             CurrentThreadHandle::get().delay_until(Instant::now() + Duration::from_millis(50));
             continue;
+        }
+        if parked {
+            parked = false;
+            resume_at = Instant::now();
+            resume_drops = 0;
+            first_after_resume = true;
+            println!("camera: dma resume seq={seq}");
         }
         CAPTURING.store(true, Ordering::Release);
 
@@ -314,8 +373,12 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
 
         if filled != FRAME_BYTES {
             dropped = dropped.wrapping_add(1);
-            if dropped == 1 || dropped.is_multiple_of(30) {
-                println!("camera: capture resync (dropped={dropped})");
+            resume_drops = resume_drops.wrapping_add(1);
+            if resume_drops <= 5 || dropped == 1 || dropped.is_multiple_of(30) {
+                println!(
+                    "camera: capture resync (dropped={dropped} filled={filled} resume_drops={resume_drops} after={}ms)",
+                    resume_at.elapsed().as_millis()
+                );
             }
             continue;
         }
@@ -350,11 +413,14 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
                     None => alloc::vec::Vec::with_capacity(64 * 1024),
                 };
                 hud::set_camera(true);
-                if seq == 1 || seq.is_multiple_of(30) {
+                if first_after_resume || seq == 1 || seq.is_multiple_of(30) {
                     println!(
-                        "camera: seq={seq} jpeg={encoded_len}B encode={}us",
-                        started.elapsed().as_micros()
+                        "camera: seq={seq} jpeg={encoded_len}B encode={}us resume={}ms drops={resume_drops}",
+                        started.elapsed().as_micros(),
+                        resume_at.elapsed().as_millis()
                     );
+                    first_after_resume = false;
+                    resume_drops = 0;
                 }
             }
             Err(error) => {
