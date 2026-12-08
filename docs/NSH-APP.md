@@ -1,6 +1,6 @@
 # Stack-chan NSH 客户端
 
-状态：`Session` 已落地（connect / 命令 / health）；画面与音频未实现。hop 线规仍以 [`DESIGN.md`](DESIGN.md) 为准；本文只规定专用客户端。
+状态：`Session` 与 `LiveJpeg` 已落地；音频未实现。hop 线规仍以 [`DESIGN.md`](DESIGN.md) 为准；本文只规定专用客户端。
 
 NSH 0.8.1（本机 CLI）。当前交付 **Linux（GTK 4）**；Android 预留模块边界，不进 v1。
 
@@ -293,8 +293,8 @@ CLI 不改成直连 hop。
 1. **本文 + `DESIGN.md` 拓扑指针**（已提交）。
 2. **抽出 `crates/stackchan-link`**（已提交）。
 3. **`app/` mixed 骨架**（已提交）。
-4. **`Session`**（本步）：connect / 命令 / health。无画面也能 `look`。
-5. **`LiveJpeg` + `media` 消费者**。
+4. **`Session`**（已提交）：connect / 命令 / health。无画面也能 `look`。
+5. **`LiveJpeg` + `media` 消费者**（本步）。
 6. **`PcmIo` + PTT**（Linux cpal）。
 7. **TSX 控制面**：滑条、spin、RGB、快照、host 设置。
 8. Android（另开）：权限、PcmIo、rgba 评估。

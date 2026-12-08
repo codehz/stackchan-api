@@ -1,4 +1,4 @@
-//! Hop `Session`: connect, commands, health. No JPEG view, no PCM.
+//! Hop `Session`: connect, commands, health, media consumers.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI16, Ordering};
@@ -10,12 +10,21 @@ use stackchan_proto::control::Reply;
 use tokio::time::{Instant, timeout};
 
 use crate::health::{Health, Pose, map_health, map_pose};
+use crate::media::MediaCtl;
 use crate::runtime::{on_link, runtime};
 
 const DEFAULT_HOST: &str = "stackchan.local";
 const CONNECT_WAIT: Duration = Duration::from_secs(8);
 const SPIN_REFRESH: Duration = Duration::from_millis(800);
-const STILL_WAIT: Duration = Duration::from_secs(10);
+
+thread_local! {
+    static ACTIVE_MEDIA: std::cell::RefCell<Option<Arc<MediaCtl>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn active_media() -> Option<Arc<MediaCtl>> {
+    ACTIVE_MEDIA.with(|slot| slot.borrow().clone())
+}
 
 pub(crate) fn hop_err(code: &'static str) -> JsError {
     JsError::Error(code.to_owned()).with_code(code)
@@ -30,12 +39,15 @@ pub struct Session {
     pumping: bool,
     spin_vel: Arc<AtomicI16>,
     pumps_stop: Arc<AtomicBool>,
+    media: Arc<MediaCtl>,
 }
 
 #[class]
 impl Session {
     /// Idle; call [`Self::connect`] before commands.
     pub fn new() -> Self {
+        let media = MediaCtl::new();
+        ACTIVE_MEDIA.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&media)));
         Self {
             device: None,
             on_health: None,
@@ -43,6 +55,7 @@ impl Session {
             pumping: false,
             spin_vel: Arc::new(AtomicI16::new(0)),
             pumps_stop: Arc::new(AtomicBool::new(true)),
+            media,
         }
     }
 
@@ -77,6 +90,7 @@ impl Session {
                     }
                 }
             });
+            session.media.attach(device.clone());
             session.device = Some(device);
         });
         start_health_pump(this);
@@ -154,16 +168,17 @@ impl Session {
         on_link(async move { ack_reply(device.rgb(r, g, b).await) }).await
     }
 
-    /// Speaker downlink gate.
+    /// Speaker downlink gate. Also holds the hop audio `media` track.
     pub async fn ptt(this: Instance<Self>, on: bool) -> Result<(), JsError> {
         let device = require_device(&this)?;
+        this.with(|session| session.media.set_ptt(on));
         on_link(async move { ack_reply(device.ptt(on).await) }).await
     }
 
-    /// VGA JPEG. Turns camera on for the shot, then off (no LiveJpeg yet).
+    /// VGA JPEG. Camera on for the shot; off immediately if nothing else is watching.
     pub async fn still(this: Instance<Self>) -> Result<Vec<u8>, JsError> {
-        let device = require_device(&this)?;
-        on_link(async move { capture_still(device).await }).await
+        let media = this.with(|session| Arc::clone(&session.media));
+        on_link(async move { media.capture_still().await }).await
     }
 }
 
@@ -171,6 +186,7 @@ impl Session {
     fn disconnect_inner(&mut self) {
         self.spin_vel.store(0, Ordering::Release);
         self.pumps_stop.store(true, Ordering::Release);
+        self.media.detach();
         self.last_health = None;
         if let Some(listener) = &self.on_health {
             listener.post(None);
@@ -247,7 +263,7 @@ fn pose_reply(result: anyhow::Result<Reply>) -> Result<Pose, JsError> {
     }
 }
 
-fn ack_reply(result: anyhow::Result<Reply>) -> Result<(), JsError> {
+pub(crate) fn ack_reply(result: anyhow::Result<Reply>) -> Result<(), JsError> {
     match result {
         Err(_) => Err(hop_err("device")),
         Ok(Reply::Error(code)) => Err(hop_err(code.as_str())),
@@ -270,100 +286,4 @@ async fn wait_for_hello(host: String) -> Result<Device, JsError> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-async fn capture_still(device: Device) -> Result<Vec<u8>, JsError> {
-    device.set_jpeg_live(true);
-    device.clear_jpeg();
-    let mut jpeg_rx = device.subscribe_jpeg();
-    if ack_reply(device.media(true, false).await).is_err() {
-        device.set_jpeg_live(false);
-        return Err(hop_err("camera"));
-    }
-    let still_fut = device.still();
-    tokio::pin!(still_fut);
-    let mut best = None;
-    let mut still_pending = true;
-    let mut fail: Option<&'static str> = None;
-    let jpeg = timeout(STILL_WAIT, async {
-        loop {
-            tokio::select! {
-                changed = jpeg_rx.changed() => {
-                    if changed.is_err() {
-                        return best;
-                    }
-                    if let Some(frame) = jpeg_rx.borrow().clone() {
-                        if still_frame(&frame) {
-                            best = Some(frame);
-                            if !still_pending {
-                                return best;
-                            }
-                        }
-                    }
-                }
-                result = &mut still_fut, if still_pending => {
-                    still_pending = false;
-                    match result {
-                        Ok(Reply::Ack) => {
-                            if let Some(frame) = jpeg_rx.borrow().clone() {
-                                if still_frame(&frame) {
-                                    return Some(frame);
-                                }
-                            }
-                        }
-                        Ok(Reply::Error(code)) => {
-                            fail = Some(code.as_str());
-                            return None;
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-        }
-    })
-    .await
-    .ok()
-    .flatten();
-    device.set_jpeg_live(false);
-    let _ = device.media(false, false).await;
-    if let Some(code) = fail {
-        return Err(hop_err(code));
-    }
-    jpeg.ok_or_else(|| hop_err("camera"))
-}
-
-fn still_frame(jpeg: &[u8]) -> bool {
-    jpeg_size(jpeg) == Some((640, 480))
-}
-
-fn jpeg_size(jpeg: &[u8]) -> Option<(u16, u16)> {
-    let mut index = 2;
-    while index + 4 <= jpeg.len() {
-        if jpeg[index] != 0xFF {
-            index += 1;
-            continue;
-        }
-        let marker = jpeg[index + 1];
-        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
-            index += 2;
-            continue;
-        }
-        let len = u16::from_be_bytes([jpeg[index + 2], jpeg[index + 3]]) as usize;
-        if len < 2 || index + 2 + len > jpeg.len() {
-            return None;
-        }
-        if matches!(
-            marker,
-            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-        ) {
-            if len < 7 {
-                return None;
-            }
-            let height = u16::from_be_bytes([jpeg[index + 5], jpeg[index + 6]]);
-            let width = u16::from_be_bytes([jpeg[index + 7], jpeg[index + 8]]);
-            return Some((width, height));
-        }
-        index += 2 + len;
-    }
-    None
 }

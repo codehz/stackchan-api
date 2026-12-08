@@ -1,7 +1,7 @@
 import { mount, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { Badge, Session, type Health } from "stackchan-native";
+import { Badge, LiveJpeg, Session, type Health } from "stackchan-native";
 
 const session = new Session();
 
@@ -53,6 +53,15 @@ function App() {
     }
   }
 
+  async function still() {
+    error.set("");
+    try {
+      await session.still();
+    } catch (e) {
+      error.set(hopCode(e));
+    }
+  }
+
   function disconnect() {
     error.set("");
     session.disconnect();
@@ -64,6 +73,7 @@ function App() {
       <Text class="text-2xl font-semibold text-foreground">Stack-chan</Text>
       <Text class="text-muted-foreground">{status()}</Text>
       {error() ? <Text class="text-red-500">{error()}</Text> : null}
+      <LiveJpeg />
       <Input
         class="rounded-md border border-border bg-background px-3 py-2 text-foreground"
         value={host()}
@@ -73,6 +83,7 @@ function App() {
       <View class="flex-row flex-wrap gap-2">
         <Badge label="Connect" onPress={() => void connect()} />
         <Badge label="Home" onPress={() => void home()} />
+        <Badge label="Still" onPress={() => void still()} />
         <Badge label="Disconnect" onPress={disconnect} />
       </View>
     </View>

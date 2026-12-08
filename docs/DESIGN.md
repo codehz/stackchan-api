@@ -123,6 +123,7 @@ flowchart LR
 
   subgraph nshNative [app/ext/stackchan-native]
     Session[Session]
+    Jpeg[LiveJpeg]
   end
 
   subgraph linkCrate [stackchan-link]
@@ -146,6 +147,7 @@ flowchart LR
   end
 
   Nsh --> Session
+  Session --> Jpeg
   Session --> Device
   Browser -->|SDP 与 /v1 控制| Http
   Browser -->|RTP| Rtc

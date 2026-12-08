@@ -23,6 +23,18 @@ test("look without connect is device", async () => {
   session.disconnect();
 });
 
+test("still without connect is device", async () => {
+  const session = new Session();
+  let code = "";
+  try {
+    await session.still();
+  } catch (e) {
+    code = hopCode(e);
+  }
+  expect(code).toBe("device");
+  session.disconnect();
+});
+
 test("shows connect", async () => {
   const app = await open("./App.tsx");
   expect(app.texts()).toContain("Stack-chan");

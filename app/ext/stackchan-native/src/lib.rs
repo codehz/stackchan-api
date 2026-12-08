@@ -4,6 +4,8 @@
 //! WebRTC. Keep `nsh-core` at the CLI's 0.8.1.
 
 mod health;
+mod live_jpeg;
+mod media;
 mod runtime;
 mod session;
 
@@ -11,12 +13,16 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 pub use health::{Audio, Health, Pose, Power, Wifi};
+pub use live_jpeg::LiveJpeg;
 pub use session::Session;
 
 /// What the nshm exports to TSX, imported from `stackchan-native`.
 #[native_module("stackchan-native")]
 fn native(registry: &mut Registry) {
-    registry.register::<Badge>().class::<Session>();
+    registry
+        .register::<Badge>()
+        .register::<LiveJpeg>()
+        .class::<Session>();
 }
 
 /// The props of [`Badge`].
