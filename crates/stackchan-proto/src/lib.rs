@@ -1,4 +1,7 @@
-//! Device-hop framing: length-prefixed TCP JSON and `SCN1` UDP media.
+//! Device-hop framing: `SCN1` UDP datagrams carry control JSON (kind 4) and media.
+//!
+//! One socket on [`CONTROL_PORT`] serves both. Control datagrams are single-fragment
+//! JSON bodies bounded by [`CONTROL_MAX_JSON`]; nobody length-prefixes them.
 //!
 //! `no_std` by default. Enable `std` for the JPEG reassembler used by the relay.
 
@@ -14,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub const CONTROL_PORT: u16 = 3232;
 pub const MEDIA_PORT: u16 = 3232;
-pub const TCP_MAX_FRAME: usize = 1024;
+pub const CONTROL_MAX_JSON: usize = 1024;
 pub const UDP_HEADER_LEN: usize = 12;
 pub const UDP_MAX_PAYLOAD: usize = 1200;
 pub const UDP_MAX_PACKET: usize = UDP_HEADER_LEN + UDP_MAX_PAYLOAD;
@@ -30,6 +33,7 @@ pub enum MediaKind {
     Jpeg = 1,
     PcmUp = 2,
     PcmDown = 3,
+    Control = 4,
 }
 
 impl MediaKind {
@@ -38,6 +42,7 @@ impl MediaKind {
             1 => Some(Self::Jpeg),
             2 => Some(Self::PcmUp),
             3 => Some(Self::PcmDown),
+            4 => Some(Self::Control),
             _ => None,
         }
     }
@@ -86,6 +91,14 @@ impl MediaHeader {
         match kind {
             MediaKind::PcmUp | MediaKind::PcmDown => {
                 if frag_idx != 0 || frag_cnt != 1 || payload.len() != PCM_BYTES {
+                    return None;
+                }
+            }
+            MediaKind::Control => {
+                if frag_idx != 0 || frag_cnt != 1 || payload.is_empty() {
+                    return None;
+                }
+                if payload.len() > CONTROL_MAX_JSON {
                     return None;
                 }
             }
@@ -157,6 +170,25 @@ pub fn write_pcm(
     Some(UDP_HEADER_LEN + PCM_BYTES)
 }
 
+/// Pack one control JSON body as a single `SCN1` datagram. Returns its length.
+pub fn write_control(json: &[u8], out: &mut [u8]) -> Option<usize> {
+    if json.is_empty() || json.len() > CONTROL_MAX_JSON {
+        return None;
+    }
+    if out.len() < UDP_HEADER_LEN + json.len() {
+        return None;
+    }
+    MediaHeader {
+        kind: MediaKind::Control,
+        seq: 0,
+        frag_idx: 0,
+        frag_cnt: 1,
+    }
+    .write(out)?;
+    out[UDP_HEADER_LEN..UDP_HEADER_LEN + json.len()].copy_from_slice(json);
+    Some(UDP_HEADER_LEN + json.len())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CmdKind {
@@ -175,8 +207,6 @@ pub enum CmdKind {
 pub struct Request {
     pub id: u32,
     pub cmd: CmdKind,
-    #[serde(default)]
-    pub udp_port: Option<u16>,
     #[serde(default)]
     pub yaw_deg: Option<f32>,
     #[serde(default)]
@@ -204,7 +234,6 @@ impl Request {
         Self {
             id: 0,
             cmd,
-            udp_port: None,
             yaw_deg: None,
             pitch_deg: None,
             speed: None,
@@ -327,11 +356,52 @@ mod tests {
 
     #[test]
     fn json_core_parses_hello() {
-        let raw = br#"{"id":7,"cmd":"hello","udp_port":19001}"#;
+        let raw = br#"{"id":7,"cmd":"hello"}"#;
         let (request, consumed) = serde_json_core::from_slice::<Request>(raw).unwrap();
         assert_eq!(consumed, raw.len());
         assert_eq!(request.cmd, CmdKind::Hello);
-        assert_eq!(request.udp_port, Some(19001));
+        assert_eq!(request.id, 7);
+    }
+
+    #[test]
+    fn control_roundtrip() {
+        let json = br#"{"id":5,"cmd":"look","yaw_deg":1.0,"pitch_deg":45.0}"#;
+        let mut packet = [0u8; UDP_MAX_PACKET];
+        let len = write_control(json, &mut packet).unwrap();
+        assert_eq!(packet[4], 4);
+        let (header, payload) = MediaHeader::parse(&packet[..len]).unwrap();
+        assert_eq!(header.kind, MediaKind::Control);
+        assert_eq!(header.frag_idx, 0);
+        assert_eq!(header.frag_cnt, 1);
+        assert_eq!(payload, json);
+    }
+
+    #[test]
+    fn control_rejects_bad_framing() {
+        let mut packet = [0u8; UDP_MAX_PACKET];
+        let len = write_control(b"{}", &mut packet).unwrap();
+        packet[8..10].copy_from_slice(&1u16.to_le_bytes());
+        packet[10..12].copy_from_slice(&2u16.to_le_bytes());
+        assert!(MediaHeader::parse(&packet[..len]).is_none());
+
+        // Empty payload.
+        let mut empty = [0u8; UDP_HEADER_LEN];
+        MediaHeader {
+            kind: MediaKind::Control,
+            seq: 0,
+            frag_idx: 0,
+            frag_cnt: 1,
+        }
+        .write(&mut empty)
+        .unwrap();
+        assert!(MediaHeader::parse(&empty).is_none());
+        assert!(write_control(&[], &mut packet).is_none());
+    }
+
+    #[test]
+    fn control_kind_byte() {
+        assert_eq!(MediaKind::from_u8(4), Some(MediaKind::Control));
+        assert_eq!(MediaKind::from_u8(5), None);
     }
 
     #[test]

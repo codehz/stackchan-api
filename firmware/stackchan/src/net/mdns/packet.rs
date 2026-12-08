@@ -1,5 +1,5 @@
 //! Minimal mDNS (RFC 6762) and DNS-SD (RFC 6763) responder for the v1
-//! service set: `stackchan.local` plus `_stackchan._tcp.local`.
+//! service set: `stackchan.local` plus `_stackchan._udp.local`.
 //!
 //! Only what the viewer needs is implemented: answer A/PTR/SRV/TXT queries
 //! for our names, and emit an unsolicited announcement. There is no conflict
@@ -11,8 +11,8 @@ pub const PORT: u16 = 5353;
 pub const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 
 pub const HOST_NAME: &[u8] = b"stackchan.local";
-pub const SERVICE_NAME: &[u8] = b"_stackchan._tcp.local";
-pub const INSTANCE_NAME: &[u8] = b"stackchan._stackchan._tcp.local";
+pub const SERVICE_NAME: &[u8] = b"_stackchan._udp.local";
+pub const INSTANCE_NAME: &[u8] = b"stackchan._stackchan._udp.local";
 pub const SERVICES_NAME: &[u8] = b"_services._dns-sd._udp.local";
 
 const TYPE_A: u16 = 1;

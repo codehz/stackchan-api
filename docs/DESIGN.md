@@ -2,7 +2,7 @@
 
 状态：v2 拓扑已落地。省电策略已拍板（§19），固件/中继尚未实现。
 
-设备 hop 是 `link`（TCP 3232 + UDP 3232）；浏览器/CLI 打 `host/`。v1 设备 HTTP/MJPEG/WebSocket 已删除，不双栈。
+设备 hop 是 `link`（单个 UDP 3232：`SCN1` 控制 JSON + 媒体）；浏览器/CLI 打 `host/`。v1 设备 HTTP/MJPEG/WebSocket 已删除，不双栈。
 
 ---
 
@@ -10,18 +10,18 @@
 
 把官方 **M5Stack CoreS3 + StackChan 底座（SKU K151）** 做成局域网内可远程看、可远程转头、可对讲的设备。
 
-设备只跟 **一台 Linux/桌面中继** 说话：TCP 控制 + UDP 媒体（过期即丢）。中继再提供 Web（WebRTC）和 CLI。浏览器、curl、未来专用客户端都打中继，不直连设备。
+设备只跟 **一台 Linux/桌面中继** 说话：同一个 UDP 3232 上跑控制 JSON 与媒体（过期即丢）。中继再提供 Web（WebRTC）和 CLI。浏览器、curl、未来专用客户端都打中继，不直连设备。
 
 成功标准（v2，受信局域网、一个人操作时）：
 
-- 串口配好 Wi-Fi 后，中继能解析 `stackchan.local`（或 `--device`）并维持一条 TCP。
+- 串口配好 Wi-Fi 后，中继能解析 `stackchan.local`（或 `--device`）并维持一个 hop 会话。
 - 电脑或手机打开中继页，看到约 320×240 的持续画面，并能拉一张 JPEG 快照。
 - 能绝对转头（偏航约 ±128°、俯仰 5°–85°），能按住让偏航连续转，松手或断线后头停。
 - 能听到现场声。在 **localhost 或 HTTPS** 下按住说话能从喇叭出声；纯 HTTP 局域网页可以看/转头，对讲会被浏览器拒绝（见 §13）。
 - 本机屏显示 IP / 姿态 / 电量，串口也能看到同一信息。相机热路径开启时背光常亮；进入省电后 30 s 无本机串口/远程运动/RGB/PTT 则关背光。
-- 中继常驻但无 WebRTC、快照、录音、PTT/play 时，设备停 JPEG 采集与 PCM 上行；hop TCP 断开时再关 RGB、舵机 VM EN，并允许 Wi‑Fi modem sleep。
+- 中继常驻但无 WebRTC、快照、录音、PTT/play 时，设备停 JPEG 采集与 PCM 上行；hop 会话结束时再关 RGB、舵机 VM EN，并允许 Wi‑Fi modem sleep。
 - 第二路浏览器能看画面，也能转头或对讲；并发后写覆盖。
-- 设备↔中继的 JPEG/PCM 在 UDP 不可写或分片不齐时丢帧，不因 TCP 重传把画面卡死。
+- 设备↔中继的 JPEG/PCM 在 UDP 不可写或分片不齐时丢帧，不排队重发。
 
 ---
 
@@ -33,14 +33,14 @@
 | 外网 / NAT / 云中继 / STUN / TURN | 拓扑仍是受信局域网；ICE 只用 host candidate |
 | 默认 TLS | Web 是调试入口；mkcert/caddy 写 README。未来专用客户端绕开 HTTPS |
 | 鉴权、配网 AP、captive portal | 串口写 NVS；能进该 Wi-Fi 即有权限 |
-| 多中继/多客户端直连设备 | 设备只伺候当前那条 TCP；扇出在中继 |
+| 多中继/多客户端直连设备 | 设备只伺候当前一个 hop 会话；扇出在中继 |
 | 远程/完善的 home 标定 UI | 用官方默认零点；标定推迟 |
 | microSD 录像、OTA | 未选入 |
 | 表情脸、工厂固件兼容、M5 Stackchan App | 替换工厂固件，不是插件 |
 | 机内脚本 VM / 语言 | 只锁 handler |
 | 设备侧 H.264/Opus/WebRTC | 设备只出 JPEG + PCM16 |
 | 触摸手势 / 点亮 | 灭屏后不靠 FT6336U；串口或远程 look/spin/rgb/ptt 才亮 |
-| 有 hop TCP 时开 Wi‑Fi PS | 控制 `look` 会拖到约 1 s 并丢大帧 |
+| 有 hop 会话时开 Wi‑Fi PS | 控制 `look` 会拖到约 1 s 并丢大帧 |
 | 机内 INA226 电流 | 未接线；省电效果靠桌面电流计/电池时间验证 |
 
 相关但不同的工程：[stackchan-kai](https://github.com/andymai/stackchan-kai) 同硬件、同 embassy 路线，产品是桌宠/表情 + 可选语音 sidecar。可参考 BSP 与驱动，不 vendoring 其产品层。
@@ -53,9 +53,9 @@
 |---|---|
 | 拓扑 | 设备 STA；**中继主动连设备**；设备不对外提供浏览器协议 |
 | 设备媒体 | UDP JPEG 分片 + UDP PCM16；发送阻塞或缺片 → 丢 |
-| 设备控制 | TCP 3232，u32 LE 长度 + JSON |
-| 设备媒体口 | UDP 3232（与 TCP 同号） |
-| 对端 | 同时只一条 TCP；新连接踢旧连接；断开则 `stop` + 关 PTT + 深空闲（§19） |
+| 设备控制 | UDP 3232，`SCN1` kind 4，负载是单个 JSON |
+| 设备媒体口 | 同一个 UDP 3232 套接字（控制与媒体共口） |
+| 对端 | 同时只一个会话（= 最近 `hello` 的源地址）；新 `hello` 踢旧；10 s 无控制或断开则 `stop` + 关 PTT + 深空闲（§19） |
 | 中继 | `host/` Rust：webrtc-rs + VP8(oxideav-vp8) + Opus(opus-pure) + axum |
 | 中继 HTTP | `0.0.0.0:8080`，`/v1/...` 形状沿用 v1 JSON |
 | 画面（浏览器） | WebRTC VP8；快照仍是 JPEG（中继缓存最近完整帧） |
@@ -70,12 +70,12 @@
 | 本机屏 | 状态 HUD，不预览、不画脸；相机热路径常亮，否则 30 s 后关背光 |
 | 脚本 | 不跑 VM；固件 handler 不变；主机脚本 = 中继 HTTP 客户端 |
 | 运行时 | 固件 embassy + esp-hal + esp-radio；中继 tokio |
-| 省电 | 中继按消费者开关 `media`；无 TCP = 深空闲 |
+| 省电 | 中继按消费者开关 `media`；无会话 = 深空闲 |
 
 实现时自行敲定、不另开设计讨论的默认：
 
 - 中继资源前缀 `/v1/`。
-- mDNS：`stackchan.local`，`_stackchan._tcp` SRV 端口 **3232**；TXT `udp=3232`。
+- mDNS：`stackchan.local`，`_stackchan._udp` SRV 端口 **3232**；TXT `udp=3232`。
 - 角度 API 用浮点度，固件内部再换成官方 0.1° 单位。
 - RGB、运动、PTT 互不互斥；并发后写覆盖。
 - 协议 crate：`crates/stackchan-proto`，`no_std` + `serde`，固件与 host 共用。
@@ -120,12 +120,11 @@ flowchart LR
   subgraph host [中继 host/]
     Http[axum /v1]
     Rtc[webrtc-rs VP8/Opus]
-    Bridge[TCP JSON + UDP 媒体]
+    Bridge[UDP 控制 JSON + 媒体]
   end
 
   subgraph fw [固件 embassy]
-    Ctrl[TCP :3232]
-    Media[UDP :3232]
+    Hop[UDP :3232 控制 + 媒体]
     Handlers[命令 handler]
     Cam[JPEG]
     Motion[舵机 SCS]
@@ -140,16 +139,15 @@ flowchart LR
   Cli --> Http
   Http --> Bridge
   Rtc --> Bridge
-  Bridge -->|TCP| Ctrl
-  Bridge -->|UDP JPEG/PCM| Media
-  Ctrl --> Handlers
-  Media --> Audio
-  Cam --> Media
+  Bridge -->|UDP 控制 JSON| Hop
+  Bridge -->|UDP JPEG/PCM| Hop
+  Hop --> Handlers
+  Hop --> Audio
+  Cam --> Hop
   Handlers --> Motion
   Handlers --> Audio
   Serial --> Net
-  Net --> Ctrl
-  Net --> Media
+  Net --> Hop
   Motion --> Hud
   Net --> Hud
 ```
@@ -162,13 +160,13 @@ flowchart LR
 | `motion` | 零点、夹角、位置/PWM 模式切换、`look`/`spin`/`stop`/`home` | 网络 |
 | `camera` | 采集 + JPEG；发布最新完整帧 | 套接字 |
 | `audio` | 16 kHz PCM 环；PTT 门 | 编解码 |
-| `link` | TCP 控制 + UDP 媒体；把帧打成 `stackchan-proto` | 驱动、HTTP |
+| `link` | UDP 3232 控制 JSON + 媒体；把帧打成 `stackchan-proto` | 驱动、HTTP |
 | `provision` | 串口行协议、NVS Wi-Fi | 配网 UI |
 | `hud` | 只读渲染上述状态 | 输入 |
 | `stackchan-proto` | 帧头、JSON schema、端口常量 | I/O |
 | `host` | 连设备、转码、WebRTC、HTTP、CLI | 固件 HAL |
 
-未来机内脚本：新模块调用 `motion`/`camera`/`audio` 的 **同一函数**，禁止经 TCP 自环。
+未来机内脚本：新模块调用 `motion`/`camera`/`audio` 的 **同一函数**，禁止经 UDP 自环。
 
 双核：核 0 跑 embassy 网络 + link；核 1 跑摄像头 DMA/JPEG 与舵机时序。I2S 与 Wi-Fi 共存是已知风险，见 §16。
 
@@ -178,23 +176,25 @@ flowchart LR
 
 ## 6. 设备协议（私有 hop）
 
-仅中继说这套协议。无 TLS、无 token。端口：TCP **3232**、UDP **3232**。
+仅中继说这套协议。无 TLS、无 token。端口：UDP **3232**（控制与媒体同口）。
 
-### 6.1 连接
+### 6.1 会话
 
-1. 中继 TCP 连到设备 `:3232`。已有会话则固件关掉旧的（`stop` + 关 PTT + 媒体关），再接受新的。**不**走深空闲（VM EN / RGB / Wi‑Fi PS 保持），避免抢连时舵机掉电。
-2. 中继立刻发 `hello`（见下），带自己的 UDP 端口。
-3. 固件把媒体发到 **该 TCP 对端 IP + hello 里的 UDP 端口**；只认这个目的地。
-4. TCP 断开、Wi-Fi 掉线、或 10 s 收不到任何 TCP 帧：`stop`、关 PTT、停 UDP、进入深空闲（§19）。
+1. 中继解析 `stackchan.local`（或 `--device`）后，把 `hello` 发到设备 `<ip>:3232`。**会话 = 这条数据报的源地址**（`ip:port`）；源端口 0 直接丢。
+2. 已有会话时收到别处的 `hello`：固件关掉旧的（`stop` + 关 PTT + 媒体关），**不**走深空闲（VM EN / RGB / Wi‑Fi PS 保持），再登记新源地址，避免抢连时舵机掉电。
+3. 固件把媒体发到 **该源地址**（中继发 `hello` 的那个源端口）；只认这个目的地。`hello` 无额外字段。
+4. 10 s 收不到会话的控制数据报、或 Wi-Fi 掉线：`stop`、关 PTT、停媒体、进入深空闲（§19）。
 5. 未 `hello` 成功前不发媒体。`hello` 本身**不**打开相机/音频；由中继随后发 `media`。
 
-TCP 帧：`u32` little-endian 长度 + UTF-8 JSON，长度不含这 4 字节。单帧上限 **1024** 字节。请求必须有 `id`（u32）和 `cmd`。响应回同一 `id`。
+控制帧：一个 `SCN1` 数据报（kind 4），负载就是 UTF-8 JSON，**没有**长度前缀。单帧上限 **1024** 字节。请求必须有 `id`（u32）和 `cmd`；响应回同一 `id`，也是 kind 4 数据报。
+
+重试：中继每 **400 ms** 重发未回复的同一条 JSON（`id` 不变）；`hello` 同样重发，直到收到同 `id` 的回复或 3 s 超时。固件对会话内**重复 `id`** 直接重发缓存的响应，不重复执行硬件动作（`look` 在途时尤其重要）。坏 `SCN1`/JSON 直接丢，会话保持；非会话地址来的非 `hello` 命令一律丢弃、不回复。
 
 ### 6.2 命令
 
 | `cmd` | 字段 | 语义 |
 |---|---|---|
-| `hello` | `udp_port` | 登记媒体回程；回复 `health` 体 |
+| `hello` | （无） | 建立/替换会话（源地址即媒体回程）；回复 `health` 体 |
 | `health` | （无） | 同下 JSON |
 | `look` | `yaw_deg`, `pitch_deg`, `speed?` | 绝对姿态 |
 | `spin` | `yaw_vel` | 偏航连续转 |
@@ -239,7 +239,7 @@ TCP 帧：`u32` little-endian 长度 + UTF-8 JSON，长度不含这 4 字节。�
 | 偏移 | 类型 | 含义 |
 |---|---|---|
 | 0 | 4 bytes | ASCII `SCN1` |
-| 4 | u8 | `1` JPEG，`2` PCM 上行（麦→中继），`3` PCM 下行（中继→喇叭） |
+| 4 | u8 | `1` JPEG，`2` PCM 上行（麦→中继），`3` PCM 下行（中继→喇叭），`4` 控制 JSON |
 | 5 | u8 | flags，v2 必须 0 |
 | 6 | u16 LE | 该类型的序号 |
 | 8 | u16 LE | 分片下标，从 0 |
@@ -247,6 +247,8 @@ TCP 帧：`u32` little-endian 长度 + UTF-8 JSON，长度不含这 4 字节。�
 | 12 | bytes | 负载，≤1200 |
 
 PCM：16 kHz mono PCM16 LE，**恰好 640 字节 / 20 ms**，`frag_idx=0`，`frag_cnt=1`，禁止分片。
+
+控制（kind 4）：单包，`seq=0`、`frag_idx=0`、`frag_cnt=1`，负载 1–1024 字节 JSON。
 
 JPEG：一帧一个 `seq`，按 1200 字节切开。中继按 `seq` 拼；缺任意片或乱序超时（建议 100 ms）→ **丢整帧**。新 `seq` 到达则丢弃未完成的旧帧。
 
@@ -258,7 +260,7 @@ JPEG：一帧一个 `seq`，按 1200 字节切开。中继按 `seq` 拼；缺任
 
 ### 6.4 无控制锁
 
-不做持有者 / TTL / 心跳锁。运动与 PTT **后写覆盖**。中继崩溃靠 TCP 断开停头；`spin` 另有 10 s 看门狗。
+不做持有者 / TTL / 心跳锁。运动与 PTT **后写覆盖**。中继崩溃靠 10 s 无控制停头；`spin` 另有 10 s 看门狗。
 
 ---
 
@@ -319,7 +321,7 @@ Web 是默认调试入口，不是长期产品壳。未来专用客户端打同�
 
 设备不可达，或最近一次设备 health（1 Hz 推送或 `hello`/`health` 回复）超过 **3 s**：`503`，body `{ "error": "device" }`，`Cache-Control: no-store`。查看器按 HTTP 状态显示 `link up/down`，失败不保留上次字段。
 
-中继 TCP 入站静默 **5 s** 拆会话（设备重启/掉电常见半开连接）；解析与 `connect` 各超时 3 s，随后每 2 s 重连。写接口 `Content-Type: application/json`。
+中继 **5 s** 收不到控制 UDP（媒体不算）拆会话（设备重启/掉电常见半开连接）；解析与 `hello` 各超时 3 s（`hello` 每 400 ms 重发），随后每 2 s 重连。写接口 `Content-Type: application/json`。
 
 中继对 `spin`：若所有浏览器/CLI 超过 2 s 不再续期，中继先发 `stop`（设备 10 s 看门狗仍是底线）。浏览器页关闭应 `stop` + `ptt off`。
 
@@ -360,7 +362,7 @@ stackchan-host capture [-o file.wav] [--seconds 2]
 stackchan-host play [--kind sine] [--hz 1000] [--end-hz 4000] [--seconds 2] [--amplitude 0.2]
 ```
 
-`serve` 必须在跑，CLI 子命令只打 `--url`，禁止再开一条设备 TCP（会把 daemon 踢掉）。
+`serve` 必须在跑，CLI 子命令只打 `--url`，禁止再开一个 hop 会话（`hello` 会把 daemon 踢掉）。
 
 发现：`--device` 默认 `stackchan.local`，用 OS 解析器（Linux 需 Avahi/`nss-mdns`；macOS 自带；Windows 无 Bonjour 时用 IP）。
 
@@ -383,7 +385,7 @@ reboot
 
 - `wifi set` 写入 NVS 后 **不自动连**，打印 `saved; reboot to apply`（避免半配置状态）。
 - 固件私有记录格式（magic、长度、CRC-32）占用 `nvs` 分区首个扇区；不兼容 ESP-IDF NVS 格式，不读写工厂键。
-- 启动：有凭据则 STA；失败则每 10 s 重试，HUD 显示 `wifi: retry`，TCP/UDP 要等有 IP 才听。
+- 启动：有凭据则 STA；失败则每 10 s 重试，HUD 显示 `wifi: retry`，UDP 3232 要等有 IP 才听。
 - SSID/密码长度按 IEEE：SSID ≤ 32，密码 8–63。
 - 无 `wifi set` 时设备不发 AP。
 
@@ -399,7 +401,7 @@ stateDiagram-v2
   Position --> Position: look / home
   Position --> Spin: spin vel≠0
   Spin --> Spin: spin vel≠0（10 s 内续期）
-  Spin --> Position: stop / look / home / TCP 断开 / Wi-Fi 断开 / 续期超时
+  Spin --> Position: stop / look / home / 会话结束 / Wi-Fi 断开 / 续期超时
 ```
 
 不变量：
@@ -407,7 +409,7 @@ stateDiagram-v2
 - 俯仰永远位置模式，永远夹在 5°–85°。
 - `spin` 只改偏航。
 - 非零 `spin` 10 s 无续期：看门狗 `stop`。
-- Wi-Fi 断开或控制 TCP 断开：走 `stop`。
+- Wi-Fi 断开或 hop 会话结束：走 `stop`。
 - `stop`：偏航 PWM=0 并切回位置，目标角 = 当前读数；读失败先重新使能 PY32 VM EN 重试一次，仍失败返回错误（不再静默保持旧角）。
 - 舵机总线 Uart/Timeout：重新断言 PY32 VM EN；若舵机确实掉电，重建 response level、位置模式与扭矩，然后重试原命令一次。
 - 每次 `look`/`spin`/`stop` 都读回一次确认总线存活；总线已死则 `ok: false`，而不是假成功。
@@ -437,7 +439,7 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 - 第 2 行：SSID / RSSI 或 `wifi: retry`
 - 第 3 行：`yaw / pitch` + `SPIN` 标记
 - 第 4 行：电量 mV 或 `%`（AXP 能读则读）
-- 第 5 行：`cam ok|fail` `mic ok|fail`；有控制 TCP 时加 `link`
+- 第 5 行：`cam ok|fail` `mic ok|fail`；有 hop 会话时加 `link`
 
 相机热路径开启时背光强制常亮。仅当相机已关（省电）才允许灭屏：距上次**本机串口命令**或远程 `look`/`spin`/`stop`/`home`/`rgb`/`ptt` **30 s** 后关掉 AXP BLDO1 与 DLDO1，并停止 HUD SPI。逻辑轨 BLDO2 保持。不接触摸唤醒。串口 1 Hz 行在灭屏后仍打印。
 
@@ -450,7 +452,7 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 `health` `snapshot` `look` `spin` `stop` `home` `rgb` `ptt` `media`
 
 - 机内（若做）：调用与 `link` 相同的 Rust 函数，禁止再发明角度单位。
-- 主机：中继 HTTP 客户端，不是设备 TCP 客户端。
+- 主机：中继 HTTP 客户端，不是设备 hop 客户端。
 - 设备 JSON 是私有 hop，不承诺给第三方。
 
 ---
@@ -469,9 +471,9 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 
 | 事件 | 行为 |
 |---|---|
-| STA 掉线 | 停 TCP 听；`stop`；关 PTT；深空闲；重连后再听 |
-| 控制 TCP 断开 | `stop`；关 PTT；停 UDP；深空闲（关相机轨、编解码器睡眠、RGB 灭、VM EN 关、Wi‑Fi PS 开） |
-| 中继进程死 | 同 TCP 断开 |
+| STA 掉线 | 会话结束；`stop`；关 PTT；深空闲；重连后再听 |
+| 10 s 无控制 UDP（会话结束） | `stop`；关 PTT；停媒体；深空闲（关相机轨、编解码器睡眠、RGB 灭、VM EN 关、Wi‑Fi PS 开） |
+| 中继进程死 | 同 10 s 无控制 UDP |
 | 摄像头 init 失败 | health `camera=fail`；不发 JPEG；运动/音频仍可用 |
 | I2S 失败 | health 标记；不发 PCM |
 | 舵机总线无应答 | 先重新使能 PY32 VM EN 并重建舵机状态；仍无应答则 `look`/`spin`/`stop` 失败。启动时回读 VM EN，写未锁存即报错 |
@@ -488,7 +490,7 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 在现有树上演进，一次切掉设备 HTTP：
 
 1. `crates/stackchan-proto`：UDP 头、JSON 类型、端口常量；host 侧单测分片拼装/缺片丢帧。
-2. 固件 `link` 替换 `http::spawn`：单 TCP accept + UDP；接上现有 handler / `camera::latest` / `audio` 环。
+2. 固件 `link` 替换 `http::spawn`：单个 UDP 3232 套接字（控制 JSON + 媒体）；接上现有 handler / `camera::latest` / `audio` 环。
 3. 删 `picoserve`、`http.rs`、查看器 HTML；mDNS SRV=3232。
 4. `host/`：`serve` 连设备、转发 `/v1` 运动/health/snapshot。
 5. host：JPEG→VP8、PCM↔Opus、`/v1/webrtc/offer`、查看器页。
@@ -563,13 +565,13 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 
 ### 19.1 谁判定空闲
 
-设备不知道浏览器。中继维持 hop TCP ≠ 有人在看。
+设备不知道浏览器。中继维持 hop 会话 ≠ 有人在看。
 
 | 层 | 条件 | 行为 |
 |---|---|---|
 | 热 | WebRTC peer &gt; 0，或 snapshot/capture/ptt/play 进行中 | `media` 打开对应轨 |
-| 媒体空闲 | TCP 仍在，且上表消费者消失超过 **10 s**（snapshot 除外，见下） | `media camera=false audio=false` |
-| 深空闲 | hop TCP 断开 / Wi‑Fi 掉 / 10 s 无 TCP 帧 | 固件本地：媒体关 + RGB 0 + PY32 VM EN 关 + Wi‑Fi modem sleep |
+| 媒体空闲 | 会话仍在，且上表消费者消失超过 **10 s**（snapshot 除外，见下） | `media camera=false audio=false` |
+| 深空闲 | hop 会话结束 / Wi‑Fi 掉 / 10 s 无控制 UDP | 固件本地：媒体关 + RGB 0 + PY32 VM EN 关 + Wi‑Fi modem sleep |
 
 **消费者（中继）**
 
@@ -600,19 +602,19 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 
 PTT 在 `audio=false` 时失败 `"audio"`。中继先 `media audio=true` 再 `ptt`。
 
-TCP 会话里 1 Hz `health` 照发，不算消费者，不点亮屏。
+会话里 1 Hz `health` 照发（kind 4 数据报），不算消费者，不点亮屏。
 
-### 19.3 深空闲（固件，无 TCP）
+### 19.3 深空闲（固件，无会话）
 
-在媒体空闲之上额外（仅当**没有**控制 TCP 会话，含 listen 空窗；peer replace 除外）：
+在媒体空闲之上额外（仅当**没有** hop 会话，含等 `hello` 的空窗；peer replace 除外）：
 
 1. `stop` + `ptt` 关（已有）。
 2. 记住当前姿态（读失败则跳过恢复）。
 3. RGB 全 0。
 4. PY32 VM EN 关。机械不垂头；下次 `hello` 后 `enable_servo_power` + `look(上次 yaw, pitch)`。偏移与冷启动同类，接受。
-5. `WifiController::set_power_saving` 打开 modem sleep。`accept` 成功立刻再走现有 `disable_power_save`。有 TCP 期间禁止 PS。
+5. `WifiController::set_power_saving` 打开 modem sleep。`hello` 成功立刻再走现有 `disable_power_save`。有会话期间禁止 PS。
 
-媒体空闲（TCP 还在）以及第二路 `serve` 踢第一路：**不**关 VM EN、**不**关 RGB、**不**开 Wi‑Fi PS。新会话仍须再发 `media`。
+媒体空闲（会话还在）以及第二路 `serve` 踢第一路：**不**关 VM EN、**不**关 RGB、**不**开 Wi‑Fi PS。新会话仍须再发 `media`。
 
 ### 19.4 屏幕
 
@@ -641,7 +643,7 @@ stateDiagram-v2
 | 固件 `audio` | 停上行发布；不寄存器睡眠 |
 | 固件 `bsp` | 背光 BLDO1/DLDO1（缓存 0x90）、VM EN 关、RGB 0 |
 | 固件 `link` | `media` dispatch；session 结束走深空闲；`hello` 后恢复舵机姿态 |
-| 固件 `net` | 仅深空闲开 PS；`hello`/accept 后必须再 `disable_power_save` |
+| 固件 `net` | 仅深空闲开 PS；`hello` 后必须再 `disable_power_save` |
 | 固件 `hud` | 背光状态；health `power.*` |
 | `host` `rtc`/`http`/`device` | 消费者计数、10 s 宽限、snapshot 一次性唤醒、`Device::media` |
 
@@ -650,7 +652,7 @@ stateDiagram-v2
 ### 19.6 不变量
 
 - 角度仍只在 API 用度；省电不改夹角。
-- 有 TCP 时 Wi‑Fi PS 必须关（与现网 AMPDU/PS 教训相同）。
+- 有会话时 Wi‑Fi PS 必须关（与现网 AMPDU/PS 教训相同）。
 - 无消费者不得发 JPEG/PCM UDP。
 - `home` 仍是 `look(0,45)`，不是断电恢复的目标；断电恢复用断开前姿态。
 - 后写覆盖：两路 WebRTC 时 `media` 保持开，直到计数为 0 并过宽限。

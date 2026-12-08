@@ -26,7 +26,7 @@ use crate::hud;
 use crate::power;
 use crate::provision::Credentials;
 
-static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
+static RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
 
 static MODEM_SLEEP: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 static WANT_MODEM_SLEEP: AtomicBool = AtomicBool::new(false);
@@ -52,10 +52,9 @@ pub async fn wifi_task(spawner: Spawner, credentials: Credentials, wifi: WIFI<'s
         u64::from_le_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0, 0])
     };
 
-    // Block-ack aggregation is unreliable on this link/firmware: frames
-    // larger than ~600 B vanish, and TCP data sent right after the handshake
-    // stalls for seconds. The device only moves a few tens of KB/s, so single
-    // frames are preferable to aggregation.
+    // Block-ack aggregation is unreliable on this link/firmware: control and
+    // ~600 B+ UDP frames vanish under AMPDU. The device only moves a few tens
+    // of KB/s, so single frames are preferable to aggregation.
     let controller_config = esp_radio::wifi::ControllerConfig::default()
         .with_ampdu_rx_enable(false)
         .with_ampdu_tx_enable(false);
@@ -171,9 +170,9 @@ async fn idle() -> ! {
 
 /// The ESP-IDF blob resets modem sleep to its default when the interface
 /// starts, so `set_power_saving` during init does not stick. With modem sleep
-/// the AP buffers frames until the next DTIM: control TCP arrives about a
-/// second late and large UDP/TCP frames get dropped. Turn it off again once
-/// the station is up; Wi-Fi still idles, it just stays reachable.
+/// the AP buffers frames until the next DTIM: a `look` reply lands about a
+/// second late and JPEG fragments get dropped. Turn it off again once the
+/// station is up; Wi-Fi still idles, it just stays reachable.
 fn apply_power_save(controller: &mut WifiController<'_>, sleep: bool) {
     if sleep {
         match controller.set_power_saving(PowerSaveMode::Minimum) {

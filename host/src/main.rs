@@ -1,4 +1,4 @@
-//! Linux relay: TCP/UDP to the device, HTTP + WebRTC to browsers/CLI.
+//! Linux relay: one UDP hop to the device, HTTP + WebRTC to browsers/CLI.
 
 mod device;
 mod encode;

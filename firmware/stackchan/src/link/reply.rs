@@ -1,15 +1,15 @@
-//! Hand-built TCP JSON replies. Keep codes short; never emit `anyhow` strings.
+//! Hand-built UDP control JSON replies. Keep codes short; never emit `anyhow` strings.
 
 use core::fmt::Write as _;
 
 use heapless::String;
-use stackchan_proto::TCP_MAX_FRAME;
+use stackchan_proto::CONTROL_MAX_JSON;
 
 use crate::audio;
 use crate::hud;
 use crate::motion::{self, Pose};
 
-pub(super) type Frame = String<TCP_MAX_FRAME>;
+pub(super) type Frame = String<CONTROL_MAX_JSON>;
 
 pub(super) fn ok(id: u32) -> Frame {
     let mut body = Frame::new();

@@ -3,7 +3,7 @@ name = "stackchan-proto"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-description = "Device hop framing for stackchan (TCP JSON + UDP media)"
+description = "Device hop framing for stackchan (SCN1 UDP control + media)"
 license = "MIT OR Apache-2.0"
 publish = false
 

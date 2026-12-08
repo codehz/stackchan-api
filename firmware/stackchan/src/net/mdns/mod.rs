@@ -15,7 +15,7 @@ static RX_BUFFER: StaticCell<[u8; 1024]> = StaticCell::new();
 static TX_META: StaticCell<[PacketMetadata; 4]> = StaticCell::new();
 static TX_BUFFER: StaticCell<[u8; 1024]> = StaticCell::new();
 
-/// Advertises `stackchan.local` and `_stackchan._tcp.local`.
+/// Advertises `stackchan.local` and `_stackchan._udp.local`.
 #[embassy_executor::task]
 pub async fn mdns_task(stack: Stack<'static>) -> ! {
     stack.wait_config_up().await;

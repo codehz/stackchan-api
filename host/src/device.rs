@@ -1,4 +1,4 @@
-//! TCP/UDP client for the firmware hop.
+//! UDP client for the firmware hop: one socket carries control and media.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -10,17 +10,21 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use stackchan_proto::{
     self as proto, CmdKind, JpegAssembler, MediaHeader, MediaKind, Request, CONTROL_PORT,
-    PCM_BYTES, TCP_MAX_FRAME, UDP_MAX_PACKET,
+    PCM_BYTES, UDP_MAX_PACKET,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{lookup_host, TcpStream, UdpSocket};
+use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
-use tokio::time::{interval_at, sleep_until, timeout, Instant};
+use tokio::time::{interval_at, sleep_until, timeout, timeout_at, Instant};
 
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Hello RTT budget; the hello datagram is resent every [`CONTROL_RETRY`].
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HEALTH_STALE: Duration = Duration::from_secs(3);
+/// No control datagram for this long ends the session.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Unanswered control datagrams are resent at this interval.
+const CONTROL_RETRY: Duration = Duration::from_millis(400);
 
 #[derive(Clone)]
 pub struct Device {
@@ -41,6 +45,13 @@ struct Inner {
 struct Pending {
     request: Request,
     reply: oneshot::Sender<Value>,
+}
+
+/// One in-flight command: its serialized body is replayed on retry.
+struct PendingEntry {
+    body: Vec<u8>,
+    reply: oneshot::Sender<Value>,
+    last_sent: Instant,
 }
 
 impl Device {
@@ -201,49 +212,78 @@ async fn session(
     commands: &mut mpsc::Receiver<Pending>,
     pcm_down: &mut mpsc::Receiver<[u8; PCM_BYTES]>,
 ) -> Result<()> {
-    let (mut tcp, addr) = connect_tcp(host).await?;
+    let addr = resolve(host).await?;
     let udp = UdpSocket::bind("0.0.0.0:0").await.context("udp bind")?;
-    let udp_port = udp.local_addr()?.port();
     {
         let mut target = inner.target.lock().await;
         *target = addr.to_string();
     }
-    eprintln!("device: connected {addr} udp {udp_port}");
+    eprintln!("device: session {addr}");
 
-    write_frame(
-        &mut tcp,
-        &Request {
-            udp_port: Some(udp_port),
-            ..Request::new(CmdKind::Hello)
-        },
-    )
-    .await?;
+    let mut udp_buf = [0u8; UDP_MAX_PACKET];
+    let reply = hello(&udp, addr, &mut udp_buf).await?;
+    // The hello reply is a full health body: publish it so `/v1/health` is
+    // fresh immediately instead of waiting for the next 1 Hz event.
+    if reply.get("uptime_ms").is_some() {
+        let _ = inner.health.send_replace(Some((Instant::now(), reply)));
+    }
+    drive_session(inner, addr, commands, pcm_down, &udp, &mut udp_buf).await
+}
 
-    let (mut reader, mut writer) = tcp.into_split();
-    let (tcp_tx, mut tcp_rx) = mpsc::channel::<Result<Value>>(8);
-    let reader_task = tokio::spawn(async move {
+async fn resolve(host: &str) -> Result<SocketAddr> {
+    let addrs: Vec<SocketAddr> = timeout(RESOLVE_TIMEOUT, lookup_host((host, CONTROL_PORT)))
+        .await
+        .map_err(|_| anyhow!("resolve {host} timed out"))?
+        .with_context(|| format!("resolve {host}"))?
+        .collect();
+    let addr = addrs
+        .iter()
+        .find(|addr| addr.is_ipv4())
+        .or_else(|| addrs.first())
+        .ok_or_else(|| anyhow!("no addresses for {host}"))?;
+    Ok(*addr)
+}
+
+/// Send `hello` and wait for its reply, resending every [`CONTROL_RETRY`].
+async fn hello(
+    udp: &UdpSocket,
+    addr: SocketAddr,
+    udp_buf: &mut [u8; UDP_MAX_PACKET],
+) -> Result<Value> {
+    const HELLO_ID: u32 = 1;
+    let request = Request {
+        id: HELLO_ID,
+        ..Request::new(CmdKind::Hello)
+    };
+    let body = serde_json::to_vec(&request)?;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+
+    loop {
+        send_body(udp, addr, &body).await?;
+        let resend_at = Instant::now() + CONTROL_RETRY;
         loop {
-            let result = read_frame(&mut reader).await;
-            let failed = result.is_err();
-            if tcp_tx.send(result).await.is_err() || failed {
-                break;
+            let wait_until = resend_at.min(deadline);
+            let (len, from) = match timeout_at(wait_until, udp.recv_from(udp_buf)).await {
+                Err(_) => {
+                    if Instant::now() >= deadline {
+                        return Err(anyhow!("hello {addr} timed out"));
+                    }
+                    break;
+                }
+                Ok(Err(error)) => return Err(error).context("udp recv"),
+                Ok(Ok((len, from))) => (len, from),
+            };
+            if from != addr {
+                continue;
+            }
+            let Some(value) = control_value(&udp_buf[..len]) else {
+                continue;
+            };
+            if value.get("id").and_then(Value::as_u64) == Some(HELLO_ID as u64) {
+                return Ok(value);
             }
         }
-    });
-
-    let outcome = drive_session(
-        inner,
-        addr,
-        commands,
-        pcm_down,
-        &udp,
-        &mut writer,
-        &mut tcp_rx,
-    )
-    .await;
-    reader_task.abort();
-    let _ = writer.shutdown().await;
-    outcome
+    }
 }
 
 async fn drive_session(
@@ -252,10 +292,9 @@ async fn drive_session(
     commands: &mut mpsc::Receiver<Pending>,
     pcm_down: &mut mpsc::Receiver<[u8; PCM_BYTES]>,
     udp: &UdpSocket,
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    tcp_rx: &mut mpsc::Receiver<Result<Value>>,
+    udp_buf: &mut [u8; UDP_MAX_PACKET],
 ) -> Result<()> {
-    let mut pending: HashMap<u32, oneshot::Sender<Value>> = HashMap::new();
+    let mut pending: HashMap<u32, PendingEntry> = HashMap::new();
     let mut assembler = JpegAssembler::new();
     let mut pcm_seq = 0u16;
     let mut keepalive = interval_at(
@@ -263,34 +302,41 @@ async fn drive_session(
         Duration::from_secs(4),
     );
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut udp_buf = [0u8; UDP_MAX_PACKET];
+    let mut retry = interval_at(Instant::now() + CONTROL_RETRY, CONTROL_RETRY);
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut datagram = [0u8; UDP_MAX_PACKET];
-    let mut next_id = 1u32;
+    let mut next_id = HELLO_ID_NEXT;
     let mut last_rx = Instant::now();
 
     loop {
         tokio::select! {
-            result = tcp_rx.recv() => {
-                let value = result.ok_or_else(|| anyhow!("tcp reader stopped"))??;
-                last_rx = Instant::now();
-                ingest_json(inner, &mut pending, value);
-            }
-            result = udp.recv_from(&mut udp_buf) => {
+            result = udp.recv_from(udp_buf) => {
                 let (len, _) = result.context("udp recv")?;
-                handle_udp(inner, &mut assembler, &udp_buf[..len]);
+                if let Some(value) = handle_udp(inner, &mut assembler, &udp_buf[..len]) {
+                    last_rx = Instant::now();
+                    ingest_json(inner, &mut pending, value);
+                }
             }
             Some(pending_cmd) = commands.recv() => {
                 let mut request = pending_cmd.request;
                 if request.id == 0 {
                     request.id = next_id;
-                    next_id = next_id.wrapping_add(1).max(1);
+                    next_id = next_id.wrapping_add(1).max(HELLO_ID_NEXT);
                 }
-                pending.insert(request.id, pending_cmd.reply);
-                write_frame(writer, &request).await?;
+                let body = serde_json::to_vec(&request)?;
+                send_body(udp, addr, &body).await?;
+                pending.insert(
+                    request.id,
+                    PendingEntry {
+                        body,
+                        reply: pending_cmd.reply,
+                        last_sent: Instant::now(),
+                    },
+                );
             }
             Some(pcm) = pcm_down.recv() => {
                 if let Some(len) = proto::write_pcm(MediaKind::PcmDown, pcm_seq, &pcm, &mut datagram) {
-                    match udp.try_send_to(&datagram[..len], SocketAddr::new(addr.ip(), CONTROL_PORT)) {
+                    match udp.try_send_to(&datagram[..len], addr) {
                         Ok(_) => pcm_seq = pcm_seq.wrapping_add(1),
                         Err(_) => {
                             inner.udp_drops.fetch_add(1, Ordering::Relaxed);
@@ -303,8 +349,20 @@ async fn drive_session(
                     id: next_id,
                     ..Request::new(CmdKind::Health)
                 };
-                next_id = next_id.wrapping_add(1).max(1);
-                write_frame(writer, &request).await?;
+                next_id = next_id.wrapping_add(1).max(HELLO_ID_NEXT);
+                let body = serde_json::to_vec(&request)?;
+                // Fire and forget: a lost health tick only ages `health()`.
+                let _ = send_body(udp, addr, &body).await;
+            }
+            _ = retry.tick() => {
+                let now = Instant::now();
+                pending.retain(|_, entry| !entry.reply.is_closed());
+                for entry in pending.values_mut() {
+                    if now.duration_since(entry.last_sent) >= CONTROL_RETRY {
+                        let _ = send_body(udp, addr, &entry.body).await;
+                        entry.last_sent = now;
+                    }
+                }
             }
             _ = sleep_until(last_rx + SILENCE_TIMEOUT) => {
                 return Err(anyhow!("device silent"));
@@ -313,30 +371,54 @@ async fn drive_session(
     }
 }
 
-async fn connect_tcp(host: &str) -> Result<(TcpStream, SocketAddr)> {
-    let addrs: Vec<SocketAddr> = timeout(RESOLVE_TIMEOUT, lookup_host((host, CONTROL_PORT)))
+/// `hello` owns id 1 per session; commands start above it.
+const HELLO_ID_NEXT: u32 = 2;
+
+async fn send_body(udp: &UdpSocket, addr: SocketAddr, body: &[u8]) -> Result<()> {
+    let mut datagram = [0u8; UDP_MAX_PACKET];
+    let len = proto::write_control(body, &mut datagram)
+        .ok_or_else(|| anyhow!("control body too large"))?;
+    udp.send_to(&datagram[..len], addr)
         .await
-        .map_err(|_| anyhow!("resolve {host} timed out"))?
-        .with_context(|| format!("resolve {host}"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(anyhow!("no addresses for {host}"));
-    }
-    let mut last_err = anyhow!("connect {host} failed");
-    for addr in addrs {
-        match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => {
-                stream.set_nodelay(true)?;
-                return Ok((stream, addr));
-            }
-            Ok(Err(error)) => last_err = anyhow!("tcp {addr}: {error}"),
-            Err(_) => last_err = anyhow!("tcp {addr} timed out"),
-        }
-    }
-    Err(last_err)
+        .context("udp send")?;
+    Ok(())
 }
 
-fn ingest_json(inner: &Inner, pending: &mut HashMap<u32, oneshot::Sender<Value>>, value: Value) {
+fn control_value(packet: &[u8]) -> Option<Value> {
+    let (header, payload) = MediaHeader::parse(packet)?;
+    if header.kind != MediaKind::Control {
+        return None;
+    }
+    serde_json::from_slice(payload).ok()
+}
+
+/// Route one datagram. Returns the control JSON when it carried any; media is
+/// handed to the JPEG/PCM watchers and never refreshes the silence timer.
+fn handle_udp(inner: &Inner, assembler: &mut JpegAssembler, packet: &[u8]) -> Option<Value> {
+    let Some((header, payload)) = MediaHeader::parse(packet) else {
+        inner.udp_drops.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    match header.kind {
+        MediaKind::Control => serde_json::from_slice(payload).ok(),
+        MediaKind::Jpeg => {
+            if let Some(frame) = assembler.push(header, payload) {
+                inner.udp_frames.fetch_add(1, Ordering::Relaxed);
+                let _ = inner.jpeg.send_replace(Some(frame));
+            }
+            None
+        }
+        MediaKind::PcmUp => {
+            let mut pcm = [0u8; PCM_BYTES];
+            pcm.copy_from_slice(payload);
+            let _ = inner.pcm_up.send(pcm);
+            None
+        }
+        MediaKind::PcmDown => None,
+    }
+}
+
+fn ingest_json(inner: &Inner, pending: &mut HashMap<u32, PendingEntry>, value: Value) {
     if value.get("ev").and_then(Value::as_str) == Some("health") {
         let _ = inner.health.send_replace(Some((Instant::now(), value)));
         return;
@@ -347,55 +429,10 @@ fn ingest_json(inner: &Inner, pending: &mut HashMap<u32, oneshot::Sender<Value>>
                 .health
                 .send_replace(Some((Instant::now(), value.clone())));
         }
-        if let Some(reply) = pending.remove(&(id as u32)) {
-            let _ = reply.send(value);
+        if let Some(entry) = pending.remove(&(id as u32)) {
+            let _ = entry.reply.send(value);
         }
     }
-}
-
-fn handle_udp(inner: &Inner, assembler: &mut JpegAssembler, packet: &[u8]) {
-    let Some((header, payload)) = MediaHeader::parse(packet) else {
-        inner.udp_drops.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-    match header.kind {
-        MediaKind::Jpeg => match assembler.push(header, payload) {
-            Some(frame) => {
-                inner.udp_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = inner.jpeg.send_replace(Some(frame));
-            }
-            None => {}
-        },
-        MediaKind::PcmUp => {
-            let mut pcm = [0u8; PCM_BYTES];
-            pcm.copy_from_slice(payload);
-            let _ = inner.pcm_up.send(pcm);
-        }
-        MediaKind::PcmDown => {}
-    }
-}
-
-async fn write_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, request: &Request) -> Result<()> {
-    let body = serde_json::to_vec(request)?;
-    if body.len() > TCP_MAX_FRAME {
-        return Err(anyhow!("control frame too large"));
-    }
-    writer.write_all(&(body.len() as u32).to_le_bytes()).await?;
-    writer.write_all(&body).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
-async fn read_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Value> {
-    let mut header = [0u8; 4];
-    reader.read_exact(&mut header).await?;
-    let len = u32::from_le_bytes(header) as usize;
-    if len == 0 || len > TCP_MAX_FRAME {
-        return Err(anyhow!("bad control length {len}"));
-    }
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).await?;
-    serde_json::from_slice(&body).context("control json")
 }
 
 pub fn device_error(reply: &Value) -> Option<String> {

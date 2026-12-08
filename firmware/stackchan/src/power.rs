@@ -1,6 +1,6 @@
-//! Media rails, backlight-adjacent flags, and TCP-down deep idle.
+//! Media rails, backlight-adjacent flags, and session-down deep idle.
 //!
-//! Host `media` toggles camera/audio. Deep idle (no control TCP) also drops
+//! Host `media` toggles camera/audio. Deep idle (no control session) also drops
 //! RGB, servo VM EN and allows Wi-Fi modem sleep. Peer replace is not deep idle.
 
 use core::cell::RefCell;

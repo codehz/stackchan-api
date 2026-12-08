@@ -17,15 +17,15 @@ Host must stay on the host toolchain. Firmware `rust-toolchain.toml` lives only 
 ## Architecture & Data Flow
 
 ```
-Browser / CLI  --HTTP :8080 + WebRTC VP8/Opus-->  host/  --TCP+UDP :3232-->  firmware
+Browser / CLI  --HTTP :8080 + WebRTC VP8/Opus-->  host/  --UDP :3232-->  firmware
 ```
 
-- Relay **dials** the device (`stackchan.local` by default). Device listens TCP 3232 (JSON) + UDP 3232 (`SCN1` media). One TCP session; a new accept kicks the old one (`stop` + PTT off).
+- Relay **dials** the device (`stackchan.local` by default). Device listens one UDP socket on 3232: `SCN1` control JSON (kind 4) and media. One session = the source address of the last `hello`; a new `hello` kicks the old one (`stop` + PTT off, not deep idle).
 - Media is drop-not-queue: JPEG fragments and 20 ms PCM datagrams. Incomplete JPEG is discarded (new `seq` or 100 ms timeout). UDP send that cannot complete immediately drops the frame.
 - Host encodes **once** (JPEG→VP8 via oxideav-vp8, PCM↔Opus via opus-pure) and fans RTP to many `PeerConnection`s. ICE is host-only, one SDP, no STUN/TURN.
 - No auth, no TLS. Threat model = trusted LAN.
 
-**Control path:** `host/src/http.rs` `/v1/*` → `Device::command` (oneshot, 3 s) → TCP `u32 LE length + JSON` → `firmware/stackchan/src/link/dispatch.rs` → `motion` / RGB / PTT / health.
+**Control path:** `host/src/http.rs` `/v1/*` → `Device::command` (oneshot, 3 s) → UDP `SCN1` kind 4 JSON (retried every 400 ms) → `firmware/stackchan/src/link/dispatch.rs` → `motion` / RGB / PTT / health.
 
 **Media path:** core-1 camera publishes latest JPEG (`camera::latest` / `wait_for_frame`); `link` fragments to UDP. Mic PCM is pub/sub; PTT gates speaker downlink and mutes uplink.
 
@@ -35,9 +35,9 @@ Browser / CLI  --HTTP :8080 + WebRTC VP8/Opus-->  host/  --TCP+UDP :3232-->  fir
 
 - Angles at the API edge are degrees; firmware converts to servo raw (`raw = zero + deg * 3.2`). Clamp yaw `[−128, 128]`, pitch `[5, 85]`. Out-of-range `look` still `ok: true` with clamped `pose`.
 - `home` is `look(0, 45)`, not a zero-point rewrite. Pitch never PWM-spins.
-- Non-zero `spin` needs a refresh within 10 s (firmware watchdog) and 2 s (host watchdog). TCP/Wi-Fi drop → `stop` + PTT off.
+- Non-zero `spin` needs a refresh within 10 s (firmware watchdog) and 2 s (host watchdog). 10 s without control UDP, or Wi-Fi drop → `stop` + PTT off.
 - Last writer wins; no control lock.
-- `bsp` must not import protocol types. Host depends only on `stackchan-proto`, never the firmware crate. In-firmware callers of motion/camera/audio must use the same functions as `link`, not loop through TCP.
+- `bsp` must not import protocol types. Host depends only on `stackchan-proto`, never the firmware crate. In-firmware callers of motion/camera/audio must use the same functions as `link`, not loop through the hop.
 
 ## Key Directories
 
@@ -48,11 +48,11 @@ Browser / CLI  --HTTP :8080 + WebRTC VP8/Opus-->  host/  --TCP+UDP :3232-->  fir
 | `firmware/stackchan/src/motion/` | SCS0009 yaw/pitch, clamp, PWM spin, bus recover |
 | `firmware/stackchan/src/camera/` | GC0308, SRAM bounce DMA, RGB565→JPEG slot |
 | `firmware/stackchan/src/audio/` | ES7210 + AW88298, 16 kHz PCM, PTT |
-| `firmware/stackchan/src/link/` | TCP JSON + UDP `SCN1`, command dispatch |
-| `firmware/stackchan/src/net/` | STA, DHCP, mDNS `stackchan.local` / `_stackchan._tcp` |
+| `firmware/stackchan/src/link/` | UDP `SCN1` control JSON + media, command dispatch |
+| `firmware/stackchan/src/net/` | STA, DHCP, mDNS `stackchan.local` / `_stackchan._udp` |
 | `firmware/stackchan/src/provision/` | USB-serial CLI, private NVS Wi-Fi record |
 | `firmware/stackchan/src/hud/` | Shared `Status`; LCD + 1 Hz serial line |
-| `host/src/device.rs` | Device supervisor, TCP/UDP, JPEG assembler |
+| `host/src/device.rs` | Device supervisor, UDP hop, JPEG assembler |
 | `host/src/http.rs` | axum `/v1`, viewer HTML |
 | `host/src/rtc.rs` | Shared VP8/Opus tracks, per-browser PC |
 | `host/src/encode.rs` | JPEG→I420→VP8, PCM↔Opus |
@@ -80,7 +80,7 @@ cargo run --release --manifest-path host/Cargo.toml -- serve --device stackchan.
 cargo build --release --manifest-path host/Cargo.toml
 ```
 
-CLI hits the running `serve` over HTTP. A second `serve` (or any extra device TCP) **kicks** the first session:
+CLI hits the running `serve` over HTTP. A second `serve` (or any extra `hello` to the device) **kicks** the first session:
 
 ```bash
 cargo run --release --manifest-path host/Cargo.toml -- health
@@ -145,7 +145,7 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. JSON is `snake_case`; `CmdK
 |---|---|
 | `docs/DESIGN.md` | Topology, hop, HTTP, motion, failure table |
 | `DEBUG.md` | espup, udev, flash, `RUSTUP_TOOLCHAIN` pitfalls |
-| `crates/stackchan-proto/src/lib.rs` | Ports 3232, `TCP_MAX_FRAME=1024`, `UDP_MAX_PAYLOAD=1200`, `PCM_BYTES=640`, `MAGIC=SCN1` |
+| `crates/stackchan-proto/src/lib.rs` | Ports 3232, `CONTROL_MAX_JSON=1024`, `UDP_MAX_PAYLOAD=1200`, `PCM_BYTES=640`, `MAGIC=SCN1` |
 | `host/src/main.rs` | clap: `serve`, `health`, `look`, `spin`, `stop`, `home`, `rgb`, `snapshot` |
 | `host/src/http.rs` | `/`, `/v1/health`, `/v1/camera/snapshot`, `/v1/motion/*`, `/v1/rgb`, `/v1/audio/ptt`, `/v1/webrtc/offer` |
 | `host/src/viewer.html` | Embedded at compile time (`include_str!`) |

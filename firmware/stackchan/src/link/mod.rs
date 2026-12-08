@@ -1,8 +1,11 @@
-//! TCP control + UDP media hop (`stackchan-proto`).
+//! UDP control + media hop (`stackchan-proto`).
 //!
-//! One control session at a time: a second TCP accept aborts the first.
-//! JPEG/PCM go out as `SCN1` datagrams and are dropped if the UDP socket
-//! cannot take them immediately.
+//! One socket on 3232 carries `SCN1` control JSON (kind 4) and JPEG/PCM.
+//! The session is the source address of the last `hello`; a `hello` from
+//! another peer replaces it (`stop` + PTT off + media off, not deep idle).
+//! Ten seconds without control from the session ends it and returns to deep
+//! idle. Media datagrams are dropped if the socket cannot take them now;
+//! control replies are sent on the awaited path so the host can retry.
 
 mod dispatch;
 mod reply;
@@ -10,14 +13,13 @@ mod reply;
 use core::task::{Context, Poll, Waker};
 
 use embassy_futures::select::{Either, Either4, select, select4};
-use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpEndpoint, Stack};
 use embassy_sync::pubsub::WaitResult;
-use embassy_time::{Duration, Ticker, Timer};
+use embassy_time::{Duration, Instant, Ticker, Timer};
 use esp_println::println;
 use stackchan_proto::{
-    self as proto, CONTROL_PORT, MEDIA_PORT, MediaKind, Request, TCP_MAX_FRAME, UDP_MAX_PACKET,
+    self as proto, CONTROL_MAX_JSON, CmdKind, MEDIA_PORT, MediaKind, Request, UDP_MAX_PACKET,
 };
 use static_cell::StaticCell;
 
@@ -27,20 +29,17 @@ use crate::hud;
 use crate::motion;
 use crate::power;
 
-use dispatch::handle_request;
-use reply::{Frame, health_event};
+use dispatch::dispatch;
+use reply::{Frame, health_event, health_reply};
+
+const SESSION_IDLE: Duration = Duration::from_secs(10);
 
 static UDP_RX_META: StaticCell<[PacketMetadata; 8]> = StaticCell::new();
 static UDP_RX: StaticCell<[u8; 8 * UDP_MAX_PACKET]> = StaticCell::new();
 static UDP_TX_META: StaticCell<[PacketMetadata; 24]> = StaticCell::new();
 static UDP_TX: StaticCell<[u8; 24 * UDP_MAX_PACKET]> = StaticCell::new();
-static TCP_A_RX: StaticCell<[u8; 2048]> = StaticCell::new();
-static TCP_A_TX: StaticCell<[u8; 2048]> = StaticCell::new();
-static TCP_B_RX: StaticCell<[u8; 2048]> = StaticCell::new();
-static TCP_B_TX: StaticCell<[u8; 2048]> = StaticCell::new();
 static SESSION_DATAGRAM: StaticCell<[u8; UDP_MAX_PACKET]> = StaticCell::new();
 static SESSION_UDP: StaticCell<[u8; UDP_MAX_PACKET]> = StaticCell::new();
-static SESSION_TCP: StaticCell<[u8; 4 + TCP_MAX_FRAME]> = StaticCell::new();
 
 pub fn spawn(spawner: &embassy_executor::Spawner, stack: Stack<'static>) {
     spawner.spawn(link_task(stack).unwrap());
@@ -66,55 +65,69 @@ async fn link_task(stack: Stack<'static>) {
 
     let datagram = SESSION_DATAGRAM.init([0; UDP_MAX_PACKET]);
     let udp_buf = SESSION_UDP.init([0; UDP_MAX_PACKET]);
-    let tcp_buf = SESSION_TCP.init([0; 4 + TCP_MAX_FRAME]);
-    let mut session = TcpSocket::new(stack, TCP_A_RX.init([0; 2048]), TCP_A_TX.init([0; 2048]));
-    let mut incoming = TcpSocket::new(stack, TCP_B_RX.init([0; 2048]), TCP_B_TX.init([0; 2048]));
-    loop {
-        prepare_socket(&mut session);
-        println!("link: listening tcp {CONTROL_PORT}");
-        power::enter_deep_idle().await;
-        if session.accept(CONTROL_PORT).await.is_err() {
-            reset_socket(&mut session).await;
-            Timer::after(Duration::from_millis(200)).await;
-            continue;
-        }
-        power::leave_deep_idle().await;
 
-        loop {
-            prepare_socket(&mut incoming);
-            match select(
-                run_session(&mut session, &udp, datagram, udp_buf, tcp_buf),
-                incoming.accept(CONTROL_PORT),
-            )
-            .await
-            {
-                Either::First(()) => {
-                    reset_socket(&mut session).await;
-                    break;
-                }
-                Either::Second(Ok(())) => {
-                    println!("link: peer replaced");
-                    drop_session().await;
-                    reset_socket(&mut session).await;
-                    core::mem::swap(&mut session, &mut incoming);
-                }
-                Either::Second(Err(_)) => {
-                    reset_socket(&mut incoming).await;
-                    Timer::after(Duration::from_millis(200)).await;
-                }
-            }
+    println!("link: listening udp {MEDIA_PORT}");
+
+    loop {
+        power::enter_deep_idle().await;
+        let (src, hello_id) = await_hello(&udp, udp_buf).await;
+
+        power::leave_deep_idle().await;
+        hud::set_link(true);
+        let mut session = Some(src);
+        let mut ptt = false;
+        let mut last_id: Option<u32> = Some(hello_id);
+        let mut last_reply = health_reply(hello_id);
+        let mut last_ctrl = Instant::now();
+        println!("link: session {src}");
+        if !send_control(&udp, src, &last_reply, datagram).await {
+            println!("link: hello reply dropped");
         }
+
+        let outcome = drive_session(
+            &udp,
+            &mut session,
+            &mut ptt,
+            &mut last_id,
+            &mut last_reply,
+            &mut last_ctrl,
+            datagram,
+            udp_buf,
+        )
+        .await;
+
+        if ptt {
+            audio::ptt_end();
+        }
+        drop_session().await;
+        println!("link: session end ({outcome})");
     }
 }
 
-fn prepare_socket(socket: &mut TcpSocket<'_>) {
-    socket.set_timeout(Some(Duration::from_secs(10)));
-    socket.set_nagle_enabled(false);
-}
-
-async fn reset_socket(socket: &mut TcpSocket<'_>) {
-    socket.abort();
-    let _ = socket.flush().await;
+/// Wait for a `hello` control datagram from any source. Anything else is
+/// dropped without a reply (no amplification while idle).
+async fn await_hello(udp: &UdpSocket<'_>, udp_buf: &mut [u8; UDP_MAX_PACKET]) -> (IpEndpoint, u32) {
+    loop {
+        let Ok((len, meta)) = udp.recv_from(udp_buf).await else {
+            continue;
+        };
+        let src = meta.endpoint;
+        if src.port == 0 {
+            continue;
+        }
+        let Some((header, payload)) = proto::MediaHeader::parse(&udp_buf[..len]) else {
+            continue;
+        };
+        if header.kind != MediaKind::Control {
+            continue;
+        }
+        let Ok((request, _)) = serde_json_core::from_slice::<Request>(payload) else {
+            continue;
+        };
+        if request.cmd == CmdKind::Hello {
+            return (src, request.id);
+        }
+    }
 }
 
 async fn drop_session() {
@@ -124,91 +137,71 @@ async fn drop_session() {
     let _ = power::set_media(false, false).await;
 }
 
-async fn run_session(
-    socket: &mut TcpSocket<'_>,
-    udp: &UdpSocket<'_>,
-    datagram: &mut [u8; UDP_MAX_PACKET],
-    udp_buf: &mut [u8; UDP_MAX_PACKET],
-    tcp_buf: &mut [u8],
-) {
-    let peer = socket.remote_endpoint();
-    println!("link: connected {peer:?}");
-    hud::set_link(true);
-
-    let mut ptt = false;
-    let outcome = drive_session(socket, udp, &mut ptt, datagram, udp_buf, tcp_buf, peer).await;
-
-    if ptt {
-        audio::ptt_end();
-    }
-    drop_session().await;
-    println!("link: session end ({outcome})");
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn drive_session(
-    socket: &mut TcpSocket<'_>,
     udp: &UdpSocket<'_>,
+    session: &mut Option<IpEndpoint>,
     ptt: &mut bool,
+    last_id: &mut Option<u32>,
+    last_reply: &mut Frame,
+    last_ctrl: &mut Instant,
     datagram: &mut [u8; UDP_MAX_PACKET],
     udp_buf: &mut [u8; UDP_MAX_PACKET],
-    tcp_buf: &mut [u8],
-    peer: Option<IpEndpoint>,
 ) -> &'static str {
-    let mut dest: Option<IpEndpoint> = None;
     let mut pcm_seq = 0u16;
     let mut subscriber = audio::subscribe();
     let mut health = Ticker::every(Duration::from_secs(1));
-    let mut tcp_have = 0usize;
 
     loop {
-        loop {
-            match take_request(tcp_buf, &mut tcp_have) {
-                Ok(Some(request)) => {
-                    if let Err(reason) = handle_request(socket, &mut dest, ptt, peer, request).await
-                    {
-                        return reason;
-                    }
-                }
-                Ok(None) => break,
-                Err(reason) => return reason,
-            }
-        }
-
-        if dest.is_none() {
-            socket.wait_read_ready().await;
-            if let Err(reason) = fill_tcp(socket, tcp_buf, &mut tcp_have).await {
-                return reason;
-            }
-            continue;
-        }
-
         let audio_wait = async {
             match subscriber.as_mut() {
                 Some(sub) => sub.next_message().await,
                 None => core::future::pending().await,
             }
         };
+        let idle_at = *last_ctrl + SESSION_IDLE;
 
         match select4(
-            socket.wait_read_ready(),
+            udp.recv_from(udp_buf),
             camera::wait_for_frame(),
             audio_wait,
-            select(udp.recv_from(udp_buf), health.next()),
+            select(health.next(), Timer::at(idle_at)),
         )
         .await
         {
-            Either4::First(()) => {
-                if let Err(reason) = fill_tcp(socket, tcp_buf, &mut tcp_have).await {
-                    return reason;
+            Either4::First(Ok((len, meta))) => {
+                let src = meta.endpoint;
+                let Some((header, payload)) = proto::MediaHeader::parse(&udp_buf[..len]) else {
+                    continue;
+                };
+                match header.kind {
+                    MediaKind::Control => {
+                        let Ok((request, _)) = serde_json_core::from_slice::<Request>(payload)
+                        else {
+                            continue;
+                        };
+                        handle_control(
+                            udp, session, ptt, last_id, last_reply, last_ctrl, datagram, src,
+                            request,
+                        )
+                        .await;
+                    }
+                    MediaKind::PcmDown => {
+                        if *ptt && *session == Some(src) {
+                            audio::send_downlink(payload);
+                        }
+                    }
+                    MediaKind::Jpeg | MediaKind::PcmUp => {}
                 }
             }
+            Either4::First(Err(_)) => {}
             Either4::Second(()) => {
-                if let (Some(endpoint), Some((seq, jpeg))) = (dest, camera::latest()) {
+                if let (Some(endpoint), Some((seq, jpeg))) = (*session, camera::latest()) {
                     send_jpeg(udp, endpoint, seq as u16, jpeg.as_slice(), datagram);
                 }
             }
             Either4::Third(WaitResult::Message(chunk)) => {
-                if let Some(endpoint) = dest
+                if let Some(endpoint) = *session
                     && let Some(len) = proto::write_pcm(MediaKind::PcmUp, pcm_seq, &chunk, datagram)
                 {
                     let _ = try_send_udp(udp, &datagram[..len], endpoint);
@@ -216,76 +209,74 @@ async fn drive_session(
                 }
             }
             Either4::Third(WaitResult::Lagged(_)) => {}
-            Either4::Fourth(Either::First(Ok((len, meta)))) => {
-                if *ptt
-                    && let Some((header, payload)) = proto::MediaHeader::parse(&udp_buf[..len])
-                    && header.kind == MediaKind::PcmDown
-                {
-                    let _ = meta;
-                    audio::send_downlink(payload);
+            Either4::Fourth(Either::First(())) => {
+                if let Some(dest) = *session {
+                    // A missed health tick is harmless: the host keeps its own
+                    // staleness timer and the session stays up.
+                    let _ = send_control(udp, dest, &health_event(), datagram).await;
                 }
             }
-            Either4::Fourth(Either::First(Err(_))) => {}
-            Either4::Fourth(Either::Second(())) => {
-                if write_frame(socket, &health_event()).await.is_err() {
-                    return "write";
-                }
+            Either4::Fourth(Either::Second(())) => return "idle",
+        }
+    }
+}
+
+/// Control datagram from `src`. Only the session address may command; a new
+/// `hello` replaces the session, a repeat `id` resends the cached reply.
+#[allow(clippy::too_many_arguments)]
+async fn handle_control(
+    udp: &UdpSocket<'_>,
+    session: &mut Option<IpEndpoint>,
+    ptt: &mut bool,
+    last_id: &mut Option<u32>,
+    last_reply: &mut Frame,
+    last_ctrl: &mut Instant,
+    datagram: &mut [u8; UDP_MAX_PACKET],
+    src: IpEndpoint,
+    request: Request,
+) {
+    if request.cmd == CmdKind::Hello {
+        if *session != Some(src) {
+            if session.is_some() {
+                println!("link: peer replaced");
+                drop_session().await;
             }
+            *session = Some(src);
+            *last_id = None;
+            if *ptt {
+                audio::ptt_end();
+                *ptt = false;
+            }
+            hud::set_link(true);
+            println!("link: session {src}");
         }
+    } else if *session != Some(src) {
+        return;
     }
+
+    *last_ctrl = Instant::now();
+
+    if request.cmd != CmdKind::Hello && *last_id == Some(request.id) {
+        // Host retry while the original command is still in flight: resend the
+        // cached body instead of running the hardware work twice.
+    } else {
+        let id = request.id;
+        *last_reply = dispatch(request, ptt).await;
+        *last_id = Some(id);
+    }
+    let _ = send_control(udp, src, last_reply, datagram).await;
 }
 
-async fn fill_tcp(
-    socket: &mut TcpSocket<'_>,
-    buf: &mut [u8],
-    have: &mut usize,
-) -> Result<(), &'static str> {
-    if *have >= buf.len() {
-        return Err("overflow");
-    }
-    match socket.read(&mut buf[*have..]).await {
-        Ok(0) => Err("eof"),
-        Ok(n) => {
-            *have += n;
-            Ok(())
-        }
-        Err(_) => Err("read"),
-    }
-}
-
-fn take_request(buf: &mut [u8], have: &mut usize) -> Result<Option<Request>, &'static str> {
-    if *have < 4 {
-        return Ok(None);
-    }
-    let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    if len == 0 || len > TCP_MAX_FRAME {
-        return Err("length");
-    }
-    if *have < 4 + len {
-        return Ok(None);
-    }
-    let (request, _) =
-        serde_json_core::from_slice::<Request>(&buf[4..4 + len]).map_err(|_| "json")?;
-    let used = 4 + len;
-    buf.copy_within(used..*have, 0);
-    *have -= used;
-    Ok(Some(request))
-}
-
-pub(super) async fn write_frame(socket: &mut TcpSocket<'_>, body: &Frame) -> Result<(), ()> {
-    let header = (body.len() as u32).to_le_bytes();
-    write_all(socket, &header).await?;
-    write_all(socket, body.as_bytes()).await
-}
-
-async fn write_all(socket: &mut TcpSocket<'_>, mut buf: &[u8]) -> Result<(), ()> {
-    while !buf.is_empty() {
-        match socket.write(buf).await {
-            Ok(0) | Err(_) => return Err(()),
-            Ok(n) => buf = &buf[n..],
-        }
-    }
-    Ok(())
+async fn send_control(
+    udp: &UdpSocket<'_>,
+    dest: IpEndpoint,
+    body: &Frame,
+    datagram: &mut [u8; UDP_MAX_PACKET],
+) -> bool {
+    let Some(len) = proto::write_control(body.as_bytes(), datagram) else {
+        return false;
+    };
+    udp.send_to(&datagram[..len], dest).await.is_ok()
 }
 
 fn send_jpeg(
@@ -311,3 +302,5 @@ fn try_send_udp(udp: &UdpSocket<'_>, buf: &[u8], dest: IpEndpoint) -> bool {
     let mut cx = Context::from_waker(waker);
     matches!(udp.poll_send_to(buf, dest, &mut cx), Poll::Ready(Ok(())))
 }
+
+const _: () = assert!(CONTROL_MAX_JSON <= UDP_MAX_PACKET - proto::UDP_HEADER_LEN);

@@ -1,43 +1,20 @@
-//! TCP command dispatch. Hardware work goes through motion/audio/power/bsp.
+//! Hop command dispatch. Hardware work goes through motion/audio/power/bsp.
+//!
+//! The caller owns the session (the source of the last `hello`), so `hello`
+//! here only answers with health; media goes back to that same address.
 
-use embassy_net::IpEndpoint;
-use embassy_net::tcp::TcpSocket;
 use esp_println::println;
 use stackchan_proto::{CmdKind, Request};
 
 use super::reply::{Frame, fail, health_reply, motion_fail, ok, pose_reply};
-use super::write_frame;
 use crate::audio;
 use crate::hud;
 use crate::motion;
 use crate::power;
 
-pub(super) async fn handle_request(
-    socket: &mut TcpSocket<'_>,
-    dest: &mut Option<IpEndpoint>,
-    ptt: &mut bool,
-    peer: Option<IpEndpoint>,
-    request: Request,
-) -> Result<(), &'static str> {
-    let body = dispatch(request, dest, ptt, peer).await;
-    write_frame(socket, &body).await.map_err(|()| "write")
-}
-
-async fn dispatch(
-    request: Request,
-    dest: &mut Option<IpEndpoint>,
-    ptt: &mut bool,
-    peer: Option<IpEndpoint>,
-) -> Frame {
+pub(super) async fn dispatch(request: Request, ptt: &mut bool) -> Frame {
     match request.cmd {
-        CmdKind::Hello => match (peer, request.udp_port) {
-            (Some(endpoint), Some(port)) if port != 0 => {
-                *dest = Some(IpEndpoint::new(endpoint.addr, port));
-                println!("link: media -> {}:{}", endpoint.addr, port);
-                health_reply(request.id)
-            }
-            _ => fail(request.id, "cmd"),
-        },
+        CmdKind::Hello => health_reply(request.id),
         CmdKind::Health => health_reply(request.id),
         CmdKind::Look => {
             hud::activity();
