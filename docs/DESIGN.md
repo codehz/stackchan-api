@@ -202,7 +202,7 @@ flowchart LR
 | `04` | spin | `yaw_vel:i16` | 偏航连续转 |
 | `05` | stop | （无） | 停转 |
 | `06` | home | （无） | `look(0, 45)` |
-| `07` | rgb | `r:u8`, `g:u8`, `b:u8` | 12 灯同色 |
+| `07` | rgb | `r:u8`, `g:u8`, `b:u8` | 12 灯同色；通道为 sRGB 8-bit，固件 EOTF 成线性后再写入 PY32 RGB565 |
 | `08` | ptt | `on:bool` | 开/关下行喇叭；开时静音上行 |
 | `09` | media | 位图 `u8`：bit0 camera、bit1 audio | 打开或关闭对应热路径 |
 | `0A` | still | （无） | 暂停直播 DMA，临时切到 VGA，编一张 640×480 q95 JPEG，再恢复直播分辨率；回复 ack |
@@ -220,6 +220,8 @@ flowchart LR
 `look` 的 `speed` 在线上必填：中继缺省补 500（`DEFAULT_LOOK_SPEED`），固件不猜。`yaw_deg` 夹到 [−128, 128]，`pitch_deg` 夹到 [5, 85]。超出仍成功，响应带夹紧后的 pose。
 
 `yaw_vel == 0` 等价 `stop` 的偏航部分。非零 `spin` 须在 10 s 内再次 `spin` 续期，否则固件看门狗 `stop`。
+
+`rgb` 的 r/g/b 与 HTML color picker 同空间（sRGB 编码）。WS2812 PWM 是线性光；固件按 IEC 61966-2-1 EOTF 转线性，再量化到 RGB565。中继原样转发，不改字节。
 
 health 体：`uptime_ms:u64`、`present:u8`、`state:u8`，再按 `present` 从低位紧排存在的字段——bit0 SSID（`u8` 长度 1..32 + 原始字节）、bit1 IPv4（网络序四字节）、bit2 RSSI（`i16`）、bit3 battery_mv（`u16`）、bit4 pose（同 `81` 的三字段）。缺失项不占位：无任何字段时 body 15 字节，全满且 32 字节 SSID 时 65 字节。`state`：bit0 camera_ok、bit1 uplink、bit2 ptt、bit3 camera_power、bit4 audio_power、bit5 screen_on、bit6 servos。
 

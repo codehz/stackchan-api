@@ -105,7 +105,36 @@ pub async fn battery() -> Result<(u8, u16), BusError> {
     .map_err(BusError::I2c)
 }
 
-/// Fills all 12 RGB LEDs with one colour. `r`, `g`, `b` are 0..=255.
+/// IEC 61966-2-1 sRGB EOTF: encoded 8-bit → linear 8-bit.
+///
+/// API / hop RGB is sRGB (HTML color picker). WS2812 PWM is linear light;
+/// PY32 LED RAM is RGB565 of that linear value.
+const SRGB_TO_LINEAR: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 10, 10, 10, 11, 11, 12,
+    12, 12, 13, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 17, 18, 18, 19, 19, 20, 20, 21, 22, 22, 23,
+    23, 24, 24, 25, 25, 26, 27, 27, 28, 29, 29, 30, 30, 31, 32, 32, 33, 34, 35, 35, 36, 37, 37, 38,
+    39, 40, 41, 41, 42, 43, 44, 45, 45, 46, 47, 48, 49, 50, 51, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+    60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 76, 77, 78, 79, 80, 81, 82, 84, 85,
+    86, 87, 88, 90, 91, 92, 93, 95, 96, 97, 99, 100, 101, 103, 104, 105, 107, 108, 109, 111, 112,
+    114, 115, 116, 118, 119, 121, 122, 124, 125, 127, 128, 130, 131, 133, 134, 136, 138, 139, 141,
+    142, 144, 146, 147, 149, 151, 152, 154, 156, 157, 159, 161, 163, 164, 166, 168, 170, 171, 173,
+    175, 177, 179, 181, 183, 184, 186, 188, 190, 192, 194, 196, 198, 200, 202, 204, 206, 208, 210,
+    212, 214, 216, 218, 220, 222, 224, 226, 229, 231, 233, 235, 237, 239, 242, 244, 246, 248, 250,
+    253, 255,
+];
+
+fn srgb_channel_bits(encoded: u8, bits: u32) -> u16 {
+    let linear = u16::from(SRGB_TO_LINEAR[encoded as usize]);
+    let max = (1u16 << bits) - 1;
+    (linear * max + 127) / 255
+}
+
+fn srgb_to_rgb565(r: u8, g: u8, b: u8) -> u16 {
+    (srgb_channel_bits(r, 5) << 11) | (srgb_channel_bits(g, 6) << 5) | srgb_channel_bits(b, 5)
+}
+
+/// Fills all 12 RGB LEDs with one colour. `r`, `g`, `b` are sRGB 0..=255.
 ///
 /// PY32 pin 13 is the WS2812 data line. Factory firmware leaves it driving
 /// green until the host sets direction/pull/drive, LED count, RAM, then the
@@ -122,7 +151,7 @@ pub async fn set_rgb(r: u8, g: u8, b: u8) -> Result<(), BusError> {
     const LED_REFRESH_BIT: u8 = 1 << 6;
     const LEDS: u8 = 12;
 
-    let pixel = ((r as u16 & 0xF8) << 8) | ((g as u16 & 0xFC) << 3) | (b as u16 >> 3);
+    let pixel = srgb_to_rgb565(r, g, b);
 
     with(|i2c| -> Result<(), esp_hal::i2c::master::Error> {
         rmw_bit(i2c, PY32_ADDRESS, REG_GPIO_DIR_HI, LED_PIN_BIT, true)?;
