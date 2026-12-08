@@ -117,34 +117,18 @@ impl Device {
     }
     pub async fn look(&self, yaw_deg: f32, pitch_deg: f32, speed: Option<u16>) -> Result<Value> {
         self.command(Request {
-            id: 0,
-            cmd: CmdKind::Look,
             yaw_deg: Some(yaw_deg),
             pitch_deg: Some(pitch_deg),
             speed,
-            udp_port: None,
-            yaw_vel: None,
-            r: None,
-            g: None,
-            b: None,
-            on: None,
+            ..Request::new(CmdKind::Look)
         })
         .await
     }
 
     pub async fn spin(&self, yaw_vel: i16) -> Result<Value> {
         self.command(Request {
-            id: 0,
-            cmd: CmdKind::Spin,
             yaw_vel: Some(yaw_vel),
-            udp_port: None,
-            yaw_deg: None,
-            pitch_deg: None,
-            speed: None,
-            r: None,
-            g: None,
-            b: None,
-            on: None,
+            ..Request::new(CmdKind::Spin)
         })
         .await
     }
@@ -159,53 +143,37 @@ impl Device {
 
     pub async fn rgb(&self, r: u8, g: u8, b: u8) -> Result<Value> {
         self.command(Request {
-            id: 0,
-            cmd: CmdKind::Rgb,
             r: Some(r),
             g: Some(g),
             b: Some(b),
-            udp_port: None,
-            yaw_deg: None,
-            pitch_deg: None,
-            speed: None,
-            yaw_vel: None,
-            on: None,
+            ..Request::new(CmdKind::Rgb)
         })
         .await
     }
 
     pub async fn ptt(&self, on: bool) -> Result<Value> {
         self.command(Request {
-            id: 0,
-            cmd: CmdKind::Ptt,
             on: Some(on),
-            udp_port: None,
-            yaw_deg: None,
-            pitch_deg: None,
-            speed: None,
-            yaw_vel: None,
-            r: None,
-            g: None,
-            b: None,
+            ..Request::new(CmdKind::Ptt)
         })
         .await
     }
 
-    async fn simple(&self, cmd: CmdKind) -> Result<Value> {
+    pub async fn media(&self, camera: bool, audio: bool) -> Result<Value> {
         self.command(Request {
-            id: 0,
-            cmd,
-            udp_port: None,
-            yaw_deg: None,
-            pitch_deg: None,
-            speed: None,
-            yaw_vel: None,
-            r: None,
-            g: None,
-            b: None,
-            on: None,
+            camera: Some(camera),
+            audio: Some(audio),
+            ..Request::new(CmdKind::Media)
         })
         .await
+    }
+
+    pub fn clear_jpeg(&self) {
+        let _ = self.inner.jpeg.send_replace(None);
+    }
+
+    async fn simple(&self, cmd: CmdKind) -> Result<Value> {
+        self.command(Request::new(cmd)).await
     }
 }
 
@@ -245,17 +213,8 @@ async fn session(
     write_frame(
         &mut tcp,
         &Request {
-            id: 0,
-            cmd: CmdKind::Hello,
             udp_port: Some(udp_port),
-            yaw_deg: None,
-            pitch_deg: None,
-            speed: None,
-            yaw_vel: None,
-            r: None,
-            g: None,
-            b: None,
-            on: None,
+            ..Request::new(CmdKind::Hello)
         },
     )
     .await?;
@@ -342,16 +301,7 @@ async fn drive_session(
             _ = keepalive.tick() => {
                 let request = Request {
                     id: next_id,
-                    cmd: CmdKind::Health,
-                    udp_port: None,
-                    yaw_deg: None,
-                    pitch_deg: None,
-                    speed: None,
-                    yaw_vel: None,
-                    r: None,
-                    g: None,
-                    b: None,
-                    on: None,
+                    ..Request::new(CmdKind::Health)
                 };
                 next_id = next_id.wrapping_add(1).max(1);
                 write_frame(writer, &request).await?;

@@ -11,7 +11,9 @@ use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Timer};
 
 use super::{
-    BoardI2c, ServoPowerError, assert_servo_power, battery_mv, battery_percent, servo_power_latched,
+    BoardI2c, ServoPowerError, assert_servo_power, battery_mv, battery_percent,
+    deassert_servo_power, servo_power_latched, set_backlight as set_backlight_blocking,
+    set_camera_rail as set_camera_rail_blocking,
 };
 
 struct Store(UnsafeCell<Option<BoardI2c>>);
@@ -79,6 +81,28 @@ pub async fn ensure_servo_power() -> Result<bool, BusError> {
     }
 
     Err(BusError::ServoPower(ServoPowerError::NotLatched))
+}
+
+pub async fn disable_servo_power() -> Result<(), BusError> {
+    with(deassert_servo_power)
+        .await?
+        .map_err(BusError::ServoPower)
+}
+
+pub async fn set_camera_rail(on: bool) -> Result<(), BusError> {
+    with(|i2c| set_camera_rail_blocking(i2c, on))
+        .await?
+        .map_err(BusError::I2c)
+}
+
+pub async fn set_backlight(on: bool) -> Result<(), BusError> {
+    with(|i2c| set_backlight_blocking(i2c, on))
+        .await?
+        .map_err(BusError::I2c)
+}
+
+pub async fn with_i2c<R>(operation: impl FnOnce(&mut BoardI2c) -> R) -> Result<R, BusError> {
+    with(operation).await
 }
 
 /// Battery state of charge and voltage, read back to back.

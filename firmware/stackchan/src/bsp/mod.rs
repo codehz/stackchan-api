@@ -3,6 +3,8 @@
 //! Pin map and register values follow M5Stack's CoreS3 reference init; the
 //! panel is an ILI9342C on SPI2 with its reset line behind the AW9523.
 
+use core::sync::atomic::{AtomicU8, Ordering};
+
 use embedded_hal::delay::DelayNs;
 use esp_hal::Blocking;
 use esp_hal::delay::Delay;
@@ -19,6 +21,13 @@ pub const AW9523_ADDRESS: u8 = 0x58;
 
 const AXP_REG_BAT_GAUGE: u8 = 0xA4;
 const AXP_REG_BAT_ADC_HI: u8 = 0x34;
+const AXP_REG_LDO_ONOFF: u8 = 0x90;
+const AXP_ALDO3: u8 = 1 << 2;
+const AXP_BLDO1: u8 = 1 << 4;
+const AXP_DLDO1: u8 = 1 << 7;
+const AW_P1_BACKLIGHT_BOOST: u8 = 1 << 7;
+
+static LDO_ONOFF: AtomicU8 = AtomicU8::new(0xBF);
 
 /// CoreS3 AXP2101 defaults: audio/camera/screen rails, power-key timing and
 /// the ADC block. Register values from the M5Stack reference init.
@@ -154,6 +163,58 @@ pub fn enable_servo_power(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), S
         delay.delay_ms(20);
     }
     Err(ServoPowerError::NotLatched)
+}
+
+/// Drops PY32 VM EN. Pose is held mechanically; mode/torque are lost.
+pub fn deassert_servo_power(i2c: &mut BoardI2c) -> Result<(), ServoPowerError> {
+    let mut value = [0u8];
+    i2c.write_read(PY32_ADDRESS, &[PY32_REG_OUT_LO], &mut value)?;
+    value[0] &= !PY32_SERVO_POWER_BIT;
+    i2c.write(PY32_ADDRESS, &[PY32_REG_OUT_LO, value[0]])?;
+    Ok(())
+}
+
+/// GC0308 analog rail (AXP ALDO3).
+pub fn set_camera_rail(i2c: &mut BoardI2c, on: bool) -> Result<(), esp_hal::i2c::master::Error> {
+    if on {
+        i2c.write(AXP2101_ADDRESS, &[0x94, 28])?;
+    }
+    set_ldo_bits(i2c, AXP_ALDO3, on)
+}
+
+/// LCD backlight (BLDO1 + DLDO1 + AW9523 boost). Leaves BLDO2 (panel logic) on.
+pub fn set_backlight(i2c: &mut BoardI2c, on: bool) -> Result<(), esp_hal::i2c::master::Error> {
+    set_ldo_bits(i2c, AXP_BLDO1 | AXP_DLDO1, on)?;
+    rmw_bit(i2c, AW9523_ADDRESS, AW_OUTPUT_P1, AW_P1_BACKLIGHT_BOOST, on)
+}
+
+fn set_ldo_bits(i2c: &mut BoardI2c, bits: u8, on: bool) -> Result<(), esp_hal::i2c::master::Error> {
+    let mut value = LDO_ONOFF.load(Ordering::Relaxed);
+    if on {
+        value |= bits;
+    } else {
+        value &= !bits;
+    }
+    i2c.write(AXP2101_ADDRESS, &[AXP_REG_LDO_ONOFF, value])?;
+    LDO_ONOFF.store(value, Ordering::Relaxed);
+    Ok(())
+}
+
+fn rmw_bit(
+    i2c: &mut BoardI2c,
+    address: u8,
+    register: u8,
+    bit: u8,
+    on: bool,
+) -> Result<(), esp_hal::i2c::master::Error> {
+    let mut value = [0u8; 1];
+    i2c.write_read(address, &[register], &mut value)?;
+    if on {
+        value[0] |= bit;
+    } else {
+        value[0] &= !bit;
+    }
+    i2c.write(address, &[register, value[0]])
 }
 
 /// Battery voltage in millivolts from the AXP2101 ADC (14-bit, mV).

@@ -107,6 +107,12 @@ async fn main(spawner: Spawner) -> ! {
     if let Err(error) = bsp::i2c::set_rgb(0, 0, 0).await {
         println!("rgb: init failed: {error:?}");
     }
+    if let Err(error) = audio::set_enabled(false).await {
+        println!("audio: sleep failed: {error}");
+    }
+    if let Err(error) = camera::set_enabled(false).await {
+        println!("camera: sleep failed: {error}");
+    }
 
     let uart = match Uart::new(
         peripherals.UART1,

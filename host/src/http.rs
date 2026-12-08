@@ -1,6 +1,6 @@
 //! Relay HTTP: `/v1` control, snapshot, WebRTC offer, viewer.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,12 +19,87 @@ use crate::device::{device_error, pose_body, Device};
 use crate::rtc::MediaHub;
 
 const VIEWER: &str = include_str!("viewer.html");
+const MEDIA_GRACE: Duration = Duration::from_secs(10);
+const SNAPSHOT_WAKE: Duration = Duration::from_secs(3);
 
 pub struct App {
     pub device: Device,
     pub media: Arc<MediaHub>,
     pub ptt: Arc<AtomicBool>,
     pub last_spin: Mutex<Option<Instant>>,
+    snapshot_holds: AtomicUsize,
+    capture_holds: AtomicUsize,
+    media_state: Mutex<MediaState>,
+}
+
+struct MediaState {
+    camera: bool,
+    audio: bool,
+    last_cam: Option<Instant>,
+    last_aud: Option<Instant>,
+}
+
+impl App {
+    pub fn new(device: Device, media: Arc<MediaHub>, ptt: Arc<AtomicBool>) -> Self {
+        Self {
+            device,
+            media,
+            ptt,
+            last_spin: Mutex::new(None),
+            snapshot_holds: AtomicUsize::new(0),
+            capture_holds: AtomicUsize::new(0),
+            media_state: Mutex::new(MediaState {
+                camera: false,
+                audio: false,
+                last_cam: None,
+                last_aud: None,
+            }),
+        }
+    }
+
+    async fn sync_media(&self) {
+        let peers = self.media.peer_count();
+        let snap = self.snapshot_holds.load(Ordering::Relaxed) > 0;
+        let cap = self.capture_holds.load(Ordering::Relaxed) > 0;
+        let ptt = self.ptt.load(Ordering::Relaxed);
+        let now = Instant::now();
+        let mut state = self.media_state.lock().await;
+        if peers > 0 {
+            state.last_cam = Some(now);
+            state.last_aud = Some(now);
+        } else if cap || ptt {
+            state.last_aud = Some(now);
+        }
+        let want_cam = snap
+            || peers > 0
+            || state
+                .last_cam
+                .is_some_and(|at| now.duration_since(at) < MEDIA_GRACE);
+        let want_aud = cap
+            || ptt
+            || peers > 0
+            || state
+                .last_aud
+                .is_some_and(|at| now.duration_since(at) < MEDIA_GRACE);
+        if want_cam == state.camera && want_aud == state.audio {
+            return;
+        }
+        match self.device.media(want_cam, want_aud).await {
+            Ok(reply) if device_error(&reply).is_none() => {
+                if !want_cam {
+                    self.device.clear_jpeg();
+                }
+                state.camera = want_cam;
+                state.audio = want_aud;
+            }
+            Ok(reply) => {
+                if let Some(code) = device_error(&reply) {
+                    eprintln!("media: device {code}");
+                }
+            }
+            Err(error) => eprintln!("media: {error:#}"),
+        }
+    }
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -64,7 +139,29 @@ async fn health(State(app): State<Arc<App>>) -> Response {
 }
 
 async fn snapshot(State(app): State<Arc<App>>) -> Response {
-    match app.device.snapshot_jpeg() {
+    if let Some(jpeg) = app.device.snapshot_jpeg() {
+        return (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response();
+    }
+    app.snapshot_holds.fetch_add(1, Ordering::AcqRel);
+    app.device.clear_jpeg();
+    let mut jpeg_rx = app.device.subscribe_jpeg();
+    app.sync_media().await;
+    let woke = tokio::time::timeout(SNAPSHOT_WAKE, async {
+        loop {
+            if jpeg_rx.changed().await.is_err() {
+                return None;
+            }
+            if let Some(jpeg) = jpeg_rx.borrow().clone() {
+                return Some(jpeg);
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    app.snapshot_holds.fetch_sub(1, Ordering::AcqRel);
+    app.sync_media().await;
+    match woke {
         Some(jpeg) => {
             (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response()
         }
@@ -87,6 +184,8 @@ fn capture_seconds(query: Option<&str>) -> f32 {
 async fn capture(State(app): State<Arc<App>>, uri: axum::http::Uri) -> Response {
     let seconds = capture_seconds(uri.query());
     let want = ((seconds * 50.0).round() as usize).max(1);
+    app.capture_holds.fetch_add(1, Ordering::AcqRel);
+    app.sync_media().await;
     let mut rx = app.device.subscribe_pcm();
     let collect = async {
         let mut bytes = Vec::with_capacity(want * PCM_BYTES);
@@ -99,7 +198,10 @@ async fn capture(State(app): State<Arc<App>>, uri: axum::http::Uri) -> Response 
         }
         bytes
     };
-    match tokio::time::timeout(Duration::from_secs_f32(seconds + 2.0), collect).await {
+    let collected = tokio::time::timeout(Duration::from_secs_f32(seconds + 2.0), collect).await;
+    app.capture_holds.fetch_sub(1, Ordering::AcqRel);
+    app.sync_media().await;
+    match collected {
         Ok(bytes) if bytes.len() >= PCM_BYTES => {
             let samples = crate::pcm::samples_from_le(&bytes);
             let wav = crate::pcm::write_wav(&samples);
@@ -165,6 +267,7 @@ struct PttBody {
 
 async fn ptt(State(app): State<Arc<App>>, Json(body): Json<PttBody>) -> Response {
     app.ptt.store(body.on, Ordering::Relaxed);
+    app.sync_media().await;
     match app.device.ptt(body.on).await {
         Ok(reply) => map_ok(reply, json!({ "on": body.on })),
         Err(_) => json_error(StatusCode::SERVICE_UNAVAILABLE, "device"),
@@ -229,8 +332,10 @@ async fn play_inner(app: Arc<App>, body: PlayBody) -> Response {
     let frames = (seconds * 50.0).round() as usize;
 
     app.ptt.store(true, Ordering::Relaxed);
+    app.sync_media().await;
     if app.device.ptt(true).await.is_err() {
         app.ptt.store(false, Ordering::Relaxed);
+        app.sync_media().await;
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "device");
     }
 
@@ -266,6 +371,7 @@ async fn play_inner(app: Arc<App>, body: PlayBody) -> Response {
 
     let _ = app.device.ptt(false).await;
     app.ptt.store(false, Ordering::Relaxed);
+    app.sync_media().await;
     no_store(
         Json(json!({
             "ok": true,
@@ -351,5 +457,12 @@ pub async fn spin_watchdog(app: Arc<App>) {
             *app.last_spin.lock().await = None;
             let _ = app.device.stop().await;
         }
+    }
+}
+
+pub async fn media_watchdog(app: Arc<App>) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        app.sync_media().await;
     }
 }

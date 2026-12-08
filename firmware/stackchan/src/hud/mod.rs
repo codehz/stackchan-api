@@ -7,10 +7,10 @@
 use core::cell::RefCell;
 use core::fmt::Write as _;
 use core::net::Ipv4Addr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use critical_section::Mutex;
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::mono_font::ascii::FONT_6X10;
 use embedded_graphics::pixelcolor::Rgb565;
@@ -23,6 +23,7 @@ use crate::bsp::LcdDisplay;
 
 const REFRESH_MS: u64 = 500;
 const BATTERY_EVERY_FRAMES: u32 = 4;
+const SCREEN_IDLE_MS: u64 = 30_000;
 const LINE_X: i32 = 8;
 const LINE_BASE_Y: i32 = 24;
 const LINE_STEP: i32 = 28;
@@ -69,6 +70,10 @@ pub struct Status {
     pub camera_ok: Option<bool>,
     pub mic_ok: Option<bool>,
     pub link: bool,
+    pub camera_power: bool,
+    pub audio_power: bool,
+    pub screen_on: bool,
+    pub servos: bool,
 }
 
 impl Status {
@@ -86,11 +91,21 @@ impl Status {
             camera_ok: None,
             mic_ok: None,
             link: false,
+            camera_power: false,
+            audio_power: false,
+            screen_on: true,
+            servos: true,
         }
     }
 }
 
 static STATUS: Mutex<RefCell<Status>> = Mutex::new(RefCell::new(Status::new()));
+
+static LAST_ACTIVITY_MS: AtomicU32 = AtomicU32::new(0);
+
+fn now_ms() -> u32 {
+    Instant::now().as_millis() as u32
+}
 
 fn update(apply: impl FnOnce(&mut Status)) {
     critical_section::with(|cs| apply(&mut STATUS.borrow_ref_mut(cs)));
@@ -154,8 +169,28 @@ pub fn set_link(up: bool) {
     update(|status| status.link = up);
 }
 
+pub fn activity() {
+    LAST_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+pub fn set_camera_power(on: bool) {
+    if on {
+        LAST_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
+    }
+    update(|status| status.camera_power = on);
+}
+
+pub fn set_audio_power(on: bool) {
+    update(|status| status.audio_power = on);
+}
+
+pub fn set_servos(on: bool) {
+    update(|status| status.servos = on);
+}
+
 #[embassy_executor::task]
 pub async fn hud_task(mut display: LcdDisplay) -> ! {
+    LAST_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
     let mut frame = 0u32;
     let mut last = [Line::new(); 5];
     let mut screen_cleared = false;
@@ -171,9 +206,28 @@ pub async fn hud_task(mut display: LcdDisplay) -> ! {
                 Err(error) => println!("pmu: battery read failed: {error:?}"),
             }
         }
-        render(&mut display, &snapshot(), &mut last, &mut screen_cleared);
+        apply_backlight().await;
+        let status = snapshot();
+        if status.screen_on {
+            render(&mut display, &status, &mut last, &mut screen_cleared);
+        } else {
+            screen_cleared = false;
+        }
         frame = frame.wrapping_add(1);
         Timer::after(Duration::from_millis(REFRESH_MS)).await;
+    }
+}
+
+async fn apply_backlight() {
+    let status = snapshot();
+    let idle_ms = now_ms().wrapping_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed));
+    let want_on = status.camera_power || idle_ms < SCREEN_IDLE_MS as u32;
+    if want_on == status.screen_on {
+        return;
+    }
+    match crate::bsp::i2c::set_backlight(want_on).await {
+        Ok(()) => update(|status| status.screen_on = want_on),
+        Err(error) => println!("lcd: backlight {error:?}"),
     }
 }
 

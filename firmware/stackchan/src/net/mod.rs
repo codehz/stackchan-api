@@ -6,8 +6,13 @@
 
 pub mod mdns;
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
 use embassy_net::{Config, StackResources};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer, with_timeout};
 use esp_hal::peripherals::WIFI;
 use esp_println::println;
@@ -22,6 +27,14 @@ use crate::provision::Credentials;
 use crate::{audio, motion};
 
 static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
+
+static MODEM_SLEEP: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+static WANT_MODEM_SLEEP: AtomicBool = AtomicBool::new(false);
+
+pub fn set_modem_sleep(on: bool) {
+    WANT_MODEM_SLEEP.store(on, Ordering::Relaxed);
+    MODEM_SLEEP.signal(on);
+}
 
 /// Polls the embassy-net runner so the stack keeps working after the initial
 /// association (and across reconnects).
@@ -114,30 +127,41 @@ pub async fn wifi_task(spawner: Spawner, credentials: Credentials, wifi: WIFI<'s
     // The controller must outlive the stack; supervise deauths so a dropped
     // link does not leave the device off the air until the next reset.
     loop {
-        match controller.wait_for_disconnect_async().await {
-            Ok(info) => println!("wifi: disconnected ({info:?}), reconnecting"),
-            Err(error) => println!("wifi: wait_for_disconnect failed: {error:?}"),
-        }
-        hud::set_wifi_retry(credentials.ssid());
-        let _ = motion::stop().await;
-        audio::force_ptt_off();
-        loop {
-            match with_timeout(Duration::from_secs(15), controller.connect_async()).await {
-                Ok(Ok(info)) => {
-                    println!(
-                        "wifi: reconnected ssid={} channel={}",
-                        info.ssid.as_str(),
-                        info.channel
-                    );
-                    disable_power_save(&mut controller);
-                    break;
+        match select(controller.wait_for_disconnect_async(), MODEM_SLEEP.wait()).await {
+            Either::First(result) => {
+                match result {
+                    Ok(info) => println!("wifi: disconnected ({info:?}), reconnecting"),
+                    Err(error) => println!("wifi: wait_for_disconnect failed: {error:?}"),
                 }
-                Ok(Err(error)) => println!("wifi: reconnect failed ({error:?}), retry in 10s"),
-                Err(_) => println!("wifi: reconnect timed out, retry in 10s"),
+                hud::set_wifi_retry(credentials.ssid());
+                let _ = motion::stop().await;
+                audio::force_ptt_off();
+                crate::power::on_wifi_lost().await;
+                loop {
+                    match with_timeout(Duration::from_secs(15), controller.connect_async()).await {
+                        Ok(Ok(info)) => {
+                            println!(
+                                "wifi: reconnected ssid={} channel={}",
+                                info.ssid.as_str(),
+                                info.channel
+                            );
+                            apply_power_save(
+                                &mut controller,
+                                WANT_MODEM_SLEEP.load(Ordering::Relaxed),
+                            );
+                            break;
+                        }
+                        Ok(Err(error)) => {
+                            println!("wifi: reconnect failed ({error:?}), retry in 10s")
+                        }
+                        Err(_) => println!("wifi: reconnect timed out, retry in 10s"),
+                    }
+                    let _ = controller.disconnect_async().await;
+                    hud::set_wifi_retry(credentials.ssid());
+                    Timer::after(Duration::from_secs(10)).await;
+                }
             }
-            let _ = controller.disconnect_async().await;
-            hud::set_wifi_retry(credentials.ssid());
-            Timer::after(Duration::from_secs(10)).await;
+            Either::Second(sleep) => apply_power_save(&mut controller, sleep),
         }
     }
 }
@@ -171,6 +195,17 @@ async fn idle() -> ! {
 /// the AP buffers frames until the next DTIM: HTTP requests arrive about a
 /// second late and bulk TCP frames get dropped. Turn it off again once the
 /// station is up; Wi-Fi still idles, it just stays reachable.
+fn apply_power_save(controller: &mut WifiController<'_>, sleep: bool) {
+    if sleep {
+        match controller.set_power_saving(PowerSaveMode::Minimum) {
+            Ok(()) => println!("wifi: modem sleep on"),
+            Err(error) => println!("wifi: modem sleep enable failed: {error:?}"),
+        }
+    } else {
+        disable_power_save(controller);
+    }
+}
+
 fn disable_power_save(controller: &mut WifiController<'_>) {
     match controller.set_power_saving(PowerSaveMode::None) {
         Ok(()) => println!("wifi: modem sleep off"),

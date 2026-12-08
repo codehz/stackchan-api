@@ -25,6 +25,7 @@ use crate::audio;
 use crate::camera;
 use crate::hud;
 use crate::motion::{self, Pose};
+use crate::power;
 
 type Frame = String<TCP_MAX_FRAME>;
 
@@ -65,11 +66,13 @@ async fn link_task(stack: Stack<'static>) {
     loop {
         prepare_socket(&mut session);
         println!("link: listening tcp {CONTROL_PORT}");
+        power::enter_deep_idle().await;
         if session.accept(CONTROL_PORT).await.is_err() {
             reset_socket(&mut session).await;
             Timer::after(Duration::from_millis(200)).await;
             continue;
         }
+        power::leave_deep_idle().await;
 
         loop {
             prepare_socket(&mut incoming);
@@ -112,6 +115,7 @@ async fn drop_session() {
     hud::set_link(false);
     let _ = motion::stop().await;
     audio::force_ptt_off();
+    let _ = power::set_media(false, false).await;
 }
 
 async fn run_session(socket: &mut TcpSocket<'_>, udp: &UdpSocket<'_>) {
@@ -147,6 +151,7 @@ async fn run_session(socket: &mut TcpSocket<'_>, udp: &UdpSocket<'_>) {
         audio::force_ptt_off();
     }
     let _ = motion::stop().await;
+    let _ = power::set_media(false, false).await;
     hud::set_link(false);
     println!("link: session end ({outcome})");
 }
@@ -268,6 +273,7 @@ async fn dispatch(
         },
         CmdKind::Health => health_reply(request.id),
         CmdKind::Look => {
+            hud::activity();
             let (Some(yaw), Some(pitch)) = (request.yaw_deg, request.pitch_deg) else {
                 return fail(request.id, "cmd");
             };
@@ -277,6 +283,7 @@ async fn dispatch(
             }
         }
         CmdKind::Spin => {
+            hud::activity();
             let Some(yaw_vel) = request.yaw_vel else {
                 return fail(request.id, "cmd");
             };
@@ -288,15 +295,22 @@ async fn dispatch(
                 Err(error) => motion_fail(request.id, error),
             }
         }
-        CmdKind::Stop => match motion::stop().await {
-            Ok(pose) => pose_reply(request.id, pose),
-            Err(error) => motion_fail(request.id, error),
-        },
-        CmdKind::Home => match motion::home().await {
-            Ok(pose) => pose_reply(request.id, pose),
-            Err(error) => motion_fail(request.id, error),
-        },
+        CmdKind::Stop => {
+            hud::activity();
+            match motion::stop().await {
+                Ok(pose) => pose_reply(request.id, pose),
+                Err(error) => motion_fail(request.id, error),
+            }
+        }
+        CmdKind::Home => {
+            hud::activity();
+            match motion::home().await {
+                Ok(pose) => pose_reply(request.id, pose),
+                Err(error) => motion_fail(request.id, error),
+            }
+        }
         CmdKind::Rgb => {
+            hud::activity();
             let (Some(r), Some(g), Some(b)) = (request.r, request.g, request.b) else {
                 return fail(request.id, "cmd");
             };
@@ -309,9 +323,13 @@ async fn dispatch(
             }
         }
         CmdKind::Ptt => {
+            hud::activity();
             let Some(on) = request.on else {
                 return fail(request.id, "cmd");
             };
+            if on && !audio::wanted() {
+                return fail(request.id, "audio");
+            }
             if on {
                 if !*ptt {
                     *ptt = true;
@@ -322,6 +340,15 @@ async fn dispatch(
                 audio::ptt_end();
             }
             ok(request.id)
+        }
+        CmdKind::Media => {
+            let (Some(camera), Some(audio_on)) = (request.camera, request.audio) else {
+                return fail(request.id, "cmd");
+            };
+            match power::set_media(camera, audio_on).await {
+                Ok(()) => ok(request.id),
+                Err(code) => fail(request.id, code),
+            }
         }
     }
 }
@@ -540,14 +567,18 @@ fn append_health(body: &mut Frame) {
     }
     let _ = write!(
         body,
-        ",\"camera\":\"{}\",\"audio\":{{\"uplink\":{},\"ptt\":{}}}",
+        ",\"camera\":\"{}\",\"audio\":{{\"uplink\":{},\"ptt\":{}}},\"power\":{{\"camera\":{},\"audio\":{},\"screen\":{},\"servos\":{}}}",
         if status.camera_ok == Some(true) {
             "ok"
         } else {
             "fail"
         },
-        audio::ready(),
+        audio::uplink_live(),
         audio::ptt_active(),
+        status.camera_power,
+        status.audio_power,
+        status.screen_on,
+        status.servos,
     );
 }
 

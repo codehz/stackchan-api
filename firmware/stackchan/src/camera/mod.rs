@@ -24,9 +24,11 @@ mod gc0308_regs;
 
 use alloc::sync::Arc;
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use critical_section::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
+use embassy_time::{Duration as WaitDuration, Timer};
 use esp_hal::dma::aligned::DmaAlignedMut;
 use esp_hal::dma::{DmaDescriptor, DmaRxStreamBuf};
 use esp_hal::lcd_cam::cam::{Camera, Config as CamConfig, EofMode};
@@ -42,8 +44,8 @@ use esp_rtos::CurrentThreadHandle;
 use jpeg_encoder::{ColorType, Encoder};
 use static_cell::{ConstStaticCell, StaticCell};
 
+use crate::bsp;
 use crate::hud;
-
 /// Private stack for the core-1 capture/encode loop.
 static CAMERA_STACK: ConstStaticCell<Stack<{ 32 * 1024 }>> = ConstStaticCell::new(Stack::new());
 
@@ -95,6 +97,56 @@ static LATEST: Mutex<RefCell<Option<LatestFrame>>> = Mutex::new(RefCell::new(Non
 /// Set on every publish. Streams await it instead of polling, so a new frame
 /// reaches the socket as soon as it is encoded.
 static FRAME_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static WANTED: AtomicBool = AtomicBool::new(false);
+static CAPTURING: AtomicBool = AtomicBool::new(false);
+
+pub fn wanted() -> bool {
+    WANTED.load(Ordering::Acquire)
+}
+
+pub fn clear_latest() {
+    critical_section::with(|cs| *LATEST.borrow_ref_mut(cs) = None);
+}
+
+/// Start or park JPEG capture. Do not cycle ALDO3: that NACKs GC0308.
+pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
+    if on {
+        if WANTED.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let init = bsp::i2c::with_i2c(|i2c| {
+            let mut delay = esp_hal::delay::Delay::new();
+            gc0308::init(i2c, &mut delay)
+        })
+        .await;
+        match init {
+            Ok(Ok(())) => {
+                WANTED.store(true, Ordering::Release);
+                hud::set_camera_power(true);
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                println!("camera: gc0308 init failed: {error:?}");
+                Err("camera")
+            }
+            Err(error) => {
+                println!("camera: i2c failed: {error:?}");
+                Err("camera")
+            }
+        }
+    } else {
+        WANTED.store(false, Ordering::Release);
+        clear_latest();
+        for _ in 0..25 {
+            if !CAPTURING.load(Ordering::Acquire) {
+                break;
+            }
+            Timer::after(WaitDuration::from_millis(20)).await;
+        }
+        hud::set_camera_power(false);
+        Ok(())
+    }
+}
 
 /// Latest encoded frame: sequence number and a shared JPEG.
 ///
@@ -185,6 +237,13 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
     let mut next_capture = Instant::now();
 
     loop {
+        if !WANTED.load(Ordering::Acquire) {
+            CAPTURING.store(false, Ordering::Release);
+            CurrentThreadHandle::get().delay_until(Instant::now() + Duration::from_millis(50));
+            continue;
+        }
+        CAPTURING.store(true, Ordering::Release);
+
         // Pace the sensor readout itself, not just the socket: the DMA is
         // left unarmed between captures, so surplus frames are never copied
         // out or encoded. The vsync resync is part of the period.

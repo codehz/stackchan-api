@@ -54,9 +54,18 @@ static UPLINK: PubSubChannel<CriticalSectionRawMutex, [u8; CHUNK_BYTES], 8, 4, 1
 static DOWNLINK: Channel<CriticalSectionRawMutex, [u8; CHUNK_BYTES], 4> = Channel::new();
 static PTT_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static AUDIO_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static WANTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn ready() -> bool {
     AUDIO_READY.load(Ordering::Acquire)
+}
+
+pub fn wanted() -> bool {
+    WANTED.load(Ordering::Acquire)
+}
+
+pub fn uplink_live() -> bool {
+    ready() && wanted()
 }
 
 pub type UplinkSubscriber =
@@ -149,6 +158,36 @@ pub fn init_codecs(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), CodecErr
     AUDIO_READY.store(true, Ordering::Release);
     crate::hud::set_mic(true);
     Ok(())
+}
+
+pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
+    if on {
+        if WANTED.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let result = crate::bsp::i2c::with_i2c(|i2c| {
+            let mut delay = Delay::new();
+            init_es7210(i2c, &mut delay)?;
+            init_aw88298(i2c, &mut delay)?;
+            Ok::<(), CodecError>(())
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {
+                WANTED.store(true, Ordering::Release);
+                AUDIO_READY.store(true, Ordering::Release);
+                crate::hud::set_mic(true);
+                crate::hud::set_audio_power(true);
+                Ok(())
+            }
+            _ => Err("audio"),
+        }
+    } else {
+        WANTED.store(false, Ordering::Release);
+        // Shared I2S: do not clock-gate ES7210/AW88298 or TX DMA dies.
+        crate::hud::set_audio_power(false);
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -288,7 +327,7 @@ async fn rx_loop(
             println!("audio: RX DMA error");
         }
 
-        if !ptt_active() {
+        if wanted() && !ptt_active() {
             let stereo = buffer.as_slice();
             let mut mono = [0u8; CHUNK_BYTES];
             downmix(stereo, &mut mono);

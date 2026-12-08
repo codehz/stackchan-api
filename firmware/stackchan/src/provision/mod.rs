@@ -13,6 +13,7 @@ use esp_hal::Blocking;
 use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
 use esp_println::println;
 
+use crate::hud;
 use crate::motion;
 use crate::provision::store::CredentialError;
 
@@ -62,6 +63,7 @@ async fn handle_line(bytes: &[u8], store: &mut Option<Store>) {
     if line.is_empty() {
         return;
     }
+    hud::activity();
 
     let (command, args) = match line.split_once(' ') {
         Some((command, args)) => (command, args.trim()),

@@ -19,7 +19,7 @@
 - 能绝对转头（偏航约 ±128°、俯仰 5°–85°），能按住让偏航连续转，松手或断线后头停。
 - 能听到现场声。在 **localhost 或 HTTPS** 下按住说话能从喇叭出声；纯 HTTP 局域网页可以看/转头，对讲会被浏览器拒绝（见 §13）。
 - 本机屏显示 IP / 姿态 / 电量，串口也能看到同一信息。相机热路径开启时背光常亮；进入省电后 30 s 无本机串口/远程运动/RGB/PTT 则关背光。
-- 中继常驻但无 WebRTC、快照、录音、PTT/play 时，设备停 JPEG/PCM、关掉相机 ALDO3 与编解码器；hop TCP 断开时再关 RGB、舵机 VM EN，并允许 Wi‑Fi modem sleep。
+- 中继常驻但无 WebRTC、快照、录音、PTT/play 时，设备停 JPEG 采集与 PCM 上行；hop TCP 断开时再关 RGB、舵机 VM EN，并允许 Wi‑Fi modem sleep。
 - 第二路浏览器能看画面，也能转头或对讲；并发后写覆盖。
 - 设备↔中继的 JPEG/PCM 在 UDP 不可写或分片不齐时丢帧，不因 TCP 重传把画面卡死。
 
@@ -540,8 +540,8 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 - **官方 yaw 位置不是真 360°**：超过 ±128° 必须 `spin`，查看器不能把圆周滑条当成绝对角。
 - **无标定**：若机械零点偏了，`home` 不正对。接受。
 - **明文麦克风**：局域网内能打到中继的人可听。接受。
-- **相机 ALDO3 循环**：GC0308 掉电后必须重跑 I2C init。LCD_CAM 外设保持。失败则 `camera=fail`，snapshot 503。
-- **编解码器睡眠**：ES7210/AW88298 走寄存器低功耗，ALDO1/2 与 I2S TX 静音时钟保持（I2S 全停会把喇叭/麦打坏）。唤醒须复用现有 init 序列。
+- **相机 ALDO3 循环（推迟）**：关 ALDO3 后再开，GC0308 对 0x21 NACK。现行轨保持，只停 DMA/JPEG。背光改 AXP 0x90 用缓存掩码，禁止 RMW，以免清掉 ALDO3。
+- **编解码器寄存器睡眠（推迟）**：ES7210 CLOCK_OFF / AW88298 PWDN 把共享 I2S TX 打成欠载循环。现行只停 PCM 上行，时钟与芯片保持。
 - **舵机 VM EN**：机械上断电不垂头；重上电后 goal 丢失，hello 后 `look` 上次姿态，角度允许和断电前有偏移。
 - **Wi-Fi 省电 / AMPDU**：STA 必须在 `esp_wifi_start` 后再关 Power Save；与 GL-MT3000 组合时关闭 AMPDU RX/TX，否则大帧/突发仍会丢。这与传输层无关，link 替换后仍要保持。
 
@@ -579,7 +579,7 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 
 宽限期 **10 s**：WebRTC 从 1→0、capture/ptt/play 结束后，对应轨保持开 10 s，抗重连抖动。
 
-**snapshot 例外**：唤醒 → 等一帧 → 若没有其他相机消费者则**立刻** `camera=false`，不走 10 s。等待上限 **3 s**（含 ALDO3 + GC0308 init）；超时 503 `"camera"`。JPEG 本身仍按现网 ~100–200 ms 编码/传输，该数字不含上电。
+**snapshot 例外**：唤醒采集 → 等一帧 → 若没有其他相机消费者则**立刻** `camera=false`，不走 10 s。等待上限 **3 s**；超时 503 `"camera"`。
 
 `media_pump` 在两轨都关时不应空转解码：无 JPEG/PCM 可订阅即可。
 
@@ -593,8 +593,8 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 
 | 字段 | true | false |
 |---|---|---|
-| `camera` | ALDO3 开、GC0308 init（若刚上电）、核 1 DMA+JPEG、UDP JPEG | 停 DMA/JPEG、ALDO3 关 |
-| `audio` | 编解码器从睡眠唤醒（现有 ES7210/AW88298 序列）、PCM UDP 上行 | 停上行、芯片寄存器睡眠；**不**关 ALDO1/2、**不**停 I2S TX 静音时钟 |
+| `camera` | 核 1 DMA+JPEG、UDP JPEG（ALDO3 保持） | 停 DMA/JPEG |
+| `audio` | PCM UDP 上行 | 停上行；I2S TX 静音时钟与编解码器保持 |
 
 默认（`hello` 之后、尚未 `media`）：两轨都关。旧中继不发 `media` 则永远无画面——hop 私有，固件与 `host/` 必须一起更新。
 
@@ -637,9 +637,9 @@ stateDiagram-v2
 | 层 | 改动 |
 |---|---|
 | `stackchan-proto` | `CmdKind::Media`；`Request.camera` / `Request.audio` |
-| 固件 `camera` | 核 1 可暂停；ALDO3 开关 + GC0308 再 init |
-| 固件 `audio` | 睡眠/唤醒寄存器；I2S TX 保持 |
-| 固件 `bsp` | ALDO3、BLDO1/DLDO1、VM EN 关、RGB 0 |
+| 固件 `camera` | 核 1 可暂停；enable 时 GC0308 再 init，不关 ALDO3 |
+| 固件 `audio` | 停上行发布；不寄存器睡眠 |
+| 固件 `bsp` | 背光 BLDO1/DLDO1（缓存 0x90）、VM EN 关、RGB 0 |
 | 固件 `link` | `media` dispatch；session 结束走深空闲；`hello` 后恢复舵机姿态 |
 | 固件 `net` | 仅深空闲开 PS；`hello`/accept 后必须再 `disable_power_save` |
 | 固件 `hud` | 背光状态；health `power.*` |

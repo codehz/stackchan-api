@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use tokio::sync::Mutex;
 
 use crate::device::Device;
 use crate::http::App;
@@ -108,15 +107,14 @@ fn main() -> Result<()> {
 async fn serve(device_host: String, bind: String) -> Result<()> {
     let device = Device::spawn(device_host);
     let media = Arc::new(MediaHub::new()?);
-    let app = Arc::new(App {
-        device: device.clone(),
-        media: Arc::clone(&media),
-        ptt: Arc::new(AtomicBool::new(false)),
-        last_spin: Mutex::new(None),
-    });
+    let app = Arc::new(App::new(
+        device.clone(),
+        Arc::clone(&media),
+        Arc::new(AtomicBool::new(false)),
+    ));
     tokio::spawn(rtc::media_pump(device, Arc::clone(&media)));
     tokio::spawn(http::spin_watchdog(Arc::clone(&app)));
-
+    tokio::spawn(http::media_watchdog(Arc::clone(&app)));
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("bind {bind}"))?;

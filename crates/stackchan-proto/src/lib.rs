@@ -168,6 +168,7 @@ pub enum CmdKind {
     Home,
     Rgb,
     Ptt,
+    Media,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -192,9 +193,31 @@ pub struct Request {
     pub b: Option<u8>,
     #[serde(default)]
     pub on: Option<bool>,
+    #[serde(default)]
+    pub camera: Option<bool>,
+    #[serde(default)]
+    pub audio: Option<bool>,
 }
 
 impl Request {
+    pub fn new(cmd: CmdKind) -> Self {
+        Self {
+            id: 0,
+            cmd,
+            udp_port: None,
+            yaw_deg: None,
+            pitch_deg: None,
+            speed: None,
+            yaw_vel: None,
+            r: None,
+            g: None,
+            b: None,
+            on: None,
+            camera: None,
+            audio: None,
+        }
+    }
+
     pub fn look_speed(&self) -> u16 {
         self.speed.unwrap_or(DEFAULT_LOOK_SPEED)
     }
@@ -309,6 +332,16 @@ mod tests {
         assert_eq!(consumed, raw.len());
         assert_eq!(request.cmd, CmdKind::Hello);
         assert_eq!(request.udp_port, Some(19001));
+    }
+
+    #[test]
+    fn json_core_parses_media() {
+        let raw = br#"{"id":3,"cmd":"media","camera":true,"audio":false}"#;
+        let (request, consumed) = serde_json_core::from_slice::<Request>(raw).unwrap();
+        assert_eq!(consumed, raw.len());
+        assert_eq!(request.cmd, CmdKind::Media);
+        assert_eq!(request.camera, Some(true));
+        assert_eq!(request.audio, Some(false));
     }
 
     #[test]
