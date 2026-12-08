@@ -24,7 +24,7 @@ const LINE_MAX: usize = 96;
 #[embassy_executor::task]
 pub async fn cli_task(mut usb: UsbSerialJtag<'static, Blocking>, mut store: Option<Store>) -> ! {
     println!(
-        "serial: wifi show|set|clear, camera sleep|test, look <yaw> <pitch> [speed], spin <vel>, stop, home, pose, reboot"
+        "serial: wifi show|set|clear, camera sleep|test, servo read|cycle [ms], look <yaw> <pitch> [speed], spin <vel>, stop, home, pose, reboot"
     );
 
     let mut line = [0u8; LINE_MAX];
@@ -74,6 +74,7 @@ async fn handle_line(bytes: &[u8], store: &mut Option<Store>) {
     match command {
         "wifi" => handle_wifi(args, store),
         "camera" => handle_camera(args).await,
+        "servo" => handle_servo(args).await,
         "look" => handle_look(args).await,
         "spin" => handle_spin(args).await,
         "stop" => report_pose(motion::stop().await),
@@ -115,6 +116,28 @@ async fn handle_camera(args: &str) {
             }
         }
         _ => println!("err: usage: camera sleep|test"),
+    }
+}
+
+async fn handle_servo(args: &str) {
+    let mut args = args.split_ascii_whitespace();
+    match args.next() {
+        Some("read") => match motion::probe_read().await {
+            Ok(()) => {}
+            Err(error) => println!("err: servo {error:?}"),
+        },
+        Some("cycle") => {
+            let down_ms = args
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(500)
+                .min(10_000);
+            match motion::probe_power_cycle(down_ms).await {
+                Ok(()) => println!("servo: cycle ok"),
+                Err(error) => println!("err: servo {error:?}"),
+            }
+        }
+        _ => println!("err: usage: servo read|cycle [down_ms]"),
     }
 }
 

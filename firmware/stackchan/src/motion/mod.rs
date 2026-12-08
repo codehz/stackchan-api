@@ -39,6 +39,9 @@ const MOVE_TIME_MS: u16 = 0;
 /// A held spin stops if no client refreshes it; a dropped viewer must not
 /// leave the head turning until someone sends `stop`.
 const SPIN_TIMEOUT_MS: u64 = 10_000;
+/// Budget for the SCS0009 boot after VM EN is asserted: measured ~680 ms past
+/// the PY32 latch before the first position read answers.
+const SERVO_BOOT_TIMEOUT: Duration = Duration::from_millis(2000);
 
 #[derive(Debug)]
 pub enum MotionError {
@@ -98,6 +101,45 @@ pub async fn home() -> Result<Pose, MotionError> {
 
 pub async fn refresh_pose() -> Result<Pose, MotionError> {
     with_motion(async |motion| motion.read_pose().await).await
+}
+
+/// Serial diagnostic: times one bare read of each servo, with no power
+/// recovery behind it, so a dead bus stays visible.
+pub async fn probe_read() -> Result<(), MotionError> {
+    with_motion(async |motion| {
+        let started = Instant::now();
+        for id in [YAW_SERVO_ID, PITCH_SERVO_ID] {
+            match motion.bus.read_u16(id, scs::ADDR_PRESENT_POSITION).await {
+                Ok(raw) => println!(
+                    "motion: probe read id={id} raw={raw} at {} ms",
+                    started.elapsed().as_millis()
+                ),
+                Err(error) => println!(
+                    "motion: probe read id={id} failed {error:?} at {} ms",
+                    started.elapsed().as_millis()
+                ),
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Serial diagnostic: drops VM EN like deep idle does, re-asserts it, and
+/// logs each read until the servos answer. Leaves them configured and holding.
+pub async fn probe_power_cycle(down_ms: u64) -> Result<(), MotionError> {
+    with_motion(async |motion| motion.probe_power_cycle(down_ms).await).await
+}
+
+/// Waits out the SCS0009 boot after VM EN, then re-applies the RAM-only servo
+/// state and holds the measured pose. Deep idle drops the rail, so torque and
+/// limits have to be reprogrammed before a restored pose can move anything.
+pub async fn restore_after_power_cycle() -> Result<(), MotionError> {
+    with_motion(async |motion| {
+        motion.await_ready(SERVO_BOOT_TIMEOUT).await?;
+        motion.reseat_after_cycle().await
+    })
+    .await
 }
 
 /// Stops a spin that no client has refreshed, so a crashed viewer cannot keep
@@ -398,24 +440,55 @@ impl Motion {
         // The rail is back but the SCS0009 boot is not done: writes sent before
         // it answers are silently dropped, so poll a read first instead of
         // reprogramming a servo that is still starting up.
-        let mut awake = false;
-        for _ in 0..10 {
-            if self
+        self.await_ready(SERVO_BOOT_TIMEOUT)
+            .await
+            .map_err(|error| {
+                println!("motion: servos did not answer after power restore");
+                error
+            })?;
+
+        self.reseat_after_cycle().await?;
+        Ok(true)
+    }
+
+    /// Polls the yaw servo until it answers. The PY32 latch only proves the
+    /// rail is on; the SCS0009 answer ~0.7 s later (measured), so a fixed
+    /// settle delay is a guess and a single 20 ms read is too eager.
+    async fn await_ready(&mut self, timeout: Duration) -> Result<(), MotionError> {
+        let started = Instant::now();
+        let mut logged = false;
+        loop {
+            match self
                 .bus
                 .read_u16(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
                 .await
-                .is_ok()
             {
-                awake = true;
-                break;
+                Ok(_) => {
+                    if logged {
+                        println!(
+                            "motion: servos answered after {} ms",
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    if !logged {
+                        println!("motion: waiting for servo boot ({error:?})");
+                        logged = true;
+                    }
+                }
             }
-            Timer::after(Duration::from_millis(100)).await;
+            if started.elapsed() >= timeout {
+                return Err(MotionError::Power);
+            }
+            Timer::after(Duration::from_millis(20)).await;
         }
-        if !awake {
-            println!("motion: servos did not answer after power restore");
-            return Err(MotionError::Power);
-        }
+    }
 
+    /// Re-programs both servos after a power cycle and holds the measured
+    /// position; a stale commanded angle must not snap the head to it.
+    async fn reseat_after_cycle(&mut self) -> Result<(), MotionError> {
         // The servos power-cycled, so mode, torque and goals are gone.
         self.pose.spinning = false;
         self.spin_deadline = None;
@@ -423,8 +496,6 @@ impl Motion {
             self.bus.configure_servo(id).await?;
         }
 
-        // Hold wherever the head physically is; a stale commanded angle must
-        // not snap it across the desk after recovery.
         let yaw_raw = self
             .bus
             .read_u16(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
@@ -454,7 +525,75 @@ impl Motion {
         } else {
             println!("motion: servo power restored, position read failed");
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// Deep-idle power cycle with per-read logging. The down time and every
+    /// failed response window show whether the budget after VM EN is the
+    /// problem or the bus needs longer than one 20 ms read.
+    async fn probe_power_cycle(&mut self, down_ms: u64) -> Result<(), MotionError> {
+        // Disarm a spin first: wheel mode does not survive the rail going away.
+        let _ = self
+            .bus
+            .write_u16(YAW_SERVO_ID, scs::ADDR_GOAL_TIME, 0)
+            .await;
+        self.pose.spinning = false;
+        self.spin_deadline = None;
+
+        let off = Instant::now();
+        bsp::i2c::disable_servo_power().await.map_err(|error| {
+            println!("motion: probe rail off failed: {error:?}");
+            MotionError::Power
+        })?;
+        println!(
+            "motion: probe rail off after {} ms, down {down_ms} ms",
+            off.elapsed().as_millis()
+        );
+        Timer::after(Duration::from_millis(down_ms)).await;
+
+        let up = Instant::now();
+        let cycled = bsp::i2c::ensure_servo_power().await.map_err(|error| {
+            println!("motion: probe rail on failed: {error:?}");
+            MotionError::Power
+        })?;
+        println!(
+            "motion: probe rail on latched={cycled} after {} ms",
+            up.elapsed().as_millis()
+        );
+
+        let deadline = up.elapsed() + Duration::from_secs(5);
+        let mut reads = 0u32;
+        loop {
+            reads += 1;
+            match self
+                .bus
+                .read_u16(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
+                .await
+            {
+                Ok(raw) => {
+                    println!(
+                        "motion: probe yaw answered raw={raw} after {} ms ({reads} reads)",
+                        up.elapsed().as_millis()
+                    );
+                    break;
+                }
+                Err(error) => println!(
+                    "motion: probe yaw read {reads} failed {error:?} at {} ms",
+                    up.elapsed().as_millis()
+                ),
+            }
+            if up.elapsed() >= deadline {
+                println!(
+                    "motion: probe gave up after {} ms",
+                    up.elapsed().as_millis()
+                );
+                return Err(MotionError::Power);
+            }
+            Timer::after(Duration::from_millis(20)).await;
+        }
+
+        self.reseat_after_cycle().await?;
+        Ok(())
     }
 
     fn snapshot(&self) -> Pose {

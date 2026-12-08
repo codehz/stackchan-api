@@ -88,7 +88,7 @@ cargo run --release --manifest-path host/Cargo.toml -- look 0 45
 cargo run --release --manifest-path host/Cargo.toml -- snapshot -o x.jpg
 ```
 
-**Serial (device, not relay):** `wifi show|set <ssid> <password>|clear`, `look`, `spin`, `stop`, `home`, `pose`, `reboot`. `wifi set` stores only (`saved; reboot to apply`); never log the password.
+**Serial (device, not relay):** `wifi show|set <ssid> <password>|clear`, `camera sleep|test`, `servo read|cycle [ms]`, `look`, `spin`, `stop`, `home`, `pose`, `reboot`. `wifi set` stores only (`saved; reboot to apply`); never log the password. `camera test` times sleep→first JPEG; `servo cycle` drops VM EN and logs every read window until the SCS0009 answer (boot is ~680 ms past the latch).
 
 No Makefile, justfile, Docker, or CI. `cargo fmt` / `clippy` / `check` per package. Firmware denies `clippy::mem_forget` and `clippy::large_stack_frames` (`stack-size-threshold = 1024`).
 

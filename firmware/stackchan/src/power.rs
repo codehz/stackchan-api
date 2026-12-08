@@ -7,7 +7,6 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use critical_section::Mutex;
-use embassy_time::{Duration, Timer};
 use esp_println::println;
 
 use crate::audio;
@@ -65,9 +64,14 @@ pub async fn leave_deep_idle() {
     println!("power: leave deep idle");
     net::set_modem_sleep(false);
     match bsp::i2c::ensure_servo_power().await {
-        Ok(_) => {
+        Ok(cycled) => {
             hud::set_servos(true);
-            Timer::after(Duration::from_millis(250)).await;
+            // The rail was off, so the SCS0009 are still booting (~0.7 s past
+            // the latch) and their torque/limits are RAM-only. Wait for a
+            // answering bus and re-apply that state before the pose restore.
+            if cycled && let Err(error) = motion::restore_after_power_cycle().await {
+                println!("power: servo restore failed: {error:?}");
+            }
         }
         Err(error) => println!("power: servo rail on failed: {error:?}"),
     }

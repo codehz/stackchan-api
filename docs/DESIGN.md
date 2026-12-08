@@ -411,7 +411,7 @@ stateDiagram-v2
 - 非零 `spin` 10 s 无续期：看门狗 `stop`。
 - Wi-Fi 断开或 hop 会话结束：走 `stop`。
 - `stop`：偏航 PWM=0 并切回位置，目标角 = 当前读数；读失败先重新使能 PY32 VM EN 重试一次，仍失败返回错误（不再静默保持旧角）。
-- 舵机总线 Uart/Timeout：重新断言 PY32 VM EN；若舵机确实掉电，重建 response level、位置模式与扭矩，然后重试原命令一次。
+- 舵机总线 Uart/Timeout：重新断言 PY32 VM EN；若舵机确实掉电，先轮询到 SCS0009 真正应答（上电后约 680 ms，不能只看 PY32 锁存），再重建 response level、位置模式与扭矩，然后重试原命令一次。
 - 每次 `look`/`spin`/`stop` 都读回一次确认总线存活；总线已死则 `ok: false`，而不是假成功。
 - 堵转：不做官方那套电流检测；靠俯仰夹紧。文档警告手扳电机。
 
@@ -611,7 +611,7 @@ PTT 在 `audio=false` 时失败 `"audio"`。中继先 `media audio=true` 再 `pt
 1. `stop` + `ptt` 关（已有）。
 2. 记住当前姿态（读失败则跳过恢复）。
 3. RGB 全 0。
-4. PY32 VM EN 关。机械不垂头；下次 `hello` 后 `enable_servo_power` + `look(上次 yaw, pitch)`。偏移与冷启动同类，接受。
+4. PY32 VM EN 关。机械不垂头；下次 `hello` 后 `enable_servo_power`，等 SCS0009 应答（约 680 ms）后重建扭矩/位置模式并保持当前姿态，再 `look(上次 yaw, pitch)`。偏移与冷启动同类，接受。
 5. `WifiController::set_power_saving` 打开 modem sleep。`hello` 成功立刻再走现有 `disable_power_save`。有会话期间禁止 PS。
 
 媒体空闲（会话还在）以及第二路 `serve` 踢第一路：**不**关 VM EN、**不**关 RGB、**不**开 Wi‑Fi PS。新会话仍须再发 `media`。
