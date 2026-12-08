@@ -4,38 +4,22 @@
 //! polling, RGB writes) need it. Access is serialized with an async mutex;
 //! each critical section is short and contains no `.await`.
 
-use core::cell::UnsafeCell;
-
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Timer};
 
 use super::{
     BoardI2c, ServoPowerError, assert_servo_power, battery_mv, battery_percent,
     deassert_servo_power, rmw_bit, servo_power_latched, set_backlight as set_backlight_blocking,
 };
+use crate::exclusive::Exclusive;
 
-struct Store(UnsafeCell<Option<BoardI2c>>);
-
-// SAFETY: every access is made while `BUSY` is held.
-unsafe impl Sync for Store {}
-
-static STORE: Store = Store(UnsafeCell::new(None));
-static BUSY: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+static STORE: Exclusive<BoardI2c> = Exclusive::new();
 
 pub async fn init(i2c: BoardI2c) {
-    let _busy = BUSY.lock().await;
-    // SAFETY: protected by `BUSY`.
-    unsafe {
-        *STORE.0.get() = Some(i2c);
-    }
+    STORE.set(i2c).await;
 }
 
 async fn with<R>(operation: impl FnOnce(&mut BoardI2c) -> R) -> Result<R, BusError> {
-    let _busy = BUSY.lock().await;
-    // SAFETY: protected by `BUSY`; the closure performs blocking work only.
-    let slot = unsafe { &mut *STORE.0.get() };
-    slot.as_mut().map(operation).ok_or(BusError::Unavailable)
+    STORE.with(operation).await.ok_or(BusError::Unavailable)
 }
 
 #[derive(Debug)]

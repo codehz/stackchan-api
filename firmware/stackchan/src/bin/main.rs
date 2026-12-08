@@ -40,18 +40,18 @@ esp_bootloader_esp_idf::esp_app_desc!();
 async fn main(spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+    let board = bsp::Board::from_peripherals(peripherals);
 
     // Internal RAM heap for the Wi-Fi driver and other DMA-visible allocations.
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
     esp_alloc::heap_allocator!(size: 32 * 1024);
 
     // 8 MB PSRAM: frame buffers and audio rings live here.
-    esp_alloc::psram_allocator!(peripherals.PSRAM, esp_hal::psram);
+    esp_alloc::psram_allocator!(board.psram, esp_hal::psram);
 
-    let timg0 = TimerGroup::new(peripherals.TIMG0);
-    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
-
-    let mut i2c = bsp::new_i2c(peripherals.I2C0, peripherals.GPIO12, peripherals.GPIO11);
+    let timg0 = TimerGroup::new(board.timg0);
+    esp_rtos::start(timg0.timer0, board.from_cpu_intr0);
+    let mut i2c = bsp::new_i2c(board.i2c);
     let mut delay = Delay::new();
     match bsp::init_power(&mut i2c, &mut delay) {
         Ok(()) => println!("pmu: rails up, LCD reset released"),
@@ -66,15 +66,7 @@ async fn main(spawner: Spawner) -> ! {
         Err(error) => println!("camera: init failed: {error:?}"),
     }
 
-    match audio::setup(
-        peripherals.I2S0,
-        peripherals.DMA_CH0,
-        peripherals.GPIO0,
-        peripherals.GPIO34,
-        peripherals.GPIO33,
-        peripherals.GPIO14,
-        peripherals.GPIO13,
-    ) {
+    match audio::setup(board.audio) {
         Ok(audio) => {
             audio::spawn(&spawner, audio);
             // Let MCLK/BCLK run before touching the ES7210.
@@ -87,13 +79,7 @@ async fn main(spawner: Spawner) -> ! {
         Err(error) => println!("audio: I2S setup failed: {error}"),
     }
 
-    match bsp::init_display(
-        peripherals.SPI2,
-        peripherals.GPIO36,
-        peripherals.GPIO37,
-        peripherals.GPIO3,
-        peripherals.GPIO35,
-    ) {
+    match bsp::init_display(board.display) {
         Ok(display) => {
             println!("lcd: ILI9342C ready");
             bsp::i2c::init(i2c).await;
@@ -115,12 +101,12 @@ async fn main(spawner: Spawner) -> ! {
     }
 
     let uart = match Uart::new(
-        peripherals.UART1,
+        board.servo.uart,
         UartConfig::default().with_baudrate(1_000_000),
     ) {
         Ok(uart) => uart
-            .with_tx(peripherals.GPIO6)
-            .with_rx(peripherals.GPIO7)
+            .with_tx(board.servo.tx)
+            .with_rx(board.servo.rx)
             .into_async(),
         Err(error) => {
             println!("motion: UART1 config failed: {error:?}");
@@ -129,27 +115,9 @@ async fn main(spawner: Spawner) -> ! {
     };
     motion::init(uart).await;
     spawner.spawn(motion::spin_watchdog_task().unwrap());
-    camera::start(
-        camera::CameraPeripherals {
-            lcd_cam: peripherals.LCD_CAM,
-            dma: peripherals.DMA_CH1,
-            pclk: peripherals.GPIO45,
-            href: peripherals.GPIO38,
-            vsync: peripherals.GPIO46,
-            d0: peripherals.GPIO39,
-            d1: peripherals.GPIO40,
-            d2: peripherals.GPIO41,
-            d3: peripherals.GPIO42,
-            d4: peripherals.GPIO15,
-            d5: peripherals.GPIO16,
-            d6: peripherals.GPIO48,
-            d7: peripherals.GPIO47,
-        },
-        peripherals.CPU_CTRL,
-        peripherals.FROM_CPU_INTR1,
-    );
+    camera::start(board.camera, board.cpu_ctrl, board.from_cpu_intr1);
 
-    let mut store = match Store::open(peripherals.FLASH) {
+    let mut store = match Store::open(board.flash) {
         Ok(store) => Some(store),
         Err(error) => {
             println!("nvs: unavailable ({error:?})");
@@ -187,12 +155,12 @@ async fn main(spawner: Spawner) -> ! {
         }
     };
 
-    let usb = UsbSerialJtag::new(peripherals.USB_DEVICE);
+    let usb = UsbSerialJtag::new(board.usb);
     spawner.spawn(cli_task(usb, store).unwrap());
 
     match credentials {
         Some(credentials) => {
-            spawner.spawn(wifi_task(spawner, credentials, peripherals.WIFI).unwrap());
+            spawner.spawn(wifi_task(spawner, credentials, board.wifi).unwrap());
         }
         None => {
             hud::set_wifi_off();

@@ -8,17 +8,17 @@
 //! `raw = zero + degrees * 3.2` with the official zero points yaw 460,
 //! pitch 620.
 
-use core::cell::UnsafeCell;
+mod scs;
 
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::mutex::Mutex;
-use embassy_time::{Duration, Instant, Timer, with_timeout};
-use embedded_io_async::{Read, Write};
+use embassy_time::{Duration, Instant, Timer};
 use esp_hal::Async;
 use esp_hal::uart::Uart;
 use esp_println::println;
 
+use crate::exclusive::Exclusive;
 use crate::{bsp, hud};
+
+use scs::Bus;
 
 pub const YAW_SERVO_ID: u8 = 1;
 pub const PITCH_SERVO_ID: u8 = 2;
@@ -32,23 +32,9 @@ const YAW_ZERO_RAW: f32 = 460.0;
 const PITCH_ZERO_RAW: f32 = 620.0;
 const RAW_PER_DEGREE: f32 = 3.2;
 const RAW_MIN: u16 = 0;
-const RAW_MAX: u16 = 1000;
-
-const ADDR_MIN_ANGLE_LIMIT: u8 = 9;
-const ADDR_TORQUE_ENABLE: u8 = 40;
-const ADDR_GOAL_POSITION: u8 = 42;
-const ADDR_GOAL_TIME: u8 = 44;
-const ADDR_LOCK: u8 = 48;
-const ADDR_RESPONSE_LEVEL: u8 = 8;
-const ADDR_PRESENT_POSITION: u8 = 56;
-
-const INSTR_READ: u8 = 0x02;
-const INSTR_WRITE: u8 = 0x03;
+pub(crate) const RAW_MAX: u16 = 1000;
 
 const PWM_DIRECTION_BIT: u16 = 1 << 15;
-const RESPONSE_TIMEOUT_MS: u64 = 20;
-const DRAIN_AFTER_WRITE_MS: u64 = 6;
-const DRAIN_AFTER_EEPROM_MS: u64 = 30;
 const MOVE_TIME_MS: u16 = 0;
 /// A held spin stops if no client refreshes it; a dropped viewer must not
 /// leave the head turning until someone sends `stop`.
@@ -73,53 +59,37 @@ pub struct Pose {
 }
 
 pub struct Motion {
-    uart: Uart<'static, Async>,
+    bus: Bus,
     pose: Pose,
     /// Deadline for a held spin; `None` when the yaw axis is not spinning.
     spin_deadline: Option<Instant>,
 }
 
-/// The UART driver is deliberately not `Send` (it carries interrupt handler
-/// state), but this firmware runs all motion commands on the single
-/// thread-mode executor. Access to the cell is serialized by [`BUSY`], so no
-/// two tasks ever touch the driver at once.
-struct Store(UnsafeCell<Option<Motion>>);
-
-// SAFETY: every access happens while `BUSY` is held by the calling task.
-unsafe impl Sync for Store {}
-
-static STORE: Store = Store(UnsafeCell::new(None));
-static BUSY: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+static STORE: Exclusive<Motion> = Exclusive::new();
 
 pub async fn init(uart: Uart<'static, Async>) {
     let mut motion = Motion::new(uart);
     motion.bringup().await;
-    let _busy = BUSY.lock().await;
-    // SAFETY: protected by `BUSY`.
-    unsafe {
-        *STORE.0.get() = Some(motion);
-    }
+    STORE.set(motion).await;
 }
 
-fn motion() -> Result<&'static mut Motion, MotionError> {
-    // SAFETY: callers hold `BUSY` for the entire await, so the borrow cannot
-    // overlap another motion command.
-    unsafe { (*STORE.0.get()).as_mut() }.ok_or(MotionError::NotReady)
+async fn with_motion<R>(
+    operation: impl AsyncFnOnce(&mut Motion) -> Result<R, MotionError>,
+) -> Result<R, MotionError> {
+    let mut guard = STORE.lock().await;
+    operation(guard.get().ok_or(MotionError::NotReady)?).await
 }
 
 pub async fn look(yaw_deg: f32, pitch_deg: f32, speed: u16) -> Result<Pose, MotionError> {
-    let _busy = BUSY.lock().await;
-    motion()?.look(yaw_deg, pitch_deg, speed).await
+    with_motion(async |motion| motion.look(yaw_deg, pitch_deg, speed).await).await
 }
 
 pub async fn spin(yaw_vel: i16) -> Result<(), MotionError> {
-    let _busy = BUSY.lock().await;
-    motion()?.spin(yaw_vel).await
+    with_motion(async |motion| motion.spin(yaw_vel).await).await
 }
 
 pub async fn stop() -> Result<Pose, MotionError> {
-    let _busy = BUSY.lock().await;
-    motion()?.stop().await
+    with_motion(async |motion| motion.stop().await).await
 }
 
 pub async fn home() -> Result<Pose, MotionError> {
@@ -127,8 +97,7 @@ pub async fn home() -> Result<Pose, MotionError> {
 }
 
 pub async fn refresh_pose() -> Result<Pose, MotionError> {
-    let _busy = BUSY.lock().await;
-    motion()?.read_pose().await
+    with_motion(async |motion| motion.read_pose().await).await
 }
 
 /// Stops a spin that no client has refreshed, so a crashed viewer cannot keep
@@ -137,8 +106,8 @@ pub async fn refresh_pose() -> Result<Pose, MotionError> {
 pub async fn spin_watchdog_task() -> ! {
     loop {
         Timer::after(Duration::from_millis(500)).await;
-        let _busy = BUSY.lock().await;
-        let Ok(motion) = motion() else {
+        let mut guard = STORE.lock().await;
+        let Some(motion) = guard.get() else {
             continue;
         };
         let expired = motion.pose.spinning
@@ -157,7 +126,7 @@ pub async fn spin_watchdog_task() -> ! {
 impl Motion {
     fn new(uart: Uart<'static, Async>) -> Self {
         Self {
-            uart,
+            bus: Bus::new(uart),
             pose: Pose {
                 yaw_deg: 0.0,
                 pitch_deg: 45.0,
@@ -173,7 +142,7 @@ impl Motion {
         // servo to answer reads only, so writes never leave status packets
         // behind on the shared bus.
         for id in [YAW_SERVO_ID, PITCH_SERVO_ID] {
-            if let Err(error) = self.configure_servo(id).await {
+            if let Err(error) = self.bus.configure_servo(id).await {
                 println!("motion: servo {id} configure failed: {error:?}");
             }
         }
@@ -186,6 +155,7 @@ impl Motion {
                 );
                 hud::set_pose(pose.yaw_deg, pose.pitch_deg, false);
                 let _ = self
+                    .bus
                     .write_position(
                         YAW_SERVO_ID,
                         angle_to_raw(pose.yaw_deg, YAW_ZERO_RAW),
@@ -194,6 +164,7 @@ impl Motion {
                     )
                     .await;
                 let _ = self
+                    .bus
                     .write_position(
                         PITCH_SERVO_ID,
                         angle_to_raw(
@@ -221,7 +192,7 @@ impl Motion {
 
         for attempt in 0..3 {
             if self.pose.spinning {
-                self.set_position_mode(YAW_SERVO_ID).await?;
+                self.bus.set_position_mode(YAW_SERVO_ID).await?;
                 self.pose.spinning = false;
             }
             self.write_look(yaw, pitch, speed).await?;
@@ -243,20 +214,22 @@ impl Motion {
     }
 
     async fn write_look(&mut self, yaw: f32, pitch: f32, speed: u16) -> Result<(), MotionError> {
-        self.write_position(
-            YAW_SERVO_ID,
-            angle_to_raw(yaw, YAW_ZERO_RAW),
-            MOVE_TIME_MS,
-            speed,
-        )
-        .await?;
-        self.write_position(
-            PITCH_SERVO_ID,
-            angle_to_raw(pitch, PITCH_ZERO_RAW),
-            MOVE_TIME_MS,
-            speed,
-        )
-        .await
+        self.bus
+            .write_position(
+                YAW_SERVO_ID,
+                angle_to_raw(yaw, YAW_ZERO_RAW),
+                MOVE_TIME_MS,
+                speed,
+            )
+            .await?;
+        self.bus
+            .write_position(
+                PITCH_SERVO_ID,
+                angle_to_raw(pitch, PITCH_ZERO_RAW),
+                MOVE_TIME_MS,
+                speed,
+            )
+            .await
     }
 
     /// Open-loop yaw rotation: `yaw_vel` -1000..=1000, 0 stops the yaw axis.
@@ -278,12 +251,13 @@ impl Motion {
                 // cancelled half-way, the next look/stop still restores
                 // position mode instead of writing into wheel mode.
                 self.pose.spinning = true;
-                if let Err(error) = self.set_pwm_mode(YAW_SERVO_ID).await {
+                if let Err(error) = self.bus.set_pwm_mode(YAW_SERVO_ID).await {
                     self.pose.spinning = false;
                     return Err(error);
                 }
             }
-            self.write_u16(YAW_SERVO_ID, ADDR_GOAL_TIME, encoded)
+            self.bus
+                .write_u16(YAW_SERVO_ID, scs::ADDR_GOAL_TIME, encoded)
                 .await?;
             match self.verify_bus().await {
                 Ok(false) => {
@@ -321,19 +295,22 @@ impl Motion {
         // a stale angle would be a lie. The checked read re-enables VM EN and
         // retries once.
         let current = self
-            .read_u16_checked(YAW_SERVO_ID, ADDR_PRESENT_POSITION)
+            .read_u16_checked(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
             .await
             .map(|raw| raw_to_angle(raw, YAW_ZERO_RAW))?;
 
-        self.write_u16(YAW_SERVO_ID, ADDR_GOAL_TIME, 0).await?;
-        self.set_position_mode(YAW_SERVO_ID).await?;
-        self.write_position(
-            YAW_SERVO_ID,
-            angle_to_raw(current, YAW_ZERO_RAW),
-            MOVE_TIME_MS,
-            0,
-        )
-        .await?;
+        self.bus
+            .write_u16(YAW_SERVO_ID, scs::ADDR_GOAL_TIME, 0)
+            .await?;
+        self.bus.set_position_mode(YAW_SERVO_ID).await?;
+        self.bus
+            .write_position(
+                YAW_SERVO_ID,
+                angle_to_raw(current, YAW_ZERO_RAW),
+                MOVE_TIME_MS,
+                0,
+            )
+            .await?;
         self.pose.yaw_deg = current;
         self.pose.spinning = false;
         self.spin_deadline = None;
@@ -344,10 +321,10 @@ impl Motion {
     /// Live pose with a single bus-fault recovery attempt.
     pub async fn read_pose(&mut self) -> Result<Pose, MotionError> {
         let yaw_raw = self
-            .read_u16_checked(YAW_SERVO_ID, ADDR_PRESENT_POSITION)
+            .read_u16_checked(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
             .await?;
         let pitch_raw = self
-            .read_u16_checked(PITCH_SERVO_ID, ADDR_PRESENT_POSITION)
+            .read_u16_checked(PITCH_SERVO_ID, scs::ADDR_PRESENT_POSITION)
             .await?;
         self.store_pose(yaw_raw, pitch_raw);
         Ok(self.snapshot())
@@ -356,8 +333,14 @@ impl Motion {
     /// Bring-up read: does not re-enter power recovery while the bus itself is
     /// being initialized.
     async fn read_pose_raw(&mut self) -> Result<Pose, MotionError> {
-        let yaw_raw = self.read_u16(YAW_SERVO_ID, ADDR_PRESENT_POSITION).await?;
-        let pitch_raw = self.read_u16(PITCH_SERVO_ID, ADDR_PRESENT_POSITION).await?;
+        let yaw_raw = self
+            .bus
+            .read_u16(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
+            .await?;
+        let pitch_raw = self
+            .bus
+            .read_u16(PITCH_SERVO_ID, scs::ADDR_PRESENT_POSITION)
+            .await?;
         self.store_pose(yaw_raw, pitch_raw);
         Ok(self.snapshot())
     }
@@ -370,11 +353,11 @@ impl Motion {
 
     /// Reads a register, re-asserting servo power once if the line is dead.
     async fn read_u16_checked(&mut self, id: u8, address: u8) -> Result<u16, MotionError> {
-        match self.read_u16(id, address).await {
+        match self.bus.read_u16(id, address).await {
             Ok(value) => Ok(value),
             Err(MotionError::Uart | MotionError::Timeout) => {
                 self.recover_bus().await?;
-                self.read_u16(id, address).await
+                self.bus.read_u16(id, address).await
             }
             Err(error) => Err(error),
         }
@@ -383,11 +366,17 @@ impl Motion {
     /// Confirms the bus answers. Returns `true` when the read had to power
     /// the servos back on, meaning the caller's previous write was lost.
     async fn verify_bus(&mut self) -> Result<bool, MotionError> {
-        match self.read_u16(YAW_SERVO_ID, ADDR_PRESENT_POSITION).await {
+        match self
+            .bus
+            .read_u16(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
+            .await
+        {
             Ok(_) => Ok(false),
             Err(MotionError::Uart | MotionError::Timeout) => {
                 let cycled = self.recover_bus().await?;
-                self.read_u16(YAW_SERVO_ID, ADDR_PRESENT_POSITION).await?;
+                self.bus
+                    .read_u16(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
+                    .await?;
                 Ok(cycled)
             }
             Err(error) => Err(error),
@@ -412,7 +401,8 @@ impl Motion {
         let mut awake = false;
         for _ in 0..10 {
             if self
-                .read_u16(YAW_SERVO_ID, ADDR_PRESENT_POSITION)
+                .bus
+                .read_u16(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
                 .await
                 .is_ok()
             {
@@ -430,26 +420,30 @@ impl Motion {
         self.pose.spinning = false;
         self.spin_deadline = None;
         for id in [YAW_SERVO_ID, PITCH_SERVO_ID] {
-            self.configure_servo(id).await?;
+            self.bus.configure_servo(id).await?;
         }
 
         // Hold wherever the head physically is; a stale commanded angle must
         // not snap it across the desk after recovery.
         let yaw_raw = self
-            .read_u16(YAW_SERVO_ID, ADDR_PRESENT_POSITION)
+            .bus
+            .read_u16(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
             .await
             .ok();
         let pitch_raw = self
-            .read_u16(PITCH_SERVO_ID, ADDR_PRESENT_POSITION)
+            .bus
+            .read_u16(PITCH_SERVO_ID, scs::ADDR_PRESENT_POSITION)
             .await
             .ok();
         if let (Some(yaw_raw), Some(pitch_raw)) = (yaw_raw, pitch_raw) {
             self.pose.yaw_deg = raw_to_angle(yaw_raw, YAW_ZERO_RAW);
             self.pose.pitch_deg = raw_to_angle(pitch_raw, PITCH_ZERO_RAW);
             let _ = self
+                .bus
                 .write_position(YAW_SERVO_ID, yaw_raw, MOVE_TIME_MS, 0)
                 .await;
             let _ = self
+                .bus
                 .write_position(PITCH_SERVO_ID, pitch_raw, MOVE_TIME_MS, 0)
                 .await;
             hud::set_pose(self.pose.yaw_deg, self.pose.pitch_deg, false);
@@ -466,210 +460,6 @@ impl Motion {
     fn snapshot(&self) -> Pose {
         self.pose
     }
-
-    async fn configure_servo(&mut self, id: u8) -> Result<(), MotionError> {
-        self.set_response_level(id, 1).await?;
-        self.set_position_mode(id).await?;
-        self.write_byte(id, ADDR_TORQUE_ENABLE, 1).await
-    }
-
-    async fn set_position_mode(&mut self, id: u8) -> Result<(), MotionError> {
-        self.write_byte(id, ADDR_LOCK, 0).await?;
-        self.write_memory(
-            id,
-            ADDR_MIN_ANGLE_LIMIT,
-            &[0x00, 0x00, (RAW_MAX >> 8) as u8, (RAW_MAX & 0xFF) as u8],
-        )
-        .await?;
-        self.write_byte(id, ADDR_LOCK, 1).await?;
-        self.drain(DRAIN_AFTER_EEPROM_MS).await;
-        Ok(())
-    }
-
-    async fn set_pwm_mode(&mut self, id: u8) -> Result<(), MotionError> {
-        self.write_byte(id, ADDR_LOCK, 0).await?;
-        self.write_memory(id, ADDR_MIN_ANGLE_LIMIT, &[0, 0, 0, 0])
-            .await?;
-        self.write_byte(id, ADDR_LOCK, 1).await?;
-        self.drain(DRAIN_AFTER_EEPROM_MS).await;
-        Ok(())
-    }
-
-    async fn write_position(
-        &mut self,
-        id: u8,
-        position: u16,
-        time_ms: u16,
-        speed: u16,
-    ) -> Result<(), MotionError> {
-        let mut data = [0u8; 6];
-        data[0..2].copy_from_slice(&position.to_be_bytes());
-        data[2..4].copy_from_slice(&time_ms.to_be_bytes());
-        data[4..6].copy_from_slice(&speed.to_be_bytes());
-        self.write_memory(id, ADDR_GOAL_POSITION, &data).await
-    }
-
-    async fn write_byte(&mut self, id: u8, address: u8, value: u8) -> Result<(), MotionError> {
-        self.write_memory(id, address, &[value]).await
-    }
-
-    async fn write_u16(&mut self, id: u8, address: u8, value: u16) -> Result<(), MotionError> {
-        self.write_memory(id, address, &value.to_be_bytes()).await
-    }
-
-    async fn write_memory(&mut self, id: u8, address: u8, data: &[u8]) -> Result<(), MotionError> {
-        let mut packet = [0u8; 20];
-        packet[0] = 0xFF;
-        packet[1] = 0xFF;
-        packet[2] = id;
-        packet[3] = (data.len() + 3) as u8;
-        packet[4] = INSTR_WRITE;
-        packet[5] = address;
-        packet[6..6 + data.len()].copy_from_slice(data);
-        let checksum_at = 6 + data.len();
-        packet[checksum_at] = checksum(&packet[2..checksum_at]);
-
-        self.uart
-            .write_all(&packet[..=checksum_at])
-            .await
-            .map_err(|_| MotionError::Uart)?;
-        Write::flush(&mut self.uart)
-            .await
-            .map_err(|_| MotionError::Uart)?;
-        // Servos with response level 2 answer every write; swallow the
-        // status packet so it cannot be mistaken for a read response.
-        self.drain(DRAIN_AFTER_WRITE_MS).await;
-        Ok(())
-    }
-
-    async fn read_u16(&mut self, id: u8, address: u8) -> Result<u16, MotionError> {
-        // Clear any status packet still in flight from a previous write.
-        self.drain(2).await;
-        let mut packet = [0xFF, 0xFF, id, 0x04, INSTR_READ, address, 0x02, 0];
-        packet[7] = checksum(&packet[2..7]);
-        self.uart
-            .write_all(&packet)
-            .await
-            .map_err(|_| MotionError::Uart)?;
-        Write::flush(&mut self.uart)
-            .await
-            .map_err(|_| MotionError::Uart)?;
-
-        let response = with_timeout(
-            Duration::from_millis(RESPONSE_TIMEOUT_MS),
-            self.read_response(id),
-        )
-        .await
-        .map_err(|_| MotionError::Timeout)??;
-        if response.len < 2 {
-            return Err(MotionError::Malformed([0; 4], response.len as u8));
-        }
-        Ok(u16::from_be_bytes([response.data[0], response.data[1]]))
-    }
-
-    async fn read_response(&mut self, id: u8) -> Result<Response, MotionError> {
-        // Resynchronize on FF FF ID: late write-status packets or a partially
-        // drained response must not corrupt the next read.
-        let mut header = [0u8; 4];
-        let mut matched = 0;
-        loop {
-            let mut byte = [0u8; 1];
-            self.uart
-                .read_exact(&mut byte)
-                .await
-                .map_err(|_| MotionError::Uart)?;
-            match matched {
-                0 => {
-                    if byte[0] == 0xFF {
-                        header[0] = 0xFF;
-                        matched = 1;
-                    }
-                }
-                1 => {
-                    if byte[0] == 0xFF {
-                        header[1] = 0xFF;
-                        matched = 2;
-                    } else {
-                        matched = 0;
-                    }
-                }
-                2 => {
-                    header[2] = byte[0];
-                    matched = if byte[0] == id {
-                        3
-                    } else if byte[0] == 0xFF {
-                        1
-                    } else {
-                        0
-                    };
-                }
-                _ => {
-                    header[3] = byte[0];
-                    break;
-                }
-            }
-        }
-
-        let length = header[3] as usize;
-        if !(2..=16).contains(&length) {
-            return Err(MotionError::Malformed(header, length as u8));
-        }
-        let mut body = [0u8; 16];
-        self.uart
-            .read_exact(&mut body[..length])
-            .await
-            .map_err(|_| MotionError::Uart)?;
-        let sum = header[2].wrapping_add(header[3]).wrapping_add(
-            body[..length - 1]
-                .iter()
-                .fold(0u8, |sum, byte| sum.wrapping_add(*byte)),
-        );
-        if body[length - 1] != !sum {
-            return Err(MotionError::Checksum);
-        }
-        let data_len = length - 2;
-        let mut data = [0u8; 14];
-        data[..data_len].copy_from_slice(&body[1..length - 1]);
-        Ok(Response {
-            data,
-            len: data_len,
-        })
-    }
-
-    async fn set_response_level(&mut self, id: u8, level: u8) -> Result<(), MotionError> {
-        self.write_byte(id, ADDR_LOCK, 0).await?;
-        self.write_byte(id, ADDR_RESPONSE_LEVEL, level).await?;
-        self.write_byte(id, ADDR_LOCK, 1).await?;
-        // EEPROM writes are slow; swallow any status packets that arrive
-        // because the old response level was still active.
-        self.drain(DRAIN_AFTER_EEPROM_MS).await;
-        Ok(())
-    }
-
-    /// Swallows any pending status packets.
-    async fn drain(&mut self, timeout_ms: u64) {
-        let _ = with_timeout(Duration::from_millis(timeout_ms), async {
-            let mut byte = [0u8; 1];
-            loop {
-                if embedded_io_async::Read::read(&mut self.uart, &mut byte)
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        })
-        .await;
-    }
-}
-
-struct Response {
-    data: [u8; 14],
-    len: usize,
-}
-
-fn checksum(bytes: &[u8]) -> u8 {
-    !bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte))
 }
 
 fn clamp_yaw(degrees: f32) -> f32 {

@@ -12,6 +12,9 @@ use esp_hal::i2c::master::{Config as I2cConfig, I2c};
 
 pub mod display;
 pub mod i2c;
+pub mod pins;
+
+pub use pins::{AudioPins, Board, CameraPins, DisplayPins, I2cPins, ServoUartPins};
 
 /// Internal I2C bus: SDA = GPIO12, SCL = GPIO11.
 pub type BoardI2c = I2c<'static, Blocking>;
@@ -61,16 +64,12 @@ const AW_P1_LCD_RESET: u8 = 0b1000_0001;
 const AW_P0_DIR: u8 = 0b0001_1000;
 const AW_P1_DIR: u8 = 0b0000_1100;
 
-pub fn new_i2c(
-    peripheral: esp_hal::peripherals::I2C0<'static>,
-    sda: esp_hal::peripherals::GPIO12<'static>,
-    scl: esp_hal::peripherals::GPIO11<'static>,
-) -> BoardI2c {
+pub fn new_i2c(pins: I2cPins) -> BoardI2c {
     let config = I2cConfig::default().with_frequency(esp_hal::time::Rate::from_khz(100));
-    I2c::new(peripheral, config)
+    I2c::new(pins.i2c0, config)
         .expect("I2C0 configuration is valid")
-        .with_sda(sda)
-        .with_scl(scl)
+        .with_sda(pins.sda)
+        .with_scl(pins.scl)
 }
 
 /// Applies the AXP2101 CoreS3 defaults and pulses the LCD reset through the

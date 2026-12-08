@@ -7,7 +7,6 @@ use embedded_hal_bus::spi::ExclusiveDevice;
 use esp_hal::Blocking;
 use esp_hal::delay::Delay;
 use esp_hal::gpio::{Level, Output, OutputConfig};
-use esp_hal::peripherals::{GPIO3, GPIO35, GPIO36, GPIO37, SPI2};
 use esp_hal::spi::Mode as SpiMode;
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::time::Rate;
@@ -17,28 +16,24 @@ use mipidsi::options::{ColorInversion, ColorOrder};
 use mipidsi::{Builder, Display, NoResetPin};
 use static_cell::StaticCell;
 
+use super::DisplayPins;
+
 type LcdSpi = ExclusiveDevice<Spi<'static, Blocking>, Output<'static>, Delay>;
 type LcdDi = SpiInterface<'static, LcdSpi, Output<'static>>;
 
 pub type LcdDisplay = Display<LcdDi, ILI9342CRgb565, NoResetPin>;
 
-pub fn init_display(
-    spi: SPI2<'static>,
-    sck: GPIO36<'static>,
-    mosi: GPIO37<'static>,
-    cs: GPIO3<'static>,
-    dc: GPIO35<'static>,
-) -> Result<LcdDisplay, &'static str> {
+pub fn init_display(pins: DisplayPins) -> Result<LcdDisplay, &'static str> {
     let config = SpiConfig::default()
         .with_frequency(Rate::from_mhz(40))
         .with_mode(SpiMode::_0);
-    let spi = Spi::new(spi, config)
+    let spi = Spi::new(pins.spi, config)
         .map_err(|_| "SPI2 config rejected")?
-        .with_sck(sck)
-        .with_mosi(mosi);
+        .with_sck(pins.sck)
+        .with_mosi(pins.mosi);
 
-    let cs = Output::new(cs, Level::High, OutputConfig::default());
-    let dc = Output::new(dc, Level::Low, OutputConfig::default());
+    let cs = Output::new(pins.cs, Level::High, OutputConfig::default());
+    let dc = Output::new(pins.dc, Level::Low, OutputConfig::default());
 
     let device = ExclusiveDevice::new(spi, cs, Delay::new()).map_err(|_| "CS pin error")?;
 

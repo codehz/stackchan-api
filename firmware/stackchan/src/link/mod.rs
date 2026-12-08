@@ -4,7 +4,9 @@
 //! JPEG/PCM go out as `SCN1` datagrams and are dropped if the UDP socket
 //! cannot take them immediately.
 
-use core::fmt::Write as _;
+mod dispatch;
+mod reply;
+
 use core::task::{Context, Poll, Waker};
 
 use embassy_futures::select::{Either, Either4, select, select4};
@@ -12,22 +14,21 @@ use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpEndpoint, Stack};
 use embassy_sync::pubsub::WaitResult;
-use embassy_time::{Duration, Instant, Ticker, Timer};
+use embassy_time::{Duration, Ticker, Timer};
 use esp_println::println;
-use heapless::String;
 use stackchan_proto::{
-    self as proto, CONTROL_PORT, CmdKind, MEDIA_PORT, MediaKind, Request, TCP_MAX_FRAME,
-    UDP_MAX_PACKET,
+    self as proto, CONTROL_PORT, MEDIA_PORT, MediaKind, Request, TCP_MAX_FRAME, UDP_MAX_PACKET,
 };
 use static_cell::StaticCell;
 
 use crate::audio;
 use crate::camera;
 use crate::hud;
-use crate::motion::{self, Pose};
+use crate::motion;
 use crate::power;
 
-type Frame = String<TCP_MAX_FRAME>;
+use dispatch::handle_request;
+use reply::{Frame, health_event};
 
 static UDP_RX_META: StaticCell<[PacketMetadata; 8]> = StaticCell::new();
 static UDP_RX: StaticCell<[u8; 8 * UDP_MAX_PACKET]> = StaticCell::new();
@@ -234,114 +235,6 @@ async fn drive_session(
     }
 }
 
-async fn handle_request(
-    socket: &mut TcpSocket<'_>,
-    dest: &mut Option<IpEndpoint>,
-    ptt: &mut bool,
-    peer: Option<IpEndpoint>,
-    request: Request,
-) -> Result<(), &'static str> {
-    let body = dispatch(request, dest, ptt, peer).await;
-    write_frame(socket, &body).await.map_err(|()| "write")
-}
-
-async fn dispatch(
-    request: Request,
-    dest: &mut Option<IpEndpoint>,
-    ptt: &mut bool,
-    peer: Option<IpEndpoint>,
-) -> Frame {
-    match request.cmd {
-        CmdKind::Hello => match (peer, request.udp_port) {
-            (Some(endpoint), Some(port)) if port != 0 => {
-                *dest = Some(IpEndpoint::new(endpoint.addr, port));
-                println!("link: media -> {}:{}", endpoint.addr, port);
-                health_reply(request.id)
-            }
-            _ => fail(request.id, "cmd"),
-        },
-        CmdKind::Health => health_reply(request.id),
-        CmdKind::Look => {
-            hud::activity();
-            let (Some(yaw), Some(pitch)) = (request.yaw_deg, request.pitch_deg) else {
-                return fail(request.id, "cmd");
-            };
-            match motion::look(yaw, pitch, request.look_speed()).await {
-                Ok(pose) => pose_reply(request.id, pose),
-                Err(error) => motion_fail(request.id, error),
-            }
-        }
-        CmdKind::Spin => {
-            hud::activity();
-            let Some(yaw_vel) = request.yaw_vel else {
-                return fail(request.id, "cmd");
-            };
-            match motion::spin(yaw_vel).await {
-                Ok(()) => match motion::refresh_pose().await {
-                    Ok(pose) => pose_reply(request.id, pose),
-                    Err(error) => motion_fail(request.id, error),
-                },
-                Err(error) => motion_fail(request.id, error),
-            }
-        }
-        CmdKind::Stop => {
-            hud::activity();
-            match motion::stop().await {
-                Ok(pose) => pose_reply(request.id, pose),
-                Err(error) => motion_fail(request.id, error),
-            }
-        }
-        CmdKind::Home => {
-            hud::activity();
-            match motion::home().await {
-                Ok(pose) => pose_reply(request.id, pose),
-                Err(error) => motion_fail(request.id, error),
-            }
-        }
-        CmdKind::Rgb => {
-            hud::activity();
-            let (Some(r), Some(g), Some(b)) = (request.r, request.g, request.b) else {
-                return fail(request.id, "cmd");
-            };
-            match crate::bsp::i2c::set_rgb(r, g, b).await {
-                Ok(()) => ok(request.id),
-                Err(rgb_error) => {
-                    println!("link: rgb failed: {rgb_error:?}");
-                    fail(request.id, "rgb")
-                }
-            }
-        }
-        CmdKind::Ptt => {
-            hud::activity();
-            let Some(on) = request.on else {
-                return fail(request.id, "cmd");
-            };
-            if on && !audio::wanted() {
-                return fail(request.id, "audio");
-            }
-            if on {
-                if !*ptt {
-                    *ptt = true;
-                    audio::ptt_begin();
-                }
-            } else if *ptt {
-                *ptt = false;
-                audio::ptt_end();
-            }
-            ok(request.id)
-        }
-        CmdKind::Media => {
-            let (Some(camera), Some(audio_on)) = (request.camera, request.audio) else {
-                return fail(request.id, "cmd");
-            };
-            match power::set_media(camera, audio_on).await {
-                Ok(()) => ok(request.id),
-                Err(code) => fail(request.id, code),
-            }
-        }
-    }
-}
-
 async fn fill_tcp(
     socket: &mut TcpSocket<'_>,
     buf: &mut [u8],
@@ -379,7 +272,7 @@ fn take_request(buf: &mut [u8], have: &mut usize) -> Result<Option<Request>, &'s
     Ok(Some(request))
 }
 
-async fn write_frame(socket: &mut TcpSocket<'_>, body: &Frame) -> Result<(), ()> {
+pub(super) async fn write_frame(socket: &mut TcpSocket<'_>, body: &Frame) -> Result<(), ()> {
     let header = (body.len() as u32).to_le_bytes();
     write_all(socket, &header).await?;
     write_all(socket, body.as_bytes()).await
@@ -417,141 +310,4 @@ fn try_send_udp(udp: &UdpSocket<'_>, buf: &[u8], dest: IpEndpoint) -> bool {
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
     matches!(udp.poll_send_to(buf, dest, &mut cx), Poll::Ready(Ok(())))
-}
-
-fn ok(id: u32) -> Frame {
-    let mut body = Frame::new();
-    let _ = write!(&mut body, "{{\"id\":{id},\"ok\":true}}");
-    body
-}
-
-fn fail(id: u32, code: &str) -> Frame {
-    let mut body = Frame::new();
-    let _ = write!(
-        &mut body,
-        "{{\"id\":{id},\"ok\":false,\"error\":\"{code}\"}}"
-    );
-    body
-}
-
-fn motion_fail(id: u32, error: motion::MotionError) -> Frame {
-    println!("link: motion error: {error:?}");
-    fail(id, "servo")
-}
-
-fn pose_reply(id: u32, pose: Pose) -> Frame {
-    let mut body = Frame::new();
-    let _ = write!(
-        &mut body,
-        "{{\"id\":{id},\"ok\":true,\"pose\":{{\"yaw_deg\":{:.1},\"pitch_deg\":{:.1},\"spinning\":{}}}}}",
-        pose.yaw_deg, pose.pitch_deg, pose.spinning
-    );
-    body
-}
-
-fn health_reply(id: u32) -> Frame {
-    let mut body = Frame::new();
-    let _ = write!(&mut body, "{{\"id\":{id},\"ok\":true,");
-    append_health(&mut body);
-    let _ = body.push('}');
-    body
-}
-
-fn health_event() -> Frame {
-    let mut body = Frame::new();
-    let _ = body.push_str("{\"ev\":\"health\",");
-    append_health(&mut body);
-    let _ = body.push('}');
-    body
-}
-
-fn append_health(body: &mut Frame) {
-    let status = hud::snapshot();
-    let uptime = Instant::now().as_millis();
-    let _ = write!(body, "\"uptime_ms\":{uptime},\"wifi\":{{");
-    match status.ssid {
-        Some(ssid) => {
-            let _ = body.push_str("\"ssid\":");
-            write_json_string(body, ssid.as_str());
-        }
-        None => {
-            let _ = body.push_str("\"ssid\":null");
-        }
-    }
-    let _ = body.push_str(",\"ip\":");
-    match status.ip {
-        Some(ip) => {
-            let _ = write!(body, "\"{ip}\"");
-        }
-        None => {
-            let _ = body.push_str("null");
-        }
-    }
-    let _ = body.push_str(",\"rssi\":");
-    match status.rssi {
-        Some(rssi) => {
-            let _ = write!(body, "{rssi}");
-        }
-        None => {
-            let _ = body.push_str("null");
-        }
-    }
-    let _ = body.push_str("},\"battery_mv\":");
-    match status.battery_mv {
-        Some(millivolts) => {
-            let _ = write!(body, "{millivolts}");
-        }
-        None => {
-            let _ = body.push_str("null");
-        }
-    }
-    let _ = body.push_str(",\"pose\":");
-    match (status.yaw_deg, status.pitch_deg) {
-        (Some(yaw), Some(pitch)) => {
-            let _ = write!(
-                body,
-                "{{\"yaw_deg\":{yaw:.1},\"pitch_deg\":{pitch:.1},\"spinning\":{}}}",
-                status.spinning
-            );
-        }
-        _ => {
-            let _ = body.push_str("null");
-        }
-    }
-    let _ = write!(
-        body,
-        ",\"camera\":\"{}\",\"audio\":{{\"uplink\":{},\"ptt\":{}}},\"power\":{{\"camera\":{},\"audio\":{},\"screen\":{},\"servos\":{}}}",
-        if status.camera_ok == Some(true) {
-            "ok"
-        } else {
-            "fail"
-        },
-        audio::uplink_live(),
-        audio::ptt_active(),
-        status.camera_power,
-        status.audio_power,
-        status.screen_on,
-        status.servos,
-    );
-}
-
-fn write_json_string(out: &mut Frame, text: &str) {
-    let _ = out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => {
-                let _ = out.push_str("\\\"");
-            }
-            '\\' => {
-                let _ = out.push_str("\\\\");
-            }
-            control if (control as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", control as u32);
-            }
-            other => {
-                let _ = out.push(other);
-            }
-        }
-    }
-    let _ = out.push('"');
 }

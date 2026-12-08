@@ -32,10 +32,7 @@ use esp_hal::dma::aligned::DmaAlignedMut;
 use esp_hal::dma::{DmaDescriptor, DmaRxStreamBuf};
 use esp_hal::lcd_cam::cam::{Camera, Config as CamConfig, EofMode};
 use esp_hal::lcd_cam::{ByteOrder, LcdCam};
-use esp_hal::peripherals::{
-    CPU_CTRL, DMA_CH1, FROM_CPU_INTR1, GPIO15, GPIO16, GPIO38, GPIO39, GPIO40, GPIO41, GPIO42,
-    GPIO45, GPIO46, GPIO47, GPIO48, LCD_CAM,
-};
+use esp_hal::peripherals::{CPU_CTRL, FROM_CPU_INTR1};
 use esp_hal::system::Stack;
 use esp_hal::time::{Duration, Instant, Rate};
 use esp_println::println;
@@ -71,21 +68,7 @@ const BOUNCE_BYTES: usize = BOUNCE_DESCRIPTORS * LINE_BYTES;
 const CAPTURE_TIMEOUT: Duration = Duration::from_millis(500);
 const PIXEL_CLOCK_HZ: u32 = 20_000_000;
 
-pub struct CameraPeripherals {
-    pub lcd_cam: LCD_CAM<'static>,
-    pub dma: DMA_CH1<'static>,
-    pub pclk: GPIO45<'static>,
-    pub href: GPIO38<'static>,
-    pub vsync: GPIO46<'static>,
-    pub d0: GPIO39<'static>,
-    pub d1: GPIO40<'static>,
-    pub d2: GPIO41<'static>,
-    pub d3: GPIO42<'static>,
-    pub d4: GPIO15<'static>,
-    pub d5: GPIO16<'static>,
-    pub d6: GPIO48<'static>,
-    pub d7: GPIO47<'static>,
-}
+pub type CameraPeripherals = crate::bsp::CameraPins;
 
 struct LatestFrame {
     seq: u32,

@@ -25,11 +25,11 @@ Browser / CLI  --HTTP :8080 + WebRTC VP8/Opus-->  host/  --TCP+UDP :3232-->  fir
 - Host encodes **once** (JPEG→VP8 via oxideav-vp8, PCM↔Opus via opus-pure) and fans RTP to many `PeerConnection`s. ICE is host-only, one SDP, no STUN/TURN.
 - No auth, no TLS. Threat model = trusted LAN.
 
-**Control path:** `host/src/http.rs` `/v1/*` → `Device::command` (oneshot, 3 s) → TCP `u32 LE length + JSON` → `firmware/stackchan/src/link.rs` `dispatch` → `motion` / RGB / PTT / health.
+**Control path:** `host/src/http.rs` `/v1/*` → `Device::command` (oneshot, 3 s) → TCP `u32 LE length + JSON` → `firmware/stackchan/src/link/dispatch.rs` → `motion` / RGB / PTT / health.
 
 **Media path:** core-1 camera publishes latest JPEG (`camera::latest` / `wait_for_frame`); `link` fragments to UDP. Mic PCM is pub/sub; PTT gates speaker downlink and mutes uplink.
 
-**Firmware cores:** core 0 = embassy net + link + audio + HUD. Core 1 = LCD_CAM DMA + JPEG. Shared I2C and motion UART are serialized with an async `BUSY` mutex around `UnsafeCell` stores.
+**Firmware cores:** core 0 = embassy net + link + audio + HUD. Core 1 = LCD_CAM DMA + JPEG. Shared I2C and motion UART are serialized with `Exclusive<T>` (`async` mutex around `UnsafeCell`).
 
 **Invariants to keep:**
 
@@ -44,11 +44,11 @@ Browser / CLI  --HTTP :8080 + WebRTC VP8/Opus-->  host/  --TCP+UDP :3232-->  fir
 | Path | Owns |
 |---|---|
 | `firmware/stackchan/src/bin/main.rs` | Bring-up order and task spawn |
-| `firmware/stackchan/src/bsp/` | CoreS3 rails, PY32 servo power, LCD, shared I2C, RGB |
-| `firmware/stackchan/src/motion.rs` | SCS0009 yaw/pitch, clamp, PWM spin, bus recover |
+| `firmware/stackchan/src/bsp/` | CoreS3 rails, pin groups, PY32 servo power, LCD, shared I2C, RGB |
+| `firmware/stackchan/src/motion/` | SCS0009 yaw/pitch, clamp, PWM spin, bus recover |
 | `firmware/stackchan/src/camera/` | GC0308, SRAM bounce DMA, RGB565→JPEG slot |
-| `firmware/stackchan/src/audio.rs` | ES7210 + AW88298, 16 kHz PCM, PTT |
-| `firmware/stackchan/src/link.rs` | TCP JSON + UDP `SCN1`, command dispatch |
+| `firmware/stackchan/src/audio/` | ES7210 + AW88298, 16 kHz PCM, PTT |
+| `firmware/stackchan/src/link/` | TCP JSON + UDP `SCN1`, command dispatch |
 | `firmware/stackchan/src/net/` | STA, DHCP, mDNS `stackchan.local` / `_stackchan._tcp` |
 | `firmware/stackchan/src/provision/` | USB-serial CLI, private NVS Wi-Fi record |
 | `firmware/stackchan/src/hud/` | Shared `Status`; LCD + 1 Hz serial line |
@@ -125,7 +125,7 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. JSON is `snake_case`; `CmdK
 1. `CmdKind` + `#[serde(default)]` fields on `Request` in `crates/stackchan-proto`.
 2. `Device::<name>` in `host/src/device.rs` that fills `Request` and calls `command`.
 3. axum route + body struct in `host/src/http.rs`; reuse `forward_pose` / `map_ok` / `json_error`.
-4. `dispatch` arm in `firmware/stackchan/src/link.rs` (`let ... else { return fail(...) }`).
+4. `dispatch` arm in `firmware/stackchan/src/link/dispatch.rs` (`let ... else { return fail(...) }`).
 5. If user-visible, update `docs/DESIGN.md`.
 
 **Adding HTTP only:** route in `router()`, `#[derive(Deserialize)]` body, `State<Arc<App>>`. `spin` must stamp `last_spin`; `stop`/`home` clear it.
