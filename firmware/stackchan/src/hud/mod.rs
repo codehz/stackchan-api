@@ -2,7 +2,9 @@
 //!
 //! The HUD is a read-only view of shared state. Other modules publish into
 //! [`Status`]; the render task samples it at 2 Hz and also refreshes the
-//! battery gauge every 2 s.
+//! battery gauge every 2 s. Backlight stays on for 5 min until DHCP gives an
+//! IPv4 address, then 30 s after the last local/remote activity (camera hot
+//! path forces it on).
 
 use core::cell::RefCell;
 use core::fmt::Write as _;
@@ -24,6 +26,7 @@ use crate::bsp::LcdDisplay;
 const REFRESH_MS: u64 = 500;
 const BATTERY_EVERY_FRAMES: u32 = 4;
 const SCREEN_IDLE_MS: u64 = 30_000;
+const SCREEN_NO_IP_IDLE_MS: u64 = 300_000;
 const LINE_X: i32 = 8;
 const LINE_BASE_Y: i32 = 24;
 const LINE_STEP: i32 = 28;
@@ -134,6 +137,7 @@ pub fn set_wifi_retry(ssid: &[u8]) {
 }
 
 pub fn set_wifi_up(ip: Ipv4Addr, ssid: &[u8], rssi: i16) {
+    activity();
     update(|status| {
         status.wifi_enabled = true;
         status.ssid = Ssid::new(ssid);
@@ -221,7 +225,12 @@ pub async fn hud_task(mut display: LcdDisplay) -> ! {
 async fn apply_backlight() {
     let status = snapshot();
     let idle_ms = now_ms().wrapping_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed));
-    let want_on = status.camera_power || idle_ms < SCREEN_IDLE_MS as u32;
+    let idle_limit_ms = if status.ip.is_none() {
+        SCREEN_NO_IP_IDLE_MS
+    } else {
+        SCREEN_IDLE_MS
+    };
+    let want_on = status.camera_power || idle_ms < idle_limit_ms as u32;
     if want_on == status.screen_on {
         return;
     }

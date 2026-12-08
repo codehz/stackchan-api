@@ -18,7 +18,7 @@
 - 电脑或手机打开中继页，看到约 320×240 的持续画面，并能拉一张 JPEG 快照。
 - 能绝对转头（偏航约 ±128°、俯仰 5°–85°），能按住让偏航连续转，松手或断线后头停。
 - 能听到现场声。在 **localhost 或 HTTPS** 下按住说话能从喇叭出声；纯 HTTP 局域网页可以看/转头，对讲会被浏览器拒绝（见 §13）。
-- 本机屏显示 IP / 姿态 / 电量，串口也能看到同一信息。相机热路径开启时背光常亮；进入省电后 30 s 无本机串口/远程运动/RGB/PTT 则关背光。
+- 本机屏显示 IP / 姿态 / 电量，串口也能看到同一信息。相机热路径开启时背光常亮；无 DHCP IP 时 5 min 后关背光，拿到 IP 后改为 30 s 无本机串口/远程运动/RGB/PTT 则关背光。
 - 中继常驻但无 WebRTC、快照、录音、PTT/play 时，设备停 JPEG 采集与 PCM 上行；hop 会话结束时再关 RGB、舵机 VM EN，并允许 Wi‑Fi modem sleep。
 - 第二路浏览器能看画面，也能转头或对讲；并发后写覆盖。
 - 设备↔中继的 JPEG/PCM 在 UDP 不可写或分片不齐时丢帧，不排队重发。
@@ -67,7 +67,7 @@
 | 配网 | USB 串口 → NVS，无 AP |
 | 鉴权 | 无。威胁模型 = 受信局域网 |
 | 并发 | 中继侧多路可看可转；后写覆盖，无控制锁 |
-| 本机屏 | 状态 HUD，不预览、不画脸；相机热路径常亮，否则 30 s 后关背光 |
+| 本机屏 | 状态 HUD，不预览、不画脸；相机热路径常亮；无 IP 时 5 min、有 IP 后 30 s 关背光 |
 | 脚本 | 不跑 VM；固件 handler 不变；主机脚本 = 中继 HTTP 客户端 |
 | 运行时 | 固件 embassy + esp-hal + esp-radio；中继 tokio |
 | 省电 | 中继按消费者开关 `media`；无会话 = 深空闲 |
@@ -457,7 +457,7 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 - 第 4 行：电量 mV 或 `%`（AXP 能读则读）
 - 第 5 行：`cam ok|fail` `mic ok|fail`；有 hop 会话时加 `link`
 
-相机热路径开启时背光强制常亮。仅当相机已关（省电）才允许灭屏：距上次**本机串口命令**或远程 `look`/`spin`/`stop`/`home`/`rgb`/`ptt` **30 s** 后关掉 AXP BLDO1 与 DLDO1，并停止 HUD SPI。逻辑轨 BLDO2 保持。不接触摸唤醒。串口 1 Hz 行在灭屏后仍打印。
+相机热路径开启时背光强制常亮。仅当相机已关（省电）才允许灭屏：无 DHCP IP 时超时 **5 min**（避免启动竞态在地址出现前灭屏）；拿到 IP 后距上次**本机串口命令**或远程 `look`/`spin`/`stop`/`home`/`rgb`/`ptt` **30 s** 关掉 AXP BLDO1 与 DLDO1，并停止 HUD SPI。逻辑轨 BLDO2 保持。不接触摸唤醒。串口 1 Hz 行在灭屏后仍打印。
 
 ---
 
@@ -541,7 +541,7 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 | 回归 | `DEBUG.md` 的 USB 烧录路径仍可用 |
 | 省电 | `serve` 无浏览器时 health `power.camera=false`；打开查看器后出画；关标签约 10 s 后相机再睡 |
 | 快照唤醒 | 相机睡着时 `snapshot` 仍返回 JPEG（可 >200 ms）；失败 3 s 内 503 |
-| 灭屏 | 无相机、30 s 不遥控：背光灭；`look` 或串口 `pose` 背光亮；打开 WebRTC 背光保持 |
+| 灭屏 | 无相机：无 IP 时 5 min / 有 IP 后 30 s 不遥控则背光灭；`look` 或串口 `pose` 背光亮；打开 WebRTC 背光保持 |
 | 深空闲 | 停 `serve` 后 RGB 灭、舵机 VM EN 关；再 `serve` 后头回到断开前姿态（允许机械偏移） |
 
 主机侧：`stackchan-proto` 分片；handler 用假 HAL 测夹角、PTT 门。
@@ -640,8 +640,8 @@ PTT 在 `audio=false` 时失败 `"audio"`。中继先 `media audio=true` 再 `pt
 stateDiagram-v2
   [*] --> ScreenOn
   ScreenOn --> ScreenOn: camera=true（强制亮，无超时）
-  ScreenOn --> ScreenOn: camera=false 且 30s 内串口或 look/spin/stop/home/rgb/ptt
-  ScreenOn --> ScreenOff: camera=false 且 30s 无上述活动
+  ScreenOn --> ScreenOn: camera=false 且（无 IP 5min / 有 IP 30s）内串口或 look/spin/stop/home/rgb/ptt
+  ScreenOn --> ScreenOff: camera=false 且上述超时
   ScreenOff --> ScreenOn: camera=true
   ScreenOff --> ScreenOn: 串口命令或 look/spin/stop/home/rgb/ptt
 ```
