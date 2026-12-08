@@ -1,8 +1,8 @@
 # Stack-chan 远程摄像头设计
 
-状态：v2 拓扑已落地。省电策略已拍板（§19），固件/中继尚未实现。
+状态：v2 hop 已落地。专用客户端见 [`NSH-APP.md`](NSH-APP.md)（设计已拍板，未实现）。
 
-设备 hop 是 `link`（单个 UDP 3232：`SCN1` 二进制控制 + 媒体）；浏览器/CLI 打 `host/`。v1 设备 HTTP/MJPEG/WebSocket 已删除，不双栈。
+设备 hop 是 `link`（单个 UDP 3232：`SCN1` 二进制控制 + 媒体）。产品壳是 NSH app（直连 hop）。`host/` 仍提供浏览器 WebRTC 与 CLI，仅调试。v1 设备 HTTP/MJPEG/WebSocket 已删除，不双栈。
 
 ---
 
@@ -10,18 +10,18 @@
 
 把官方 **M5Stack CoreS3 + StackChan 底座（SKU K151）** 做成局域网内可远程看、可远程转头、可对讲的设备。
 
-设备只跟 **一台 Linux/桌面中继** 说话：同一个 UDP 3232 上跑控制 JSON 与媒体（过期即丢）。中继再提供 Web（WebRTC）和 CLI。浏览器、curl、未来专用客户端都打中继，不直连设备。
+设备同时只跟 **一个 hop 对端** 说话：NSH 客户端或调试中继 `host serve`（后 `hello` 踢先到者）。同一个 UDP 3232 上跑二进制控制与媒体（过期即丢）。浏览器、curl 只打调试中继，不直连设备。
 
 成功标准（v2，受信局域网、一个人操作时）：
 
-- 串口配好 Wi-Fi 后，中继能解析 `stackchan.local`（或 `--device`）并维持一个 hop 会话。
-- 电脑或手机打开中继页，看到约 320×240 的持续画面，并能拉一张 **VGA 640×480 q95** JPEG 快照（拍照时暂停直播，拍完恢复 QVGA 直播）。
+- 串口配好 Wi-Fi 后，hop 对端能解析 `stackchan.local`（或 host/`--device`）并维持一个会话。
+- 产品路径：Linux NSH 窗口看到约 320×240 持续画面，并能拉一张 **VGA 640×480 q95** JPEG 快照（拍照时暂停直播，拍完恢复 QVGA 直播）。调试路径：电脑打开中继页，走 WebRTC VP8。
 - 能绝对转头（偏航约 ±128°、俯仰 5°–85°），能按住让偏航连续转，松手或断线后头停。
-- 能听到现场声。在 **localhost 或 HTTPS** 下按住说话能从喇叭出声；纯 HTTP 局域网页可以看/转头，对讲会被浏览器拒绝（见 §13）。
+- 产品路径：NSH 里能听现场 PCM，按住 PTT 从喇叭出声。调试路径：在 **localhost 或 HTTPS** 下浏览器对讲；纯 HTTP 局域网页可以看/转头，对讲会被浏览器拒绝（见 §13）。
 - 本机屏显示 IP / 姿态 / 电量，串口也能看到同一信息。相机热路径开启时背光常亮；无 DHCP IP 时 5 min 后关背光，拿到 IP 后改为 30 s 无本机串口/远程运动/RGB/PTT 则关背光。
-- 中继常驻但无 WebRTC、快照、录音、PTT/play 时，设备停 JPEG 采集与 PCM 上行；hop 会话结束时再关 RGB、舵机 VM EN，并允许 Wi‑Fi modem sleep。
-- 第二路浏览器能看画面，也能转头或对讲；并发后写覆盖。
-- 设备↔中继的 JPEG/PCM 在 UDP 不可写或分片不齐时丢帧，不排队重发。
+- hop 对端无相机/音频消费者时，设备停 JPEG 采集与 PCM 上行；hop 会话结束时再关 RGB、舵机 VM EN，并允许 Wi‑Fi modem sleep。
+- 调试中继上第二路浏览器能看画面，也能转头或对讲；并发后写覆盖。NSH 与 `serve` 不能同时占 hop。
+- 设备↔对端的 JPEG/PCM 在 UDP 不可写或分片不齐时丢帧，不排队重发。
 
 ---
 
@@ -31,9 +31,9 @@
 |---|---|
 | 设备上的 HTTP / MJPEG / WebSocket | 无法打断在途 TCP，丢帧不可控；WebRTC 不适合 `no_std` |
 | 外网 / NAT / 云中继 / STUN / TURN | 拓扑仍是受信局域网；ICE 只用 host candidate |
-| 默认 TLS | Web 是调试入口；mkcert/caddy 写 README。未来专用客户端绕开 HTTPS |
+| 默认 TLS | Web 是调试入口；mkcert/caddy 写 README。NSH 客户端绕开 HTTPS |
 | 鉴权、配网 AP、captive portal | 串口写 NVS；能进该 Wi-Fi 即有权限 |
-| 多中继/多客户端直连设备 | 设备只伺候当前一个 hop 会话；扇出在中继 |
+| 多 hop 对端同时连设备 | 设备只伺候当前一个会话；浏览器扇出只存在于调试中继 |
 | 远程/完善的 home 标定 UI | 用官方默认零点；标定推迟 |
 | microSD 录像、OTA | 未选入 |
 | 表情脸、工厂固件兼容、M5 Stackchan App | 替换工厂固件，不是插件 |
@@ -51,26 +51,29 @@
 
 | 项 | 选择 |
 |---|---|
-| 拓扑 | 设备 STA；**中继主动连设备**；设备不对外提供浏览器协议 |
+| 拓扑 | 设备 STA；**hop 对端主动连设备**（NSH app 或 `host serve`）；设备不对外提供浏览器协议 |
 | 设备媒体 | UDP JPEG 分片 + UDP PCM16；发送阻塞或缺片 → 丢 |
 | 设备控制 | UDP 3232，`SCN1` kind 4，单包二进制控制；协议只有版本 1，不协商、不回退 |
 | 设备媒体口 | 同一个 UDP 3232 套接字（控制与媒体共口） |
 | 对端 | 同时只一个会话（= 最近 `hello` 的源地址）；新 `hello` 踢旧；10 s 无控制或断开则 `stop` + 关 PTT + 深空闲（§19） |
-| 中继 | `host/` Rust：webrtc-rs + VP8(oxideav-vp8) + Opus(opus-pure) + axum |
+| 产品壳 | NSH mixed app（Linux v1，Android 后做）：TSX + nshm，直连 hop。见 [`NSH-APP.md`](NSH-APP.md) |
+| 调试中继 | `host/` Rust：webrtc-rs + VP8(oxideav-vp8) + Opus(opus-pure) + axum；抽出后依赖 `stackchan-link` |
 | 中继 HTTP | `0.0.0.0:8080`，`/v1/...` 形状沿用 v1 JSON |
-| 画面（浏览器） | WebRTC VP8；快照仍是 JPEG（中继缓存最近完整帧） |
+| 画面（NSH） | JPEG → RGBA，不经 VP8 |
+| 画面（浏览器） | WebRTC VP8；快照仍是 JPEG |
+| 音频（NSH） | 16 kHz PCM16 直出/直入 |
 | 音频（浏览器） | WebRTC Opus 双向；PTT 才把下行 PCM 送给设备 |
-| ICE | host only，一次 SDP，不 trickle，无 STUN/TURN |
-| 发现 | 默认 `stackchan.local`，`--device` 覆盖；走 OS 解析器 |
-| CLI | 同一二进制子命令，打中继 HTTP，不直连设备 |
+| ICE | host only，一次 SDP，不 trickle，无 STUN/TURN（仅调试 WebRTC） |
+| 发现 | 默认 `stackchan.local`；NSH 设置与 `--device` 可改；走 OS 解析器 |
+| CLI | `stackchan-host` 子命令打中继 HTTP，不直连设备 |
 | 运动 | `look` 为姿态权威；另有偏航 `spin`；俯仰只走姿态并夹紧 |
 | 配网 | USB 串口 → NVS，无 AP |
 | 鉴权 | 无。威胁模型 = 受信局域网 |
-| 并发 | 中继侧多路可看可转；后写覆盖，无控制锁 |
+| 并发 | 调试中继侧多路可看可转；后写覆盖，无控制锁。NSH 一进程一台设备 |
 | 本机屏 | 状态 HUD，不预览、不画脸；相机热路径常亮；无 IP 时 5 min、有 IP 后 30 s 关背光 |
-| 脚本 | 不跑 VM；固件 handler 不变；主机脚本 = 中继 HTTP 客户端 |
-| 运行时 | 固件 embassy + esp-hal + esp-radio；中继 tokio |
-| 省电 | 中继按消费者开关 `media`；无会话 = 深空闲 |
+| 脚本 | 不跑 VM；固件 handler 不变；主机脚本 = 中继 HTTP 客户端或 NSH |
+| 运行时 | 固件 embassy + esp-hal + esp-radio；`stackchan-link` / 中继 tokio；NSH engine + 独立 tokio Runtime |
+| 省电 | hop 对端按消费者开关 `media`；无会话 = 深空闲 |
 
 实现时自行敲定、不另开设计讨论的默认：
 
@@ -78,8 +81,8 @@
 - mDNS：`stackchan.local`，`_stackchan._udp` SRV 端口 **3232**；TXT `udp=3232`。
 - 角度 API 用浮点度，固件内部再换成官方 0.1° 单位。
 - RGB、运动、PTT 互不互斥；并发后写覆盖。
-- 协议 crate：`crates/stackchan-proto`，`no_std` + `serde`，固件与 host 共用。
-- 固件 `rust-toolchain.toml` 仍只在 `firmware/stackchan/`；host 用稳定/本机工具链，不进 esp workspace。
+- 协议 crate：`crates/stackchan-proto`，`no_std`，固件与 `stackchan-link` 共用。hop 会话不进 proto。
+- 固件 `rust-toolchain.toml` 仍只在 `firmware/stackchan/`；host / link / nshm 用稳定/本机工具链，不进 esp workspace。
 
 ---
 
@@ -113,14 +116,22 @@
 ```mermaid
 flowchart LR
   subgraph clients [LAN 客户端]
-    Browser[浏览器 WebRTC]
+    Nsh[NSH app Linux]
+    Browser[浏览器 WebRTC 调试]
     Cli[stackchan-host CLI]
   end
 
-  subgraph host [中继 host/]
+  subgraph nshNative [app/ext/stackchan-native]
+    Session[Session]
+  end
+
+  subgraph linkCrate [stackchan-link]
+    Device[Device]
+  end
+
+  subgraph host [调试 host/]
     Http[axum /v1]
     Rtc[webrtc-rs VP8/Opus]
-    Bridge[UDP 二进制控制 + 媒体]
   end
 
   subgraph fw [固件 embassy]
@@ -134,13 +145,14 @@ flowchart LR
     Net[esp-radio STA]
   end
 
+  Nsh --> Session
+  Session --> Device
   Browser -->|SDP 与 /v1 控制| Http
   Browser -->|RTP| Rtc
   Cli --> Http
-  Http --> Bridge
-  Rtc --> Bridge
-  Bridge -->|UDP 控制 JSON| Hop
-  Bridge -->|UDP JPEG/PCM| Hop
+  Http --> Device
+  Rtc --> Device
+  Device -->|UDP SCN1| Hop
   Hop --> Handlers
   Hop --> Audio
   Cam --> Hop
@@ -163,14 +175,16 @@ flowchart LR
 | `link` | UDP 3232 二进制控制 + 媒体；把帧打成 `stackchan-proto` | 驱动、HTTP |
 | `provision` | 串口行协议、NVS Wi-Fi | 配网 UI |
 | `hud` | 只读渲染上述状态 | 输入 |
-| `stackchan-proto` | 帧头、控制体编解码（`control`）、端口常量 | I/O |
-| `host` | 连设备、转码、WebRTC、HTTP、CLI | 固件 HAL |
+| `stackchan-proto` | 帧头、控制体编解码（`control`）、端口常量 | I/O、会话 |
+| `stackchan-link` | hop 客户端：hello/重试/拼 JPEG/PCM | HTTP、WebRTC、NSH |
+| `host` | 调试：转码、WebRTC、HTTP、CLI | 固件 HAL；抽出后不内嵌会话状态机 |
+| NSH `app/` | 产品壳：预览、运动、PTT | hop 字节 |
 
 未来机内脚本：新模块调用 `motion`/`camera`/`audio` 的 **同一函数**，禁止经 UDP 自环。
 
 双核：核 0 跑 embassy 网络 + link；核 1 跑摄像头 DMA/JPEG 与舵机时序。I2S 与 Wi-Fi 共存是已知风险，见 §16。
 
-中继进程模型：一个 `stackchan-host serve` 对一台设备。多浏览器 = 多条 PeerConnection，**只编码一次** VP8/Opus，扇出 RTP。
+调试中继进程：一个 `stackchan-host serve` 对一台设备。多浏览器 = 多条 PeerConnection，**只编码一次** VP8/Opus，扇出 RTP。NSH app 自己占 hop，不经该进程。
 
 ---
 
@@ -285,7 +299,7 @@ JPEG：一帧一个 `seq`，按 1200 字节切开。中继按 `seq` 拼；缺任
 
 ## 7. 中继 HTTP、WebRTC、CLI
 
-基址：`http://<中继>:8080/`。无 TLS、无 token。绑定 `0.0.0.0:8080`。
+基址：`http://<中继>:8080/`。无 TLS、无 token。绑定 `0.0.0.0:8080`。这是调试入口。产品 UI 是 NSH app（[`NSH-APP.md`](NSH-APP.md)），直连 hop，不走本节 HTTP。
 
 ### 7.1 查看器
 
@@ -298,7 +312,7 @@ JPEG：一帧一个 `seq`，按 1200 字节切开。中继按 `seq` 拼；缺任
 - 显示 health：姿态、电量、设备 IP、中继统计
 - 拍照：`GET /v1/camera/snapshot`，页内显示 640×480 q95 JPEG（拍摄期间直播暂停）
 
-Web 是默认调试入口，不是长期产品壳。未来专用客户端打同一套 `/v1`（或后加的本机 socket），不经浏览器。
+Web 与 CLI 是调试入口。专用客户端是 NSH，打 hop，不经浏览器、不经 `/v1`。
 
 ### 7.2 HTTP 资源
 
@@ -474,7 +488,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 `health` `snapshot` `look` `spin` `stop` `home` `rgb` `ptt` `media` `still`
 
 - 机内（若做）：调用与 `link` 相同的 Rust 函数，禁止再发明角度单位。
-- 主机：中继 HTTP 客户端，不是设备 hop 客户端。
+- 主机：调试中继 HTTP 客户端，或 NSH `Session`；都不是给第三方的 hop 说明书。
 - 设备控制帧是私有二进制 hop，不承诺给第三方。
 
 ---
@@ -575,15 +589,18 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 
 | 路径 | 角色 |
 |---|---|
-| `docs/DESIGN.md` | 本设计（权威） |
+| `docs/DESIGN.md` | 本设计（hop / 固件 / 调试中继权威） |
+| `docs/NSH-APP.md` | NSH 产品客户端 |
 | `DEBUG.md` | 工具链与烧录，不写产品行为 |
 | `crates/stackchan-proto` | 设备 hop 编解码 |
+| `crates/stackchan-link` | hop 客户端（抽出后；现仍在 `host/src/device.rs`） |
 | `firmware/stackchan` | 固件 |
-| `host/` | 中继 + CLI |
+| `host/` | 调试中继 + CLI |
+| `app/` | NSH mixed app（落地后） |
 
 ## 19. 省电
 
-目的：`stackchan-host serve` 常驻时不要让设备一直 JPEG + I2S + 背光；桌上无人看时关屏。
+目的：hop 对端（NSH app 或 `stackchan-host serve`）常驻时不要让设备一直 JPEG + I2S + 背光；桌上无人看时关屏。
 
 ### 19.1 谁判定空闲
 
