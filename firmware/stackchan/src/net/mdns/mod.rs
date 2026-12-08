@@ -6,21 +6,21 @@ use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpAddress, IpEndpoint, Stack};
 use embassy_time::{Duration, Timer};
 use esp_println::println;
+use static_cell::StaticCell;
 
 use packet::{GROUP, PORT};
 
-// Buffers must outlive the socket; embassy-net keeps 'static borrows.
-static mut RX_META: [PacketMetadata; 4] = [PacketMetadata::EMPTY; 4];
-static mut RX_BUFFER: [u8; 1024] = [0; 1024];
-static mut TX_META: [PacketMetadata; 4] = [PacketMetadata::EMPTY; 4];
-static mut TX_BUFFER: [u8; 1024] = [0; 1024];
+static RX_META: StaticCell<[PacketMetadata; 4]> = StaticCell::new();
+static RX_BUFFER: StaticCell<[u8; 1024]> = StaticCell::new();
+static TX_META: StaticCell<[PacketMetadata; 4]> = StaticCell::new();
+static TX_BUFFER: StaticCell<[u8; 1024]> = StaticCell::new();
 
 /// Advertises `stackchan.local` and `_stackchan._tcp.local`.
 #[embassy_executor::task]
 pub async fn mdns_task(stack: Stack<'static>) -> ! {
     stack.wait_config_up().await;
 
-    let Some(ip) = stack.config_v4().map(|config| config.address.address()) else {
+    let Some(ip) = current_ip(stack) else {
         println!("mdns: no IPv4 configuration");
         loop {
             Timer::after(Duration::from_secs(60)).await;
@@ -31,14 +31,12 @@ pub async fn mdns_task(stack: Stack<'static>) -> ! {
         println!("mdns: failed to join 224.0.0.251");
     }
 
-    // SAFETY: these buffers live for the whole program and are only used by
-    // this task.
     let mut socket = UdpSocket::new(
         stack,
-        unsafe { &mut *core::ptr::addr_of_mut!(RX_META) },
-        unsafe { &mut *core::ptr::addr_of_mut!(RX_BUFFER) },
-        unsafe { &mut *core::ptr::addr_of_mut!(TX_META) },
-        unsafe { &mut *core::ptr::addr_of_mut!(TX_BUFFER) },
+        RX_META.init([PacketMetadata::EMPTY; 4]),
+        RX_BUFFER.init([0; 1024]),
+        TX_META.init([PacketMetadata::EMPTY; 4]),
+        TX_BUFFER.init([0; 1024]),
     );
     if socket.bind(PORT).is_err() {
         println!("mdns: failed to bind port {PORT}");
@@ -70,6 +68,9 @@ pub async fn mdns_task(stack: Stack<'static>) -> ! {
         let Ok((len, meta)) = socket.recv_from(&mut query).await else {
             continue;
         };
+        let Some(ip) = current_ip(stack) else {
+            continue;
+        };
         let Some(response) = packet::build_response(&query[..len], ip, &mut reply) else {
             continue;
         };
@@ -80,4 +81,8 @@ pub async fn mdns_task(stack: Stack<'static>) -> ! {
         };
         let _ = socket.send_to(&reply[..response.len], destination).await;
     }
+}
+
+fn current_ip(stack: Stack<'_>) -> Option<core::net::Ipv4Addr> {
+    stack.config_v4().map(|config| config.address.address())
 }

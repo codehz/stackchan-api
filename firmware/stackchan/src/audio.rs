@@ -12,7 +12,7 @@
 use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -53,8 +53,8 @@ static UPLINK: PubSubChannel<CriticalSectionRawMutex, [u8; CHUNK_BYTES], 8, 4, 1
     PubSubChannel::new();
 static DOWNLINK: Channel<CriticalSectionRawMutex, [u8; CHUNK_BYTES], 4> = Channel::new();
 static PTT_ACTIVE: AtomicUsize = AtomicUsize::new(0);
-static AUDIO_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static WANTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static AUDIO_READY: AtomicBool = AtomicBool::new(false);
+static WANTED: AtomicBool = AtomicBool::new(false);
 
 pub fn ready() -> bool {
     AUDIO_READY.load(Ordering::Acquire)

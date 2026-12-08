@@ -65,6 +65,7 @@ pub enum MotionError {
     Power,
 }
 
+#[derive(Clone, Copy)]
 pub struct Pose {
     pub yaw_deg: f32,
     pub pitch_deg: f32,
@@ -100,25 +101,25 @@ pub async fn init(uart: Uart<'static, Async>) {
     }
 }
 
-// SAFETY: callers hold `BUSY` for the entire await, so the borrow cannot
-// overlap another motion command.
-async fn motion() -> Result<&'static mut Motion, MotionError> {
-    unsafe { (&mut *STORE.0.get()).as_mut() }.ok_or(MotionError::NotReady)
+fn motion() -> Result<&'static mut Motion, MotionError> {
+    // SAFETY: callers hold `BUSY` for the entire await, so the borrow cannot
+    // overlap another motion command.
+    unsafe { (*STORE.0.get()).as_mut() }.ok_or(MotionError::NotReady)
 }
 
 pub async fn look(yaw_deg: f32, pitch_deg: f32, speed: u16) -> Result<Pose, MotionError> {
     let _busy = BUSY.lock().await;
-    motion().await?.look(yaw_deg, pitch_deg, speed).await
+    motion()?.look(yaw_deg, pitch_deg, speed).await
 }
 
 pub async fn spin(yaw_vel: i16) -> Result<(), MotionError> {
     let _busy = BUSY.lock().await;
-    motion().await?.spin(yaw_vel).await
+    motion()?.spin(yaw_vel).await
 }
 
 pub async fn stop() -> Result<Pose, MotionError> {
     let _busy = BUSY.lock().await;
-    motion().await?.stop().await
+    motion()?.stop().await
 }
 
 pub async fn home() -> Result<Pose, MotionError> {
@@ -127,7 +128,7 @@ pub async fn home() -> Result<Pose, MotionError> {
 
 pub async fn refresh_pose() -> Result<Pose, MotionError> {
     let _busy = BUSY.lock().await;
-    motion().await?.read_pose().await
+    motion()?.read_pose().await
 }
 
 /// Stops a spin that no client has refreshed, so a crashed viewer cannot keep
@@ -137,7 +138,7 @@ pub async fn spin_watchdog_task() -> ! {
     loop {
         Timer::after(Duration::from_millis(500)).await;
         let _busy = BUSY.lock().await;
-        let Ok(motion) = motion().await else {
+        let Ok(motion) = motion() else {
             continue;
         };
         let expired = motion.pose.spinning
@@ -172,14 +173,8 @@ impl Motion {
         // servo to answer reads only, so writes never leave status packets
         // behind on the shared bus.
         for id in [YAW_SERVO_ID, PITCH_SERVO_ID] {
-            if let Err(error) = self.set_response_level(id, 1).await {
-                println!("motion: servo {id} response level failed: {error:?}");
-            }
-            if let Err(error) = self.set_position_mode(id).await {
-                println!("motion: servo {id} position mode failed: {error:?}");
-            }
-            if let Err(error) = self.write_byte(id, ADDR_TORQUE_ENABLE, 1).await {
-                println!("motion: servo {id} torque enable failed: {error:?}");
+            if let Err(error) = self.configure_servo(id).await {
+                println!("motion: servo {id} configure failed: {error:?}");
             }
         }
 
@@ -435,9 +430,7 @@ impl Motion {
         self.pose.spinning = false;
         self.spin_deadline = None;
         for id in [YAW_SERVO_ID, PITCH_SERVO_ID] {
-            self.set_response_level(id, 1).await?;
-            self.set_position_mode(id).await?;
-            self.write_byte(id, ADDR_TORQUE_ENABLE, 1).await?;
+            self.configure_servo(id).await?;
         }
 
         // Hold wherever the head physically is; a stale commanded angle must
@@ -471,11 +464,13 @@ impl Motion {
     }
 
     fn snapshot(&self) -> Pose {
-        Pose {
-            yaw_deg: self.pose.yaw_deg,
-            pitch_deg: self.pose.pitch_deg,
-            spinning: self.pose.spinning,
-        }
+        self.pose
+    }
+
+    async fn configure_servo(&mut self, id: u8) -> Result<(), MotionError> {
+        self.set_response_level(id, 1).await?;
+        self.set_position_mode(id).await?;
+        self.write_byte(id, ADDR_TORQUE_ENABLE, 1).await
     }
 
     async fn set_position_mode(&mut self, id: u8) -> Result<(), MotionError> {

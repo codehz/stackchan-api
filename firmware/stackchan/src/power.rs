@@ -20,24 +20,16 @@ use crate::net;
 static DEEP: AtomicBool = AtomicBool::new(false);
 static SAVED_POSE: Mutex<RefCell<Option<(f32, f32)>>> = Mutex::new(RefCell::new(None));
 
-pub async fn set_camera(on: bool) -> Result<(), &'static str> {
-    camera::set_enabled(on).await
-}
-
-pub async fn set_audio(on: bool) -> Result<(), &'static str> {
-    audio::set_enabled(on).await
-}
-
 pub async fn set_media(camera_on: bool, audio_on: bool) -> Result<(), &'static str> {
     if camera_on {
-        set_camera(true).await?;
+        camera::set_enabled(true).await?;
     } else {
-        let _ = set_camera(false).await;
+        let _ = camera::set_enabled(false).await;
     }
     if audio_on {
-        set_audio(true).await?;
+        audio::set_enabled(true).await?;
     } else {
-        let _ = set_audio(false).await;
+        let _ = audio::set_enabled(false).await;
     }
     Ok(())
 }

@@ -4,8 +4,7 @@
 //! GDMA bounces through a small internal-SRAM ring buffer; the capture
 //! thread copies each completed line out to the RGB888 scratch buffer in
 //! PSRAM while the sensor keeps streaming. Each frame is then baseline-JPEG
-//! encoded and the newest JPEG is published for the snapshot and MJPEG
-//! endpoints.
+//! encoded and the newest JPEG is published for the UDP hop.
 //!
 //! The DMA must not land directly in PSRAM: on the ESP32-S3 the GDMA loses
 //! bytes to PSRAM under concurrent cache/Wi-Fi traffic, which shifts the
@@ -94,8 +93,8 @@ struct LatestFrame {
 }
 
 static LATEST: Mutex<RefCell<Option<LatestFrame>>> = Mutex::new(RefCell::new(None));
-/// Set on every publish. Streams await it instead of polling, so a new frame
-/// reaches the socket as soon as it is encoded.
+/// Set on every publish. The link task awaits it instead of polling, so a
+/// new frame is sent as soon as it is encoded.
 static FRAME_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static WANTED: AtomicBool = AtomicBool::new(false);
 static CAPTURING: AtomicBool = AtomicBool::new(false);
@@ -180,7 +179,7 @@ struct BounceDescriptors([DmaDescriptor; BOUNCE_DESCRIPTORS]);
 struct BounceBuffer([u8; BOUNCE_BYTES]);
 
 /// Starts the capture/encode loop on the second core so JPEG encoding
-/// cannot stall the Wi-Fi and HTTP tasks on core 0.
+/// cannot stall the Wi-Fi and link tasks on core 0.
 pub fn start(
     peripherals: CameraPeripherals,
     cpu_control: CPU_CTRL<'static>,
@@ -379,7 +378,7 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
 
 fn park() -> ! {
     loop {
-        core::hint::spin_loop();
+        CurrentThreadHandle::get().delay_until(Instant::now() + Duration::from_secs(3600));
     }
 }
 
@@ -402,11 +401,7 @@ fn make_stream() -> Result<DmaRxStreamBuf, ()> {
 }
 
 fn rgb565_to_rgb888(source: &[u8], destination: &mut [u8]) {
-    for (pixel, output) in source
-        .chunks_exact(2)
-        .zip(destination.chunks_exact_mut(3))
-        .take(FRAME_WIDTH * FRAME_HEIGHT)
-    {
+    for (pixel, output) in source.chunks_exact(2).zip(destination.chunks_exact_mut(3)) {
         // The LCD_CAM byte order default emits RGB565 high byte first.
         let value = u16::from_be_bytes([pixel[0], pixel[1]]);
         let r = ((value >> 11) & 0x1F) as u8;

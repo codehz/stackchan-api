@@ -37,6 +37,9 @@ static TCP_A_RX: StaticCell<[u8; 2048]> = StaticCell::new();
 static TCP_A_TX: StaticCell<[u8; 2048]> = StaticCell::new();
 static TCP_B_RX: StaticCell<[u8; 2048]> = StaticCell::new();
 static TCP_B_TX: StaticCell<[u8; 2048]> = StaticCell::new();
+static SESSION_DATAGRAM: StaticCell<[u8; UDP_MAX_PACKET]> = StaticCell::new();
+static SESSION_UDP: StaticCell<[u8; UDP_MAX_PACKET]> = StaticCell::new();
+static SESSION_TCP: StaticCell<[u8; 4 + TCP_MAX_FRAME]> = StaticCell::new();
 
 pub fn spawn(spawner: &embassy_executor::Spawner, stack: Stack<'static>) {
     spawner.spawn(link_task(stack).unwrap());
@@ -60,9 +63,11 @@ async fn link_task(stack: Stack<'static>) {
         }
     }
 
+    let datagram = SESSION_DATAGRAM.init([0; UDP_MAX_PACKET]);
+    let udp_buf = SESSION_UDP.init([0; UDP_MAX_PACKET]);
+    let tcp_buf = SESSION_TCP.init([0; 4 + TCP_MAX_FRAME]);
     let mut session = TcpSocket::new(stack, TCP_A_RX.init([0; 2048]), TCP_A_TX.init([0; 2048]));
     let mut incoming = TcpSocket::new(stack, TCP_B_RX.init([0; 2048]), TCP_B_TX.init([0; 2048]));
-
     loop {
         prepare_socket(&mut session);
         println!("link: listening tcp {CONTROL_PORT}");
@@ -77,7 +82,7 @@ async fn link_task(stack: Stack<'static>) {
         loop {
             prepare_socket(&mut incoming);
             match select(
-                run_session(&mut session, &udp),
+                run_session(&mut session, &udp, datagram, udp_buf, tcp_buf),
                 incoming.accept(CONTROL_PORT),
             )
             .await
@@ -118,67 +123,60 @@ async fn drop_session() {
     let _ = power::set_media(false, false).await;
 }
 
-async fn run_session(socket: &mut TcpSocket<'_>, udp: &UdpSocket<'_>) {
+async fn run_session(
+    socket: &mut TcpSocket<'_>,
+    udp: &UdpSocket<'_>,
+    datagram: &mut [u8; UDP_MAX_PACKET],
+    udp_buf: &mut [u8; UDP_MAX_PACKET],
+    tcp_buf: &mut [u8],
+) {
     let peer = socket.remote_endpoint();
     println!("link: connected {peer:?}");
     hud::set_link(true);
 
-    let mut dest: Option<IpEndpoint> = None;
-    let mut pcm_seq = 0u16;
     let mut ptt = false;
-    let mut subscriber = audio::subscribe();
-    let mut health = Ticker::every(Duration::from_secs(1));
-    let mut datagram = [0u8; UDP_MAX_PACKET];
-    let mut udp_buf = [0u8; UDP_MAX_PACKET];
-
-    let outcome = drive_session(
-        socket,
-        udp,
-        &mut dest,
-        &mut pcm_seq,
-        &mut ptt,
-        &mut subscriber,
-        &mut health,
-        &mut datagram,
-        &mut udp_buf,
-        peer,
-    )
-    .await;
+    let outcome = drive_session(socket, udp, &mut ptt, datagram, udp_buf, tcp_buf, peer).await;
 
     if ptt {
         audio::ptt_end();
-    } else {
-        audio::force_ptt_off();
     }
-    let _ = motion::stop().await;
-    let _ = power::set_media(false, false).await;
-    hud::set_link(false);
+    drop_session().await;
     println!("link: session end ({outcome})");
 }
 
 async fn drive_session(
     socket: &mut TcpSocket<'_>,
     udp: &UdpSocket<'_>,
-    dest: &mut Option<IpEndpoint>,
-    pcm_seq: &mut u16,
     ptt: &mut bool,
-    subscriber: &mut Option<audio::UplinkSubscriber>,
-    health: &mut Ticker,
     datagram: &mut [u8; UDP_MAX_PACKET],
     udp_buf: &mut [u8; UDP_MAX_PACKET],
+    tcp_buf: &mut [u8],
     peer: Option<IpEndpoint>,
 ) -> &'static str {
-    let mut tcp_buf = [0u8; 4 + TCP_MAX_FRAME];
+    let mut dest: Option<IpEndpoint> = None;
+    let mut pcm_seq = 0u16;
+    let mut subscriber = audio::subscribe();
+    let mut health = Ticker::every(Duration::from_secs(1));
     let mut tcp_have = 0usize;
+
     loop {
-        if dest.is_none() {
-            match read_request(socket).await {
-                Ok(request) => {
-                    if let Err(reason) = handle_request(socket, dest, ptt, peer, request).await {
+        loop {
+            match take_request(tcp_buf, &mut tcp_have) {
+                Ok(Some(request)) => {
+                    if let Err(reason) = handle_request(socket, &mut dest, ptt, peer, request).await
+                    {
                         return reason;
                     }
                 }
+                Ok(None) => break,
                 Err(reason) => return reason,
+            }
+        }
+
+        if dest.is_none() {
+            socket.wait_read_ready().await;
+            if let Err(reason) = fill_tcp(socket, tcp_buf, &mut tcp_have).await {
+                return reason;
             }
             continue;
         }
@@ -198,41 +196,32 @@ async fn drive_session(
         )
         .await
         {
-            Either4::First(()) => match pull_requests(socket, &mut tcp_buf, &mut tcp_have).await {
-                Ok(requests) => {
-                    for request in requests {
-                        if let Err(reason) = handle_request(socket, dest, ptt, peer, request).await
-                        {
-                            return reason;
-                        }
-                    }
+            Either4::First(()) => {
+                if let Err(reason) = fill_tcp(socket, tcp_buf, &mut tcp_have).await {
+                    return reason;
                 }
-                Err(reason) => return reason,
-            },
+            }
             Either4::Second(()) => {
-                if let (Some(endpoint), Some((seq, jpeg))) = (*dest, camera::latest()) {
+                if let (Some(endpoint), Some((seq, jpeg))) = (dest, camera::latest()) {
                     send_jpeg(udp, endpoint, seq as u16, jpeg.as_slice(), datagram);
                 }
             }
             Either4::Third(WaitResult::Message(chunk)) => {
-                if let Some(endpoint) = *dest {
-                    if let Some(len) =
-                        proto::write_pcm(MediaKind::PcmUp, *pcm_seq, &chunk, datagram)
-                    {
-                        let _ = try_send_udp(udp, &datagram[..len], endpoint);
-                        *pcm_seq = pcm_seq.wrapping_add(1);
-                    }
+                if let Some(endpoint) = dest
+                    && let Some(len) = proto::write_pcm(MediaKind::PcmUp, pcm_seq, &chunk, datagram)
+                {
+                    let _ = try_send_udp(udp, &datagram[..len], endpoint);
+                    pcm_seq = pcm_seq.wrapping_add(1);
                 }
             }
             Either4::Third(WaitResult::Lagged(_)) => {}
             Either4::Fourth(Either::First(Ok((len, meta)))) => {
-                if *ptt {
-                    if let Some((header, payload)) = proto::MediaHeader::parse(&udp_buf[..len])
-                        && header.kind == MediaKind::PcmDown
-                    {
-                        let _ = meta;
-                        audio::send_downlink(payload);
-                    }
+                if *ptt
+                    && let Some((header, payload)) = proto::MediaHeader::parse(&udp_buf[..len])
+                    && header.kind == MediaKind::PcmDown
+                {
+                    let _ = meta;
+                    audio::send_downlink(payload);
                 }
             }
             Either4::Fourth(Either::First(Err(_))) => {}
@@ -353,31 +342,22 @@ async fn dispatch(
     }
 }
 
-async fn pull_requests(
+async fn fill_tcp(
     socket: &mut TcpSocket<'_>,
     buf: &mut [u8],
     have: &mut usize,
-) -> Result<heapless::Vec<Request, 4>, &'static str> {
+) -> Result<(), &'static str> {
     if *have >= buf.len() {
         return Err("overflow");
     }
     match socket.read(&mut buf[*have..]).await {
-        Ok(0) => return Err("eof"),
-        Ok(n) => *have += n,
-        Err(_) => return Err("read"),
-    }
-    let mut out = heapless::Vec::new();
-    loop {
-        match take_request(buf, have)? {
-            Some(request) => {
-                if out.push(request).is_err() {
-                    break;
-                }
-            }
-            None => break,
+        Ok(0) => Err("eof"),
+        Ok(n) => {
+            *have += n;
+            Ok(())
         }
+        Err(_) => Err("read"),
     }
-    Ok(out)
 }
 
 fn take_request(buf: &mut [u8], have: &mut usize) -> Result<Option<Request>, &'static str> {
@@ -397,33 +377,6 @@ fn take_request(buf: &mut [u8], have: &mut usize) -> Result<Option<Request>, &'s
     buf.copy_within(used..*have, 0);
     *have -= used;
     Ok(Some(request))
-}
-
-async fn read_request(socket: &mut TcpSocket<'_>) -> Result<Request, &'static str> {
-    let mut header = [0u8; 4];
-    read_exact(socket, &mut header).await?;
-    let len = u32::from_le_bytes(header) as usize;
-    if len == 0 || len > TCP_MAX_FRAME {
-        return Err("length");
-    }
-    let mut body = [0u8; TCP_MAX_FRAME];
-    read_exact(socket, &mut body[..len]).await?;
-    match serde_json_core::from_slice::<Request>(&body[..len]) {
-        Ok((request, _)) => Ok(request),
-        Err(_) => Err("json"),
-    }
-}
-
-async fn read_exact(socket: &mut TcpSocket<'_>, buf: &mut [u8]) -> Result<(), &'static str> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match socket.read(&mut buf[filled..]).await {
-            Ok(0) => return Err("eof"),
-            Ok(n) => filled += n,
-            Err(_) => return Err("read"),
-        }
-    }
-    Ok(())
 }
 
 async fn write_frame(socket: &mut TcpSocket<'_>, body: &Frame) -> Result<(), ()> {

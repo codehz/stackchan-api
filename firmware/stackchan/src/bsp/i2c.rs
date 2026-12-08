@@ -12,8 +12,7 @@ use embassy_time::{Duration, Timer};
 
 use super::{
     BoardI2c, ServoPowerError, assert_servo_power, battery_mv, battery_percent,
-    deassert_servo_power, servo_power_latched, set_backlight as set_backlight_blocking,
-    set_camera_rail as set_camera_rail_blocking,
+    deassert_servo_power, rmw_bit, servo_power_latched, set_backlight as set_backlight_blocking,
 };
 
 struct Store(UnsafeCell<Option<BoardI2c>>);
@@ -89,12 +88,6 @@ pub async fn disable_servo_power() -> Result<(), BusError> {
         .map_err(BusError::ServoPower)
 }
 
-pub async fn set_camera_rail(on: bool) -> Result<(), BusError> {
-    with(|i2c| set_camera_rail_blocking(i2c, on))
-        .await?
-        .map_err(BusError::I2c)
-}
-
 pub async fn set_backlight(on: bool) -> Result<(), BusError> {
     with(|i2c| set_backlight_blocking(i2c, on))
         .await?
@@ -155,21 +148,4 @@ pub async fn set_rgb(r: u8, g: u8, b: u8) -> Result<(), BusError> {
     })
     .await?
     .map_err(BusError::I2c)
-}
-
-fn rmw_bit(
-    i2c: &mut BoardI2c,
-    address: u8,
-    register: u8,
-    bit: u8,
-    on: bool,
-) -> Result<(), esp_hal::i2c::master::Error> {
-    let mut value = [0u8; 1];
-    i2c.write_read(address, &[register], &mut value)?;
-    if on {
-        value[0] |= bit;
-    } else {
-        value[0] &= !bit;
-    }
-    i2c.write(address, &[register, value[0]])
 }

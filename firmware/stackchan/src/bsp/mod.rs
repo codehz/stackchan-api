@@ -22,7 +22,6 @@ pub const AW9523_ADDRESS: u8 = 0x58;
 const AXP_REG_BAT_GAUGE: u8 = 0xA4;
 const AXP_REG_BAT_ADC_HI: u8 = 0x34;
 const AXP_REG_LDO_ONOFF: u8 = 0x90;
-const AXP_ALDO3: u8 = 1 << 2;
 const AXP_BLDO1: u8 = 1 << 4;
 const AXP_DLDO1: u8 = 1 << 7;
 const AW_P1_BACKLIGHT_BOOST: u8 = 1 << 7;
@@ -174,14 +173,6 @@ pub fn deassert_servo_power(i2c: &mut BoardI2c) -> Result<(), ServoPowerError> {
     Ok(())
 }
 
-/// GC0308 analog rail (AXP ALDO3).
-pub fn set_camera_rail(i2c: &mut BoardI2c, on: bool) -> Result<(), esp_hal::i2c::master::Error> {
-    if on {
-        i2c.write(AXP2101_ADDRESS, &[0x94, 28])?;
-    }
-    set_ldo_bits(i2c, AXP_ALDO3, on)
-}
-
 /// LCD backlight (BLDO1 + DLDO1 + AW9523 boost). Leaves BLDO2 (panel logic) on.
 pub fn set_backlight(i2c: &mut BoardI2c, on: bool) -> Result<(), esp_hal::i2c::master::Error> {
     set_ldo_bits(i2c, AXP_BLDO1 | AXP_DLDO1, on)?;
@@ -200,7 +191,7 @@ fn set_ldo_bits(i2c: &mut BoardI2c, bits: u8, on: bool) -> Result<(), esp_hal::i
     Ok(())
 }
 
-fn rmw_bit(
+pub(crate) fn rmw_bit(
     i2c: &mut BoardI2c,
     address: u8,
     register: u8,
