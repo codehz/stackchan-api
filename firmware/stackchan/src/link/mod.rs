@@ -228,7 +228,7 @@ async fn drive_session(
                     if seq == 1 || seq.is_multiple_of(30) {
                         println!("link: jpeg seq={seq} {}B", jpeg.len());
                     }
-                    send_jpeg(udp, endpoint, seq as u16, jpeg.as_slice(), datagram);
+                    send_jpeg(udp, endpoint, seq as u16, jpeg.as_slice(), datagram).await;
                 }
                 (None, _) => println!("link: frame with no session"),
                 (Some(_), None) => println!("link: frame signal with no jpeg"),
@@ -345,7 +345,7 @@ async fn send_control(
     udp.send_to(&datagram[..len], dest).await.is_ok()
 }
 
-fn send_jpeg(
+async fn send_jpeg(
     udp: &UdpSocket<'_>,
     dest: IpEndpoint,
     seq: u16,
@@ -353,12 +353,18 @@ fn send_jpeg(
     datagram: &mut [u8; UDP_MAX_PACKET],
 ) {
     let count = proto::jpeg_frag_count(jpeg.len());
+    let reliable = jpeg.len() >= 12 * 1024;
     for frag_idx in 0..count {
         let Some(len) = proto::write_jpeg_fragment(seq, jpeg, frag_idx, datagram) else {
             println!("link: jpeg encode fail seq={seq} frag={frag_idx}/{count}");
             return;
         };
-        if !try_send_udp(udp, &datagram[..len], dest) {
+        if reliable {
+            if udp.send_to(&datagram[..len], dest).await.is_err() {
+                println!("link: jpeg udp drop seq={seq} frag={frag_idx}/{count}");
+                return;
+            }
+        } else if !try_send_udp(udp, &datagram[..len], dest) {
             println!("link: jpeg udp drop seq={seq} frag={frag_idx}/{count}");
             return;
         }

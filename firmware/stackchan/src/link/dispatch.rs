@@ -94,5 +94,13 @@ pub(super) async fn dispatch(command: Command, ptt: &mut bool) -> Reply {
                 }
             }
         }
+        Command::Still => {
+            hud::activity();
+            println!("link: still");
+            match crate::camera::capture_still().await {
+                Ok(()) => Reply::Ack,
+                Err(_) => Reply::Error(ErrorCode::Camera),
+            }
+        }
     }
 }

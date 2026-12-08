@@ -7,7 +7,8 @@
   body { margin: 0; background: #101014; color: #e8e8ee; font: 14px/1.4 system-ui, sans-serif; }
   main { display: flex; gap: 16px; padding: 16px; flex-wrap: wrap; }
   .view { flex: 1 1 640px; min-width: 320px; position: relative; }
-  .view video { width: 100%; background: #000; border-radius: 8px; }
+  .view video, .view img#still { width: 100%; background: #000; border-radius: 8px; }
+  .view img#still { margin-top: 8px; }
   .view audio { position: absolute; width: 0; height: 0; overflow: hidden; }
   .side { flex: 0 0 300px; display: flex; flex-direction: column; gap: 12px; }
   fieldset { border: 1px solid #333; border-radius: 8px; margin: 0; padding: 10px 12px; }
@@ -28,6 +29,7 @@
 <main>
   <div class="view">
     <video id="stream" autoplay playsinline muted></video>
+    <img id="still" alt="快照" hidden>
     <audio id="remote" autoplay playsinline></audio>
   </div>
   <div class="side">
@@ -50,6 +52,12 @@
       </div>
       <div class="muted" style="margin-top:6px">松开即停止下行。浏览器只允许在 HTTPS 或 localhost 页面使用麦克风。</div>
       <p id="note"></p>
+    </fieldset>
+    <fieldset><legend>拍照</legend>
+      <div class="row">
+        <button id="shot">拍一张</button>
+      </div>
+      <div class="muted" id="shotmeta" style="margin-top:6px">暂停直播，拍 QVGA q95 JPEG</div>
     </fieldset>
     <fieldset><legend>灯环</legend>
       <div class="row">
@@ -95,6 +103,34 @@ $('look').onclick = async () => {
 };
 $('home').onclick = async () => { await api('/v1/motion/home', { method: 'POST' }); };
 $('stop').onclick = async () => { await api('/v1/motion/stop', { method: 'POST' }); };
+
+let stillUrl = null;
+$('shot').onclick = async () => {
+  const button = $('shot');
+  button.disabled = true;
+  setNote('拍照中（暂停直播）');
+  try {
+    const response = await fetch('/v1/camera/snapshot', { cache: 'no-store' });
+    if (!response.ok) {
+      setNote('拍照失败 HTTP ' + response.status);
+      return;
+    }
+    const blob = await response.blob();
+    if (stillUrl) URL.revokeObjectURL(stillUrl);
+    stillUrl = URL.createObjectURL(blob);
+    const img = $('still');
+    img.onload = () => {
+      $('shotmeta').textContent = img.naturalWidth + '×' + img.naturalHeight + '  ' + blob.size + ' B';
+    };
+    img.src = stillUrl;
+    img.hidden = false;
+    setNote('');
+  } catch (error) {
+    setNote('拍照失败：' + error.message);
+  } finally {
+    button.disabled = false;
+  }
+};
 
 async function spin(velocity) {
   await api('/v1/motion/spin', {

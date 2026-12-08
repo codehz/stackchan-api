@@ -28,7 +28,7 @@ pub const UDP_HEADER_LEN: usize = 12;
 pub const UDP_MAX_PAYLOAD: usize = 1200;
 pub const UDP_MAX_PACKET: usize = UDP_HEADER_LEN + UDP_MAX_PAYLOAD;
 pub const PCM_BYTES: usize = 640;
-pub const JPEG_REASSEMBLY_MS: u64 = 100;
+pub const JPEG_REASSEMBLY_MS: u64 = 400;
 pub const MAGIC: [u8; 4] = *b"SCN1";
 
 pub const DEFAULT_LOOK_SPEED: u16 = 500;
@@ -444,6 +444,14 @@ mod tests {
             body(&encode(&request(3, Command::Ptt { on: false }))),
             [0x08, 3, 0, 0, 0, 0]
         );
+        assert_eq!(
+            message(&encode(&request(11, Command::Still))),
+            request(11, Command::Still)
+        );
+        assert_eq!(
+            body(&encode(&request(11, Command::Still))),
+            [0x0A, 11, 0, 0, 0]
+        );
     }
 
     #[test]
@@ -780,7 +788,7 @@ mod tests {
     #[test]
     fn unknown_tag_dropped() {
         let mut packet = encode(&request(1, Command::Hello));
-        packet[UDP_HEADER_LEN] = 0x0A;
+        packet[UDP_HEADER_LEN] = 0x0B;
         assert_eq!(decode(&packet), None);
         let mut packet = encode(&request(1, Command::Hello));
         packet[UDP_HEADER_LEN] = 0xFE;

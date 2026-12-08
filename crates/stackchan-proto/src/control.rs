@@ -30,6 +30,7 @@ const TAG_HOME: u8 = 0x06;
 const TAG_RGB: u8 = 0x07;
 const TAG_PTT: u8 = 0x08;
 const TAG_MEDIA: u8 = 0x09;
+const TAG_STILL: u8 = 0x0A;
 const TAG_ACK: u8 = 0x80;
 const TAG_POSE: u8 = 0x81;
 const TAG_HEALTH_REPLY: u8 = 0x82;
@@ -175,6 +176,7 @@ pub enum Command {
         camera: bool,
         audio: bool,
     },
+    Still,
 }
 
 impl Command {
@@ -182,7 +184,7 @@ impl Command {
     pub fn success_tag(self) -> u8 {
         match self {
             Self::Look { .. } | Self::Spin { .. } | Self::Stop | Self::Home => TAG_POSE,
-            Self::Rgb { .. } | Self::Ptt { .. } | Self::Media { .. } => TAG_ACK,
+            Self::Rgb { .. } | Self::Ptt { .. } | Self::Media { .. } | Self::Still => TAG_ACK,
             Self::Hello | Self::Health => TAG_HEALTH_REPLY,
         }
     }
@@ -335,6 +337,7 @@ fn decode_v1(body: &[u8]) -> Option<ControlMessage> {
                 audio: flags & 0b10 != 0,
             })
         }),
+        TAG_STILL => request_without_args(rest, Command::Still),
         TAG_ACK => reply_without_args(rest, Reply::Ack),
         TAG_POSE => reply_with(rest, |r| {
             Ok(Reply::Pose(Pose {
@@ -503,12 +506,15 @@ fn request_tag(command: Command) -> u8 {
         Command::Rgb { .. } => TAG_RGB,
         Command::Ptt { .. } => TAG_PTT,
         Command::Media { .. } => TAG_MEDIA,
+        Command::Still => TAG_STILL,
     }
 }
 
 fn encode_command_fields(command: Command, out: &mut Writer<'_>) -> Option<()> {
     match command {
-        Command::Hello | Command::Health | Command::Stop | Command::Home => Some(()),
+        Command::Hello | Command::Health | Command::Stop | Command::Home | Command::Still => {
+            Some(())
+        }
         Command::Look {
             yaw_deg,
             pitch_deg,

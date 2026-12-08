@@ -95,13 +95,6 @@ impl Device {
         self.inner.jpeg.subscribe()
     }
 
-    pub fn snapshot_jpeg(&self) -> Option<Vec<u8>> {
-        if !self.inner.jpeg_live.load(Ordering::Acquire) {
-            return None;
-        }
-        self.inner.jpeg.borrow().clone()
-    }
-
     pub fn set_jpeg_live(&self, live: bool) {
         let was = self.inner.jpeg_live.swap(live, Ordering::AcqRel);
         if !live && was {
@@ -142,13 +135,17 @@ impl Device {
     }
 
     pub async fn command(&self, command: Command) -> Result<Reply> {
+        self.command_timeout(command, Duration::from_secs(3)).await
+    }
+
+    async fn command_timeout(&self, command: Command, wait: Duration) -> Result<Reply> {
         let (tx, rx) = oneshot::channel();
         self.inner
             .commands
             .send(Pending { command, reply: tx })
             .await
             .map_err(|_| anyhow!("device link down"))?;
-        timeout(Duration::from_secs(3), rx)
+        timeout(wait, rx)
             .await
             .map_err(|_| anyhow!("device command timed out"))?
             .map_err(|_| anyhow!("device command dropped"))
@@ -185,6 +182,11 @@ impl Device {
 
     pub async fn media(&self, camera: bool, audio: bool) -> Result<Reply> {
         self.command(Command::Media { camera, audio }).await
+    }
+
+    pub async fn still(&self) -> Result<Reply> {
+        self.command_timeout(Command::Still, Duration::from_secs(8))
+            .await
     }
 
     pub fn clear_jpeg(&self) {
@@ -399,7 +401,10 @@ async fn drive_session(
                 }
             }
             _ = sleep_until(last_rx + SILENCE_TIMEOUT) => {
-                return Err(anyhow!("device silent"));
+                if pending.is_empty() {
+                    return Err(anyhow!("device silent"));
+                }
+                last_rx = Instant::now();
             }
         }
     }

@@ -44,6 +44,7 @@ const SOFT_RESET_DELAY_MS: u32 = 80;
 const DEFAULTS_SETTLE_MS: u32 = 80;
 
 const QVGA_SUBSAMPLE_MODE: u8 = 0x22;
+const VGA_SUBSAMPLE_MODE: u8 = 0x11;
 const QVGA_WINDOW_WIDTH: u16 = 640 + 8;
 const QVGA_WINDOW_HEIGHT: u16 = 480 + 8;
 const STREAM_ON_IO_OUTPUT: u8 = 0x02;
@@ -82,8 +83,12 @@ pub fn init(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), Gc0308Error> {
     // RGB565: low nibble of OUTPUT_FMT.
     select_page(i2c, 0)?;
     update_bits(i2c, REG_OUTPUT_FMT, 0x0F, 0b0110)?;
+    set_output_size(i2c, false)?;
+    Ok(())
+}
 
-    // QVGA via 1/2 subsample on both axes.
+/// Same 648×488 window: VGA is 1:1 subsample, QVGA is 1/2 on both axes.
+pub fn set_output_size(i2c: &mut BoardI2c, vga: bool) -> Result<(), Gc0308Error> {
     select_page(i2c, 0)?;
     for (register, value) in [
         (REG_ROW_START_H, 0x00),
@@ -99,10 +104,20 @@ pub fn init(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), Gc0308Error> {
     }
 
     select_page(i2c, 1)?;
-    update_bits(i2c, REG_SUBSAMPLE_EN, 0x80, 0x80)?;
-    update_bits(i2c, REG_SUBSAMPLE_EN2, 0x01, 0x01)?;
+    // esp32-camera: 1:1 is mode 0x11 with subsample enable bits still on.
+    // Clearing 0x53/0x55 stops vsync on this module.
+    write(i2c, REG_SUBSAMPLE_EN, 0x80)?;
+    write(i2c, REG_SUBSAMPLE_EN2, 0x01)?;
+    write(
+        i2c,
+        REG_SUBSAMPLE_MODE,
+        if vga {
+            VGA_SUBSAMPLE_MODE
+        } else {
+            QVGA_SUBSAMPLE_MODE
+        },
+    )?;
     for (register, value) in [
-        (REG_SUBSAMPLE_MODE, QVGA_SUBSAMPLE_MODE),
         (REG_SUBSAMPLE_Y0, 0x00),
         (REG_SUBSAMPLE_Y1, 0x00),
         (REG_SUBSAMPLE_UV0, 0x00),

@@ -21,7 +21,6 @@ use crate::rtc::MediaHub;
 
 const VIEWER: &str = include_str!("viewer.html");
 const MEDIA_GRACE: Duration = Duration::from_secs(10);
-const SNAPSHOT_WAKE: Duration = Duration::from_secs(3);
 
 pub struct App {
     pub device: Device,
@@ -104,6 +103,10 @@ impl App {
             Err(error) => eprintln!("media: {error:#}"),
         }
     }
+
+    async fn camera_on(&self) -> bool {
+        self.media_state.lock().await.camera
+    }
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -143,37 +146,72 @@ async fn health(State(app): State<Arc<App>>) -> Response {
 }
 
 async fn snapshot(State(app): State<Arc<App>>) -> Response {
-    if let Some(jpeg) = app.device.snapshot_jpeg() {
-        eprintln!("snapshot: cache {}B", jpeg.len());
-        return (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response();
-    }
     let started = Instant::now();
-    eprintln!("snapshot: waking");
+    eprintln!("snapshot: still");
     app.snapshot_holds.fetch_add(1, Ordering::AcqRel);
     app.device.clear_jpeg();
     let mut jpeg_rx = app.device.subscribe_jpeg();
-    app.sync_media().await;
-    eprintln!(
-        "snapshot: media requested after {}ms",
-        started.elapsed().as_millis()
-    );
-    let woke = tokio::time::timeout(SNAPSHOT_WAKE, async {
-        loop {
-            if jpeg_rx.changed().await.is_err() {
-                return None;
-            }
-            if let Some(jpeg) = jpeg_rx.borrow().clone() {
-                return Some(jpeg);
-            }
-            eprintln!("snapshot: jpeg watch None");
+    let mut hot = false;
+    for _ in 0..8 {
+        app.sync_media().await;
+        if app.camera_on().await {
+            hot = true;
+            break;
         }
-    })
-    .await
-    .ok()
-    .flatten();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let jpeg = if hot {
+        let still_fut = app.device.still();
+        tokio::pin!(still_fut);
+        let mut best = None;
+        let mut still_pending = true;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    changed = jpeg_rx.changed() => {
+                        if changed.is_err() {
+                            return best;
+                        }
+                        if let Some(jpeg) = jpeg_rx.borrow().clone() {
+                            best = Some(jpeg);
+                            if !still_pending {
+                                return best;
+                            }
+                        }
+                    }
+                    result = &mut still_fut, if still_pending => {
+                        still_pending = false;
+                        match result {
+                            Ok(reply) if device_error(&reply).is_none() => {
+                                if best.is_some() {
+                                    return best;
+                                }
+                            }
+                            Ok(reply) => {
+                                if let Some(code) = device_error(&reply) {
+                                    eprintln!("snapshot: device {code}");
+                                }
+                                return None;
+                            }
+                            Err(error) => {
+                                eprintln!("snapshot: {error:#}");
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        eprintln!("snapshot: camera not on");
+        None
+    };
     app.snapshot_holds.fetch_sub(1, Ordering::AcqRel);
     app.sync_media().await;
-    match woke {
+    match jpeg {
         Some(jpeg) => {
             eprintln!(
                 "snapshot: jpeg {}B in {}ms",
