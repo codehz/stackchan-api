@@ -21,10 +21,16 @@ use crate::session::active_media;
 #[derive(Clone, PartialEq, Props)]
 pub struct LiveJpegProps {}
 
+fn blank_src() -> ImageSrc {
+    static BLANK: std::sync::LazyLock<ImageSrc> =
+        std::sync::LazyLock::new(|| ImageSrc::rgba(1, 1, [0u8; 4]));
+    BLANK.clone()
+}
+
 fn rgba_src(frame: Option<RgbaFrame>) -> ImageSrc {
     match frame {
         Some(frame) => ImageSrc::rgba(frame.width, frame.height, Arc::clone(&frame.pixels)),
-        None => ImageSrc::from(""),
+        None => blank_src(),
     }
 }
 
