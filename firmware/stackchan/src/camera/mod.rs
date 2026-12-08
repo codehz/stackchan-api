@@ -81,6 +81,7 @@ static LATEST: Mutex<RefCell<Option<LatestFrame>>> = Mutex::new(RefCell::new(Non
 static FRAME_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static WANTED: AtomicBool = AtomicBool::new(false);
 static CAPTURING: AtomicBool = AtomicBool::new(false);
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 pub fn wanted() -> bool {
     WANTED.load(Ordering::Acquire)
@@ -93,29 +94,29 @@ pub fn clear_latest() {
 /// Start or park JPEG capture. Do not cycle ALDO3: that NACKs GC0308.
 pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
     if on {
-        if WANTED.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let init = bsp::i2c::with_i2c(|i2c| {
-            let mut delay = esp_hal::delay::Delay::new();
-            gc0308::init(i2c, &mut delay)
-        })
-        .await;
-        match init {
-            Ok(Ok(())) => {
-                WANTED.store(true, Ordering::Release);
-                hud::set_camera_power(true);
-                Ok(())
-            }
-            Ok(Err(error)) => {
-                println!("camera: gc0308 init failed: {error:?}");
-                Err("camera")
-            }
-            Err(error) => {
-                println!("camera: i2c failed: {error:?}");
-                Err("camera")
+        if !INITIALIZED.load(Ordering::Acquire) {
+            let init = bsp::i2c::with_i2c(|i2c| {
+                let mut delay = esp_hal::delay::Delay::new();
+                gc0308::init(i2c, &mut delay)
+            })
+            .await;
+            match init {
+                Ok(Ok(())) => INITIALIZED.store(true, Ordering::Release),
+                Ok(Err(error)) => {
+                    println!("camera: gc0308 init failed: {error:?}");
+                    return Err("camera");
+                }
+                Err(error) => {
+                    println!("camera: i2c failed: {error:?}");
+                    return Err("camera");
+                }
             }
         }
+        // The sensor stays powered and free-runs while DMA capture is parked.
+        // Reapplying reset/default registers on resume only discards frames.
+        WANTED.store(true, Ordering::Release);
+        hud::set_camera_power(true);
+        Ok(())
     } else {
         WANTED.store(false, Ordering::Release);
         clear_latest();
@@ -128,6 +129,11 @@ pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
         hud::set_camera_power(false);
         Ok(())
     }
+}
+
+/// Record the sensor initialization performed during boot.
+pub fn mark_initialized(initialized: bool) {
+    INITIALIZED.store(initialized, Ordering::Release);
 }
 
 /// Latest encoded frame: sequence number and a shared JPEG.

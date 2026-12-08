@@ -13,6 +13,7 @@ use esp_hal::Blocking;
 use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
 use esp_println::println;
 
+use crate::camera;
 use crate::hud;
 use crate::motion;
 use crate::provision::store::CredentialError;
@@ -23,7 +24,7 @@ const LINE_MAX: usize = 96;
 #[embassy_executor::task]
 pub async fn cli_task(mut usb: UsbSerialJtag<'static, Blocking>, mut store: Option<Store>) -> ! {
     println!(
-        "serial: wifi show|set|clear, look <yaw> <pitch> [speed], spin <vel>, stop, home, pose, reboot"
+        "serial: wifi show|set|clear, camera sleep|test, look <yaw> <pitch> [speed], spin <vel>, stop, home, pose, reboot"
     );
 
     let mut line = [0u8; LINE_MAX];
@@ -72,6 +73,7 @@ async fn handle_line(bytes: &[u8], store: &mut Option<Store>) {
 
     match command {
         "wifi" => handle_wifi(args, store),
+        "camera" => handle_camera(args).await,
         "look" => handle_look(args).await,
         "spin" => handle_spin(args).await,
         "stop" => report_pose(motion::stop().await),
@@ -82,6 +84,37 @@ async fn handle_line(bytes: &[u8], store: &mut Option<Store>) {
             esp_hal::system::software_reset();
         }
         _ => println!("err: unknown command `{line}`"),
+    }
+}
+
+async fn handle_camera(args: &str) {
+    match args {
+        "sleep" => match camera::set_enabled(false).await {
+            Ok(()) => println!("camera: parked"),
+            Err(error) => println!("err: camera {error}"),
+        },
+        "test" => {
+            let _ = camera::set_enabled(false).await;
+            Timer::after(Duration::from_millis(1000)).await;
+            let started = embassy_time::Instant::now();
+            match camera::set_enabled(true).await {
+                Ok(()) => {
+                    let deadline = started + Duration::from_secs(3);
+                    while camera::latest().is_none() && embassy_time::Instant::now() < deadline {
+                        Timer::after(Duration::from_millis(1)).await;
+                    }
+                    match camera::latest() {
+                        Some(_) => println!(
+                            "camera: first frame after {} ms",
+                            started.elapsed().as_millis()
+                        ),
+                        None => println!("camera: first frame timeout after 3000 ms"),
+                    }
+                }
+                Err(error) => println!("err: camera {error}"),
+            }
+        }
+        _ => println!("err: usage: camera sleep|test"),
     }
 }
 
