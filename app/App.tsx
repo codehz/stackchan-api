@@ -52,7 +52,6 @@ function AngleSlider(props: {
   min: number;
   max: number;
   onChange: (value: number) => void;
-  onChangeEnd?: (value: number) => void;
 }) {
   return (
     <View class="gap-1">
@@ -71,9 +70,6 @@ function AngleSlider(props: {
         thumbClass="size-4 rounded-full border border-border bg-background"
         onChange={(event) =>
           props.onChange(typeof event.value === "number" ? event.value : event.value[0])
-        }
-        onChangeEnd={(event) =>
-          props.onChangeEnd?.(typeof event.value === "number" ? event.value : event.value[0])
         }
       />
     </View>
@@ -96,10 +92,6 @@ function App() {
 
   session.onHealth((h) => {
     status.set(formatHealth(h));
-    if (h?.pose) {
-      yaw.set(h.pose.yaw_deg);
-      pitch.set(h.pose.pitch_deg);
-    }
   });
 
   effect(() => {
@@ -137,9 +129,7 @@ function App() {
   async function lookNow() {
     error.set("");
     try {
-      const pose = await session.look(yaw(), pitch());
-      yaw.set(pose.yaw_deg);
-      pitch.set(pose.pitch_deg);
+      await session.look(yaw(), pitch());
     } catch (e) {
       fail(e);
     }
@@ -148,9 +138,7 @@ function App() {
   async function home() {
     error.set("");
     try {
-      const pose = await session.home();
-      yaw.set(pose.yaw_deg);
-      pitch.set(pose.pitch_deg);
+      await session.home();
     } catch (e) {
       fail(e);
     }
@@ -159,9 +147,7 @@ function App() {
   async function stop() {
     error.set("");
     try {
-      const pose = await session.stop();
-      yaw.set(pose.yaw_deg);
-      pitch.set(pose.pitch_deg);
+      await session.stop();
     } catch (e) {
       fail(e);
     }
@@ -263,7 +249,6 @@ function App() {
             min={-128}
             max={128}
             onChange={(value) => yaw.set(value)}
-            onChangeEnd={() => void lookNow()}
           />
           <AngleSlider
             label="Pitch"
@@ -271,7 +256,6 @@ function App() {
             min={5}
             max={85}
             onChange={(value) => pitch.set(value)}
-            onChangeEnd={() => void lookNow()}
           />
           <View class="flex-row flex-wrap gap-2">
             <Badge label="Look" onPress={() => void lookNow()} />

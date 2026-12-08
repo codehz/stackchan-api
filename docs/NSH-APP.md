@@ -239,7 +239,7 @@ nsh 进程是 **唯一** hop 对端，没有 WebRTC peer 计数。nshm 维护与
 
 - 连接状态：`link up/down`、设备 IP、RSSI、电量、姿态、`udp_rx` / drops
 - host 输入（默认 `stackchan.local`）+ 连接/断开
-- 俯仰滑条 5–85°；偏航滑条 −128–128°（**不是** 360° 圆周，见 `DESIGN.md` §17）
+- 俯仰滑条 5–85°；偏航滑条 −128–128°（**不是** 360° 圆周，见 `DESIGN.md` §17）。滑条是草稿，点 Look 才发 `look`；health 姿态只读显示，不写回滑条
 - 按住偏航连续转，松开 `stop`
 - `home`
 - RGB
