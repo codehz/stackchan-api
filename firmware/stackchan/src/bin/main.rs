@@ -57,6 +57,57 @@ async fn main(spawner: Spawner) -> ! {
         Ok(()) => println!("pmu: rails up, LCD reset released"),
         Err(error) => println!("pmu: init failed: {error:?}"),
     }
+
+    // STA/DHCP on their own task while the rest of bring-up runs here.
+    let mut store = match Store::open(board.flash) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            println!("nvs: unavailable ({error:?})");
+            None
+        }
+    };
+    println!();
+    println!(
+        "stackchan {} starting on ESP32-S3 (reset: {:?})",
+        env!("CARGO_PKG_VERSION"),
+        esp_hal::system::reset_reason()
+    );
+    let credentials: Option<Credentials> = match store.as_mut() {
+        Some(store) => match store.load() {
+            Ok(Some(credentials)) => {
+                println!(
+                    "wifi: ssid={} (stored)",
+                    core::str::from_utf8(credentials.ssid()).unwrap_or("<non-UTF-8>")
+                );
+                Some(credentials)
+            }
+            Ok(None) => {
+                println!("wifi: no credentials");
+                None
+            }
+            Err(error) => {
+                println!("wifi: nvs read error: {error:?}");
+                None
+            }
+        },
+        None => {
+            println!("wifi: no credential store");
+            None
+        }
+    };
+    match credentials {
+        Some(credentials) => {
+            spawner.spawn(wifi_task(spawner, credentials, board.wifi).unwrap());
+            // Cooperative executor: a timer wait actually runs the new
+            // task. `yield_now` did not — radio init stayed behind LCD.
+            Timer::after(Duration::from_millis(1)).await;
+        }
+        None => {
+            hud::set_wifi_off();
+            println!("wifi: idle until credentials are set");
+        }
+    }
+
     match bsp::enable_servo_power(&mut i2c, &mut delay) {
         Ok(()) => println!("py32: servo power enabled"),
         Err(error) => println!("py32: servo power failed: {error:?}"),
@@ -117,56 +168,8 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(motion::spin_watchdog_task().unwrap());
     camera::start(board.camera, board.cpu_ctrl, board.from_cpu_intr1);
 
-    let mut store = match Store::open(board.flash) {
-        Ok(store) => Some(store),
-        Err(error) => {
-            println!("nvs: unavailable ({error:?})");
-            None
-        }
-    };
-
-    println!();
-    println!(
-        "stackchan {} starting on ESP32-S3 (reset: {:?})",
-        env!("CARGO_PKG_VERSION"),
-        esp_hal::system::reset_reason()
-    );
-    let credentials: Option<Credentials> = match store.as_mut() {
-        Some(store) => match store.load() {
-            Ok(Some(credentials)) => {
-                println!(
-                    "wifi: ssid={} (stored)",
-                    core::str::from_utf8(credentials.ssid()).unwrap_or("<non-UTF-8>")
-                );
-                Some(credentials)
-            }
-            Ok(None) => {
-                println!("wifi: no credentials");
-                None
-            }
-            Err(error) => {
-                println!("wifi: nvs read error: {error:?}");
-                None
-            }
-        },
-        None => {
-            println!("wifi: no credential store");
-            None
-        }
-    };
-
     let usb = UsbSerialJtag::new(board.usb);
     spawner.spawn(cli_task(usb, store).unwrap());
-
-    match credentials {
-        Some(credentials) => {
-            spawner.spawn(wifi_task(spawner, credentials, board.wifi).unwrap());
-        }
-        None => {
-            hud::set_wifi_off();
-            println!("wifi: idle until credentials are set");
-        }
-    }
 
     spawner.spawn(hud::serial_status_task().unwrap());
     idle().await
