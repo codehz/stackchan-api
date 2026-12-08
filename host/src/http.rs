@@ -130,6 +130,44 @@ async fn index() -> Html<&'static str> {
     Html(VIEWER)
 }
 
+/// True when `jpeg` is a 640x480 frame (the firmware's still size), read from
+/// the SOF marker without decoding pixels.
+fn still_frame(jpeg: &[u8]) -> bool {
+    jpeg_size(jpeg) == Some((640, 480))
+}
+
+fn jpeg_size(jpeg: &[u8]) -> Option<(u16, u16)> {
+    let mut index = 2; // SOI
+    while index + 4 <= jpeg.len() {
+        if jpeg[index] != 0xFF {
+            index += 1;
+            continue;
+        }
+        let marker = jpeg[index + 1];
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            index += 2;
+            continue;
+        }
+        let len = u16::from_be_bytes([jpeg[index + 2], jpeg[index + 3]]) as usize;
+        if len < 2 || index + 2 + len > jpeg.len() {
+            return None;
+        }
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) {
+            if len < 7 {
+                return None;
+            }
+            let height = u16::from_be_bytes([jpeg[index + 5], jpeg[index + 6]]);
+            let width = u16::from_be_bytes([jpeg[index + 7], jpeg[index + 8]]);
+            return Some((width, height));
+        }
+        index += 2 + len;
+    }
+    None
+}
+
 async fn health(State(app): State<Arc<App>>) -> Response {
     let Some(mut body) = app.device.health() else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "device");
@@ -173,9 +211,11 @@ async fn snapshot(State(app): State<Arc<App>>) -> Response {
                             return best;
                         }
                         if let Some(jpeg) = jpeg_rx.borrow().clone() {
-                            best = Some(jpeg);
-                            if !still_pending {
-                                return best;
+                            if still_frame(&jpeg) {
+                                best = Some(jpeg);
+                                if !still_pending {
+                                    return best;
+                                }
                             }
                         }
                     }
@@ -183,13 +223,14 @@ async fn snapshot(State(app): State<Arc<App>>) -> Response {
                         still_pending = false;
                         match result {
                             Ok(reply) if device_error(&reply).is_none() => {
-                                // The still JPEG is published before the ack;
-                                // take the latest frame instead of an older live one.
+                                // The still JPEG is sent just after the ack, so
+                                // wait for a 640x480 frame; an older live QVGA
+                                // frame is never a snapshot.
                                 if let Some(jpeg) = jpeg_rx.borrow().clone() {
-                                    best = Some(jpeg);
-                                }
-                                if best.is_some() {
-                                    return best;
+                                    if still_frame(&jpeg) {
+                                        best = Some(jpeg);
+                                        return best;
+                                    }
                                 }
                             }
                             Ok(reply) => {
