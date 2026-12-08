@@ -1703,16 +1703,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde-json-core"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b81787e655bd59cecadc91f7b6b8651330b2be6c33246039a65e5cd6f4e0828"
-dependencies = [
- "ryu",
- "serde",
-]
-
-[[package]]
 name = "serde_core"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1838,12 +1828,9 @@ dependencies = [
  "esp-radio",
  "esp-rtos",
  "esp-storage",
- "heapless 0.9.4",
  "jpeg-encoder",
  "mipidsi",
  "nb 1.1.0",
- "serde",
- "serde-json-core",
  "stackchan-proto",
  "static_cell",
 ]
@@ -1851,9 +1838,6 @@ dependencies = [
 [[package]]
 name = "stackchan-proto"
 version = "0.1.0"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "static_cell"

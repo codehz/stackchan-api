@@ -1,6 +1,9 @@
 //! UDP control + media hop (`stackchan-proto`).
 //!
-//! One socket on 3232 carries `SCN1` control JSON (kind 4) and JPEG/PCM.
+//! One socket on 3232 carries `SCN1` binary control (kind 4) and JPEG/PCM.
+//! Control bodies are one protocol version only (`CONTROL_VERSION`); a Hello
+//! from another version is answered with a single 17-byte version-mismatch
+//! datagram and changes nothing — no deep-idle exit, no session replace.
 //! The session is the source address of the last `hello`; a `hello` from
 //! another peer replaces it (`stop` + PTT off + media off, not deep idle).
 //! Ten seconds without control from the session ends it and returns to deep
@@ -19,7 +22,9 @@ use embassy_sync::pubsub::WaitResult;
 use embassy_time::{Duration, Instant, Ticker, Timer};
 use esp_println::println;
 use stackchan_proto::{
-    self as proto, CONTROL_MAX_JSON, CmdKind, MEDIA_PORT, MediaKind, Request, UDP_MAX_PACKET,
+    self as proto, CONTROL_MAX_PAYLOAD, CONTROL_VERSION, MEDIA_PORT, MediaKind, UDP_HEADER_LEN,
+    UDP_MAX_PACKET,
+    control::{self, Command, ControlMessage, ErrorCode, Reply},
 };
 use static_cell::StaticCell;
 
@@ -30,7 +35,7 @@ use crate::motion;
 use crate::power;
 
 use dispatch::dispatch;
-use reply::{Frame, health_event, health_reply};
+use reply::health_snapshot;
 
 const SESSION_IDLE: Duration = Duration::from_secs(10);
 
@@ -70,14 +75,17 @@ async fn link_task(stack: Stack<'static>) {
 
     loop {
         power::enter_deep_idle().await;
-        let (src, hello_id) = await_hello(&udp, udp_buf).await;
+        let (src, hello_id) = await_hello(&udp, udp_buf, datagram).await;
 
         power::leave_deep_idle().await;
         hud::set_link(true);
         let mut session = Some(src);
         let mut ptt = false;
         let mut last_id: Option<u32> = Some(hello_id);
-        let mut last_reply = health_reply(hello_id);
+        let mut last_reply = ControlMessage::Reply {
+            id: hello_id,
+            reply: Reply::Health(health_snapshot()),
+        };
         let mut last_ctrl = Instant::now();
         println!("link: session {src}");
         if !send_control(&udp, src, &last_reply, datagram).await {
@@ -105,8 +113,14 @@ async fn link_task(stack: Stack<'static>) {
 }
 
 /// Wait for a `hello` control datagram from any source. Anything else is
-/// dropped without a reply (no amplification while idle).
-async fn await_hello(udp: &UdpSocket<'_>, udp_buf: &mut [u8; UDP_MAX_PACKET]) -> (IpEndpoint, u32) {
+/// dropped without a reply (no amplification while idle), except a Hello from a
+/// version this firmware does not speak: that one gets the fixed mismatch
+/// answer and nothing else happens.
+async fn await_hello(
+    udp: &UdpSocket<'_>,
+    udp_buf: &mut [u8; UDP_MAX_PACKET],
+    datagram: &mut [u8; UDP_MAX_PACKET],
+) -> (IpEndpoint, u32) {
     loop {
         let Ok((len, meta)) = udp.recv_from(udp_buf).await else {
             continue;
@@ -115,19 +129,33 @@ async fn await_hello(udp: &UdpSocket<'_>, udp_buf: &mut [u8; UDP_MAX_PACKET]) ->
         if src.port == 0 {
             continue;
         }
-        let Some((header, payload)) = proto::MediaHeader::parse(&udp_buf[..len]) else {
+        let Ok(message) = control_message(&udp_buf[..len]) else {
             continue;
         };
-        if header.kind != MediaKind::Control {
-            continue;
-        }
-        let Ok((request, _)) = serde_json_core::from_slice::<Request>(payload) else {
-            continue;
-        };
-        if request.cmd == CmdKind::Hello {
-            return (src, request.id);
+        match message {
+            ControlMessage::IncompatibleHello { id, received } => {
+                println!("link: hello version {received} rejected");
+                let reply = ControlMessage::VersionMismatch {
+                    id,
+                    supported: CONTROL_VERSION,
+                };
+                let _ = send_control(udp, src, &reply, datagram).await;
+            }
+            ControlMessage::Request {
+                id,
+                command: Command::Hello,
+            } => return (src, id),
+            _ => {}
         }
     }
+}
+
+/// Decode a control datagram; media and malformed packets are not control.
+fn control_message(packet: &[u8]) -> Result<ControlMessage, ()> {
+    if packet.get(4) != Some(&(MediaKind::Control as u8)) {
+        return Err(());
+    }
+    control::parse_packet(packet).ok_or(())
 }
 
 async fn drop_session() {
@@ -143,7 +171,7 @@ async fn drive_session(
     session: &mut Option<IpEndpoint>,
     ptt: &mut bool,
     last_id: &mut Option<u32>,
-    last_reply: &mut Frame,
+    last_reply: &mut ControlMessage,
     last_ctrl: &mut Instant,
     datagram: &mut [u8; UDP_MAX_PACKET],
     udp_buf: &mut [u8; UDP_MAX_PACKET],
@@ -171,27 +199,27 @@ async fn drive_session(
         {
             Either4::First(Ok((len, meta))) => {
                 let src = meta.endpoint;
-                let Some((header, payload)) = proto::MediaHeader::parse(&udp_buf[..len]) else {
+                if src.port == 0 {
                     continue;
-                };
-                match header.kind {
-                    MediaKind::Control => {
-                        let Ok((request, _)) = serde_json_core::from_slice::<Request>(payload)
-                        else {
-                            continue;
-                        };
+                }
+                let packet = &udp_buf[..len];
+                // Route by kind before any version policy: a foreign control
+                // version must still reach the handshake classifier.
+                if packet.get(4) == Some(&(MediaKind::Control as u8)) {
+                    if let Some(message) = control::parse_packet(packet) {
                         handle_control(
                             udp, session, ptt, last_id, last_reply, last_ctrl, datagram, src,
-                            request,
+                            message,
                         )
                         .await;
                     }
-                    MediaKind::PcmDown => {
-                        if *ptt && *session == Some(src) {
-                            audio::send_downlink(payload);
-                        }
-                    }
-                    MediaKind::Jpeg | MediaKind::PcmUp => {}
+                    continue;
+                }
+                let Some((header, payload)) = proto::MediaHeader::parse(packet) else {
+                    continue;
+                };
+                if header.kind == MediaKind::PcmDown && *ptt && *session == Some(src) {
+                    audio::send_downlink(payload);
                 }
             }
             Either4::First(Err(_)) => {}
@@ -213,7 +241,8 @@ async fn drive_session(
                 if let Some(dest) = *session {
                     // A missed health tick is harmless: the host keeps its own
                     // staleness timer and the session stays up.
-                    let _ = send_control(udp, dest, &health_event(), datagram).await;
+                    let event = ControlMessage::HealthEvent(health_snapshot());
+                    let _ = send_control(udp, dest, &event, datagram).await;
                 }
             }
             Either4::Fourth(Either::Second(())) => return "idle",
@@ -229,13 +258,43 @@ async fn handle_control(
     session: &mut Option<IpEndpoint>,
     ptt: &mut bool,
     last_id: &mut Option<u32>,
-    last_reply: &mut Frame,
+    last_reply: &mut ControlMessage,
     last_ctrl: &mut Instant,
     datagram: &mut [u8; UDP_MAX_PACKET],
     src: IpEndpoint,
-    request: Request,
+    message: ControlMessage,
 ) {
-    if request.cmd == CmdKind::Hello {
+    let (id, command) = match message {
+        ControlMessage::Request { id, command } => (id, command),
+        ControlMessage::IncompatibleHello { id, received } => {
+            // Answered even mid-session: a version this firmware does not speak
+            // must not wake, replace or interrupt the running one.
+            println!("link: control version {received} rejected");
+            let reply = ControlMessage::VersionMismatch {
+                id,
+                supported: CONTROL_VERSION,
+            };
+            let _ = send_control(udp, src, &reply, datagram).await;
+            return;
+        }
+        ControlMessage::MissingArgs { id } => {
+            // Known request tag with short arguments: the legacy `cmd` error,
+            // answered only to the session, with no dispatch, no dedupe entry
+            // and no session renewal.
+            if *session == Some(src) {
+                let reply = ControlMessage::Reply {
+                    id,
+                    reply: Reply::Error(ErrorCode::Cmd),
+                };
+                let _ = send_control(udp, src, &reply, datagram).await;
+            }
+            return;
+        }
+        // Replies, events and mismatch answers never command the device.
+        _ => return,
+    };
+
+    if command == Command::Hello {
         if *session != Some(src) {
             if session.is_some() {
                 println!("link: peer replaced");
@@ -256,12 +315,14 @@ async fn handle_control(
 
     *last_ctrl = Instant::now();
 
-    if request.cmd != CmdKind::Hello && *last_id == Some(request.id) {
+    if command != Command::Hello && *last_id == Some(id) {
         // Host retry while the original command is still in flight: resend the
-        // cached body instead of running the hardware work twice.
+        // cached reply instead of running the hardware work twice.
     } else {
-        let id = request.id;
-        *last_reply = dispatch(request, ptt).await;
+        *last_reply = ControlMessage::Reply {
+            id,
+            reply: dispatch(command, ptt).await,
+        };
         *last_id = Some(id);
     }
     let _ = send_control(udp, src, last_reply, datagram).await;
@@ -270,10 +331,10 @@ async fn handle_control(
 async fn send_control(
     udp: &UdpSocket<'_>,
     dest: IpEndpoint,
-    body: &Frame,
+    message: &ControlMessage,
     datagram: &mut [u8; UDP_MAX_PACKET],
 ) -> bool {
-    let Some(len) = proto::write_control(body.as_bytes(), datagram) else {
+    let Some(len) = control::write_packet(message, datagram) else {
         return false;
     };
     udp.send_to(&datagram[..len], dest).await.is_ok()
@@ -303,4 +364,4 @@ fn try_send_udp(udp: &UdpSocket<'_>, buf: &[u8], dest: IpEndpoint) -> bool {
     matches!(udp.poll_send_to(buf, dest, &mut cx), Poll::Ready(Ok(())))
 }
 
-const _: () = assert!(CONTROL_MAX_JSON <= UDP_MAX_PACKET - proto::UDP_HEADER_LEN);
+const _: () = assert!(CONTROL_MAX_PAYLOAD <= UDP_MAX_PACKET - UDP_HEADER_LEN);

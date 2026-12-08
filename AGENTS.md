@@ -20,12 +20,12 @@ Host must stay on the host toolchain. Firmware `rust-toolchain.toml` lives only 
 Browser / CLI  --HTTP :8080 + WebRTC VP8/Opus-->  host/  --UDP :3232-->  firmware
 ```
 
-- Relay **dials** the device (`stackchan.local` by default). Device listens one UDP socket on 3232: `SCN1` control JSON (kind 4) and media. One session = the source address of the last `hello`; a new `hello` kicks the old one (`stop` + PTT off, not deep idle).
+- Relay **dials** the device (`stackchan.local` by default). Device listens one UDP socket on 3232: `SCN1` binary control (kind 4) and media. One session = the source address of the last `hello`; a new `hello` kicks the old one (`stop` + PTT off, not deep idle).
 - Media is drop-not-queue: JPEG fragments and 20 ms PCM datagrams. Incomplete JPEG is discarded (new `seq` or 100 ms timeout). UDP send that cannot complete immediately drops the frame.
 - Host encodes **once** (JPEG→VP8 via oxideav-vp8, PCM↔Opus via opus-pure) and fans RTP to many `PeerConnection`s. ICE is host-only, one SDP, no STUN/TURN.
 - No auth, no TLS. Threat model = trusted LAN.
 
-**Control path:** `host/src/http.rs` `/v1/*` → `Device::command` (oneshot, 3 s) → UDP `SCN1` kind 4 JSON (retried every 400 ms) → `firmware/stackchan/src/link/dispatch.rs` → `motion` / RGB / PTT / health.
+**Control path:** `host/src/http.rs` `/v1/*` → `Device::command(Command)` (oneshot, 3 s) → UDP `SCN1` kind 4 binary body, protocol version `CONTROL_VERSION` (same bytes retried every 400 ms) → `firmware/stackchan/src/link/dispatch.rs` → `motion` / RGB / PTT / health.
 
 **Media path:** core-1 camera publishes latest JPEG (`camera::latest` / `wait_for_frame`); `link` fragments to UDP. Mic PCM is pub/sub; PTT gates speaker downlink and mutes uplink.
 
@@ -48,7 +48,7 @@ Browser / CLI  --HTTP :8080 + WebRTC VP8/Opus-->  host/  --UDP :3232-->  firmwar
 | `firmware/stackchan/src/motion/` | SCS0009 yaw/pitch, clamp, PWM spin, bus recover |
 | `firmware/stackchan/src/camera/` | GC0308, SRAM bounce DMA, RGB565→JPEG slot |
 | `firmware/stackchan/src/audio/` | ES7210 + AW88298, 16 kHz PCM, PTT |
-| `firmware/stackchan/src/link/` | UDP `SCN1` control JSON + media, command dispatch |
+| `firmware/stackchan/src/link/` | UDP `SCN1` binary control + media, command dispatch |
 | `firmware/stackchan/src/net/` | STA, DHCP, mDNS `stackchan.local` / `_stackchan._udp` |
 | `firmware/stackchan/src/provision/` | USB-serial CLI, private NVS Wi-Fi record |
 | `firmware/stackchan/src/hud/` | Shared `Status`; LCD + 1 Hz serial line |
@@ -56,7 +56,8 @@ Browser / CLI  --HTTP :8080 + WebRTC VP8/Opus-->  host/  --UDP :3232-->  firmwar
 | `host/src/http.rs` | axum `/v1`, viewer HTML |
 | `host/src/rtc.rs` | Shared VP8/Opus tracks, per-browser PC |
 | `host/src/encode.rs` | JPEG→I420→VP8, PCM↔Opus |
-| `crates/stackchan-proto/src/lib.rs` | Ports, `Request`/`CmdKind`, UDP header, `JpegAssembler` |
+| `crates/stackchan-proto/src/lib.rs` | Ports, `CONTROL_VERSION`, UDP header, `JpegAssembler` |
+| `crates/stackchan-proto/src/control.rs` | Binary control bodies: `Command`/`Reply`/`Health`, `parse_packet`/`write_packet` |
 
 ## Development Commands
 
@@ -104,12 +105,12 @@ Firmware formatting uses the `esp` toolchain from its `rust-toolchain.toml`; `RU
 
 ## Code Conventions & Common Patterns
 
-Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. JSON is `snake_case`; `CmdKind` is `rename_all = "lowercase"`. Module-level `//!` comments state wiring, units, and invariants — keep them accurate.
+Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. The hop is binary (no serde); HTTP JSON is `snake_case`. Module-level `//!` comments state wiring, units, and invariants — keep them accurate.
 
 **Errors**
 
-- Host: `anyhow::Result` + `.context(...)`. HTTP maps link failure to `503 {"error":"device"}` and device `ok:false` to `500 {"error": <code>}`. Never leak `anyhow` strings.
-- Firmware link: hand-built JSON `{id,ok,error}` with short codes (`cmd`, `servo`, `rgb`, …). Missing required fields are `"cmd"`, not defaults.
+- Host: `anyhow::Result` + `.context(...)`. HTTP maps link failure to `503 {"error":"device"}` and `Reply::Error(ErrorCode)` to `500 {"error": <code>}`. Never leak `anyhow` strings.
+- Firmware link: `Reply::Error(ErrorCode)` with short codes (`cmd`, `servo`, `rgb`, …); a known request with short arguments is `0x83 cmd`, never a command with defaults.
 - Typed enums at domain edges (`MotionError`, `CodecError`). Hardware recovery is explicit (`recover_bus`, PY32 VM EN readback); no silent success.
 
 **Async / state**
@@ -122,11 +123,11 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. JSON is `snake_case`; `CmdK
 
 **Adding a device command** — all three crates:
 
-1. `CmdKind` + `#[serde(default)]` fields on `Request` in `crates/stackchan-proto`.
-2. `Device::<name>` in `host/src/device.rs` that fills `Request` and calls `command`.
+1. New tag + `Command` variant (and `Reply` if the answer is new) in `crates/stackchan-proto/src/control.rs`, with encode/decode and byte-vector tests. Any incompatible change bumps `CONTROL_VERSION` — never reuse a version, never keep two parsers.
+2. `Device::<name>` in `host/src/device.rs` that builds the `Command` and calls `command`.
 3. axum route + body struct in `host/src/http.rs`; reuse `forward_pose` / `map_ok` / `json_error`.
-4. `dispatch` arm in `firmware/stackchan/src/link/dispatch.rs` (`let ... else { return fail(...) }`).
-5. If user-visible, update `docs/DESIGN.md`.
+4. `dispatch` arm in `firmware/stackchan/src/link/dispatch.rs` (fields are already present; no defaults).
+5. If user-visible, update `docs/DESIGN.md` (§6).
 
 **Adding HTTP only:** route in `router()`, `#[derive(Deserialize)]` body, `State<Arc<App>>`. `spin` must stamp `last_spin`; `stop`/`home` clear it.
 
@@ -145,7 +146,7 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. JSON is `snake_case`; `CmdK
 |---|---|
 | `docs/DESIGN.md` | Topology, hop, HTTP, motion, failure table |
 | `DEBUG.md` | espup, udev, flash, `RUSTUP_TOOLCHAIN` pitfalls |
-| `crates/stackchan-proto/src/lib.rs` | Ports 3232, `CONTROL_MAX_JSON=1024`, `UDP_MAX_PAYLOAD=1200`, `PCM_BYTES=640`, `MAGIC=SCN1` |
+| `crates/stackchan-proto/src/lib.rs` | Ports 3232, `CONTROL_VERSION=1`, `CONTROL_MAX_PAYLOAD=65`, `UDP_MAX_PAYLOAD=1200`, `PCM_BYTES=640`, `MAGIC=SCN1` |
 | `host/src/main.rs` | clap: `serve`, `health`, `look`, `spin`, `stop`, `home`, `rgb`, `snapshot` |
 | `host/src/http.rs` | `/`, `/v1/health`, `/v1/camera/snapshot`, `/v1/motion/*`, `/v1/rgb`, `/v1/audio/ptt`, `/v1/webrtc/offer` |
 | `host/src/viewer.html` | Embedded at compile time (`include_str!`) |
@@ -163,7 +164,7 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. JSON is `snake_case`; `CmdK
 
 ## Testing & QA
 
-Only automated tests: 9 unit tests in `crates/stackchan-proto/src/lib.rs` (JSON parse, header endianness, JPEG fragments, `JpegAssembler` drop-on-gap/timeout). No `tests/` dirs, mocks, snapshots, or coverage gate. Host and firmware have no test modules.
+Only automated tests: `crates/stackchan-proto` unit tests (control byte vectors, version/handshake rejection, header endianness, JPEG fragments, `JpegAssembler` drop-on-gap/timeout) plus `host/src/device.rs` loopback tests (handshake, retry bytes, reply-type check, health JSON). No `tests/` dirs, mocks, snapshots, or coverage gate. Firmware has no test modules.
 
 ```bash
 cargo test --manifest-path crates/stackchan-proto/Cargo.toml --features std

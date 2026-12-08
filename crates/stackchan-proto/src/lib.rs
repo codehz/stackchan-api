@@ -1,7 +1,9 @@
-//! Device-hop framing: `SCN1` UDP datagrams carry control JSON (kind 4) and media.
+//! Device-hop framing: `SCN1` UDP datagrams carry binary control (kind 4) and media.
 //!
-//! One socket on [`CONTROL_PORT`] serves both. Control datagrams are single-fragment
-//! JSON bodies bounded by [`CONTROL_MAX_JSON`]; nobody length-prefixes them.
+//! One socket on [`CONTROL_PORT`] serves both. Control datagrams are single
+//! fragments of one protocol version ([`CONTROL_VERSION`]) bounded by
+//! [`CONTROL_MAX_PAYLOAD`]; nobody length-prefixes them. See [`control`] for the
+//! body encoding.
 //!
 //! `no_std` by default. Enable `std` for the JPEG reassembler used by the relay.
 
@@ -13,11 +15,15 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-use serde::{Deserialize, Serialize};
+pub mod control;
 
 pub const CONTROL_PORT: u16 = 3232;
 pub const MEDIA_PORT: u16 = 3232;
-pub const CONTROL_MAX_JSON: usize = 1024;
+/// The only control protocol version either side speaks. Bump on any
+/// incompatible change; never negotiate, never parse a second version.
+pub const CONTROL_VERSION: u8 = 1;
+/// Largest control body (tag + id + fields): a fully populated health reply.
+pub const CONTROL_MAX_PAYLOAD: usize = 65;
 pub const UDP_HEADER_LEN: usize = 12;
 pub const UDP_MAX_PAYLOAD: usize = 1200;
 pub const UDP_MAX_PACKET: usize = UDP_HEADER_LEN + UDP_MAX_PAYLOAD;
@@ -63,7 +69,11 @@ impl MediaHeader {
         }
         out[..4].copy_from_slice(&MAGIC);
         out[4] = self.kind as u8;
-        out[5] = 0;
+        out[5] = if self.kind == MediaKind::Control {
+            CONTROL_VERSION
+        } else {
+            0
+        };
         out[6..8].copy_from_slice(&self.seq.to_le_bytes());
         out[8..10].copy_from_slice(&self.frag_idx.to_le_bytes());
         out[10..12].copy_from_slice(&self.frag_cnt.to_le_bytes());
@@ -71,49 +81,86 @@ impl MediaHeader {
     }
 
     pub fn parse(packet: &[u8]) -> Option<(Self, &[u8])> {
-        if packet.len() < UDP_HEADER_LEN {
-            return None;
-        }
-        if packet[..4] != MAGIC || packet[5] != 0 {
-            return None;
-        }
-        let kind = MediaKind::from_u8(packet[4])?;
-        let seq = u16::from_le_bytes([packet[6], packet[7]]);
-        let frag_idx = u16::from_le_bytes([packet[8], packet[9]]);
-        let frag_cnt = u16::from_le_bytes([packet[10], packet[11]]);
-        if frag_cnt == 0 || frag_idx >= frag_cnt {
-            return None;
-        }
-        let payload = &packet[UDP_HEADER_LEN..];
-        if payload.len() > UDP_MAX_PAYLOAD {
-            return None;
-        }
-        match kind {
-            MediaKind::PcmUp | MediaKind::PcmDown => {
-                if frag_idx != 0 || frag_cnt != 1 || payload.len() != PCM_BYTES {
-                    return None;
-                }
-            }
+        let (raw, payload) = parse_framing(packet)?;
+        match raw.kind {
             MediaKind::Control => {
-                if frag_idx != 0 || frag_cnt != 1 || payload.is_empty() {
-                    return None;
-                }
-                if payload.len() > CONTROL_MAX_JSON {
+                if raw.version != CONTROL_VERSION {
                     return None;
                 }
             }
-            MediaKind::Jpeg => {}
+            _ => {
+                if raw.version != 0 {
+                    return None;
+                }
+            }
         }
         Some((
             Self {
-                kind,
-                seq,
-                frag_idx,
-                frag_cnt,
+                kind: raw.kind,
+                seq: raw.seq,
+                frag_idx: raw.frag_idx,
+                frag_cnt: raw.frag_cnt,
             },
             payload,
         ))
     }
+}
+
+/// `SCN1` framing before any version policy: the control entry point needs to
+/// classify a handshake from a version it does not speak, which
+/// [`MediaHeader::parse`] must not.
+pub(crate) struct RawHeader {
+    pub kind: MediaKind,
+    pub version: u8,
+    pub seq: u16,
+    pub frag_idx: u16,
+    pub frag_cnt: u16,
+}
+
+pub(crate) fn parse_framing(packet: &[u8]) -> Option<(RawHeader, &[u8])> {
+    if packet.len() < UDP_HEADER_LEN {
+        return None;
+    }
+    if packet[..4] != MAGIC {
+        return None;
+    }
+    let kind = MediaKind::from_u8(packet[4])?;
+    let seq = u16::from_le_bytes([packet[6], packet[7]]);
+    let frag_idx = u16::from_le_bytes([packet[8], packet[9]]);
+    let frag_cnt = u16::from_le_bytes([packet[10], packet[11]]);
+    if frag_cnt == 0 || frag_idx >= frag_cnt {
+        return None;
+    }
+    let payload = &packet[UDP_HEADER_LEN..];
+    if payload.len() > UDP_MAX_PAYLOAD {
+        return None;
+    }
+    match kind {
+        MediaKind::PcmUp | MediaKind::PcmDown => {
+            if frag_idx != 0 || frag_cnt != 1 || payload.len() != PCM_BYTES {
+                return None;
+            }
+        }
+        MediaKind::Control => {
+            if seq != 0 || frag_idx != 0 || frag_cnt != 1 || payload.is_empty() {
+                return None;
+            }
+            if payload.len() > CONTROL_MAX_PAYLOAD {
+                return None;
+            }
+        }
+        MediaKind::Jpeg => {}
+    }
+    Some((
+        RawHeader {
+            kind,
+            version: packet[5],
+            seq,
+            frag_idx,
+            frag_cnt,
+        },
+        payload,
+    ))
 }
 
 pub fn jpeg_frag_count(len: usize) -> u16 {
@@ -168,88 +215,6 @@ pub fn write_pcm(
     .write(out)?;
     out[UDP_HEADER_LEN..UDP_HEADER_LEN + PCM_BYTES].copy_from_slice(pcm);
     Some(UDP_HEADER_LEN + PCM_BYTES)
-}
-
-/// Pack one control JSON body as a single `SCN1` datagram. Returns its length.
-pub fn write_control(json: &[u8], out: &mut [u8]) -> Option<usize> {
-    if json.is_empty() || json.len() > CONTROL_MAX_JSON {
-        return None;
-    }
-    if out.len() < UDP_HEADER_LEN + json.len() {
-        return None;
-    }
-    MediaHeader {
-        kind: MediaKind::Control,
-        seq: 0,
-        frag_idx: 0,
-        frag_cnt: 1,
-    }
-    .write(out)?;
-    out[UDP_HEADER_LEN..UDP_HEADER_LEN + json.len()].copy_from_slice(json);
-    Some(UDP_HEADER_LEN + json.len())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CmdKind {
-    Hello,
-    Health,
-    Look,
-    Spin,
-    Stop,
-    Home,
-    Rgb,
-    Ptt,
-    Media,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct Request {
-    pub id: u32,
-    pub cmd: CmdKind,
-    #[serde(default)]
-    pub yaw_deg: Option<f32>,
-    #[serde(default)]
-    pub pitch_deg: Option<f32>,
-    #[serde(default)]
-    pub speed: Option<u16>,
-    #[serde(default)]
-    pub yaw_vel: Option<i16>,
-    #[serde(default)]
-    pub r: Option<u8>,
-    #[serde(default)]
-    pub g: Option<u8>,
-    #[serde(default)]
-    pub b: Option<u8>,
-    #[serde(default)]
-    pub on: Option<bool>,
-    #[serde(default)]
-    pub camera: Option<bool>,
-    #[serde(default)]
-    pub audio: Option<bool>,
-}
-
-impl Request {
-    pub fn new(cmd: CmdKind) -> Self {
-        Self {
-            id: 0,
-            cmd,
-            yaw_deg: None,
-            pitch_deg: None,
-            speed: None,
-            yaw_vel: None,
-            r: None,
-            g: None,
-            b: None,
-            on: None,
-            camera: None,
-            audio: None,
-        }
-    }
-
-    pub fn look_speed(&self) -> u16 {
-        self.speed.unwrap_or(DEFAULT_LOOK_SPEED)
-    }
 }
 
 #[cfg(feature = "std")]
@@ -339,79 +304,487 @@ pub use assemble::JpegAssembler;
 
 #[cfg(test)]
 mod tests {
+    use super::control::{self, Command, ControlMessage, ErrorCode, Health, Pose, Reply, Ssid};
     use super::*;
     use alloc::{vec, vec::Vec};
-    fn roundtrip_request(json: &str) -> Request {
-        serde_json::from_str(json).expect("serde_json")
-    }
 
-    #[test]
-    fn parses_look_default_speed() {
-        let request = roundtrip_request(r#"{"id":1,"cmd":"look","yaw_deg":10.5,"pitch_deg":45.0}"#);
-        assert_eq!(request.id, 1);
-        assert_eq!(request.cmd, CmdKind::Look);
-        assert_eq!(request.yaw_deg, Some(10.5));
-        assert_eq!(request.look_speed(), 500);
-    }
-
-    #[test]
-    fn json_core_parses_hello() {
-        let raw = br#"{"id":7,"cmd":"hello"}"#;
-        let (request, consumed) = serde_json_core::from_slice::<Request>(raw).unwrap();
-        assert_eq!(consumed, raw.len());
-        assert_eq!(request.cmd, CmdKind::Hello);
-        assert_eq!(request.id, 7);
-    }
-
-    #[test]
-    fn control_roundtrip() {
-        let json = br#"{"id":5,"cmd":"look","yaw_deg":1.0,"pitch_deg":45.0}"#;
+    fn encode(message: &ControlMessage) -> Vec<u8> {
         let mut packet = [0u8; UDP_MAX_PACKET];
-        let len = write_control(json, &mut packet).unwrap();
-        assert_eq!(packet[4], 4);
-        let (header, payload) = MediaHeader::parse(&packet[..len]).unwrap();
-        assert_eq!(header.kind, MediaKind::Control);
-        assert_eq!(header.frag_idx, 0);
-        assert_eq!(header.frag_cnt, 1);
-        assert_eq!(payload, json);
+        let len = control::write_packet(message, &mut packet).expect("encode");
+        packet[..len].to_vec()
+    }
+
+    fn decode(packet: &[u8]) -> Option<ControlMessage> {
+        control::parse_packet(packet)
+    }
+
+    fn message(packet: &[u8]) -> ControlMessage {
+        decode(packet).expect("decode")
+    }
+
+    fn body(packet: &[u8]) -> &[u8] {
+        &packet[UDP_HEADER_LEN..]
+    }
+
+    fn request(id: u32, command: Command) -> ControlMessage {
+        ControlMessage::Request { id, command }
+    }
+
+    fn reply(id: u32, reply: Reply) -> ControlMessage {
+        ControlMessage::Reply { id, reply }
+    }
+
+    fn sparse_health() -> Health {
+        Health {
+            uptime_ms: 0x0102_0304_0506_0708,
+            ssid: None,
+            ipv4: None,
+            rssi: None,
+            battery_mv: None,
+            pose: None,
+            camera_ok: false,
+            uplink: false,
+            ptt: false,
+            camera_power: false,
+            audio_power: false,
+            screen_on: false,
+            servos: false,
+        }
+    }
+
+    fn full_health() -> Health {
+        Health {
+            uptime_ms: 123_456,
+            ssid: Some(Ssid::new(&[b'n'; 32]).unwrap()),
+            ipv4: Some([192, 168, 1, 42]),
+            rssi: Some(-53),
+            battery_mv: Some(4012),
+            pose: Some(Pose {
+                yaw_deg: -12.5,
+                pitch_deg: 45.0,
+                spinning: true,
+            }),
+            camera_ok: true,
+            uplink: true,
+            ptt: false,
+            camera_power: true,
+            audio_power: true,
+            screen_on: true,
+            servos: true,
+        }
     }
 
     #[test]
-    fn control_rejects_bad_framing() {
-        let mut packet = [0u8; UDP_MAX_PACKET];
-        let len = write_control(b"{}", &mut packet).unwrap();
-        packet[8..10].copy_from_slice(&1u16.to_le_bytes());
-        packet[10..12].copy_from_slice(&2u16.to_le_bytes());
-        assert!(MediaHeader::parse(&packet[..len]).is_none());
+    fn hello_packet_golden() {
+        let packet = encode(&request(1, Command::Hello));
+        assert_eq!(
+            packet,
+            vec![
+                0x53, 0x43, 0x4e, 0x31, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x01,
+                0x00, 0x00, 0x00
+            ]
+        );
+        assert_eq!(packet.len(), UDP_HEADER_LEN + 5);
+        assert_eq!(message(&packet), request(1, Command::Hello));
+    }
 
-        // Empty payload.
-        let mut empty = [0u8; UDP_HEADER_LEN];
+    #[test]
+    fn units_roundtrip_byte_exact() {
+        let look = encode(&request(
+            0x1122_3344,
+            Command::Look {
+                yaw_deg: -12.5,
+                pitch_deg: 45.25,
+                speed: 0x01F4,
+            },
+        ));
+        let mut expected = vec![0x03, 0x44, 0x33, 0x22, 0x11];
+        expected.extend_from_slice(&(-12.5f32).to_le_bytes());
+        expected.extend_from_slice(&45.25f32.to_le_bytes());
+        expected.extend_from_slice(&0x01F4u16.to_le_bytes());
+        assert_eq!(body(&look), expected.as_slice());
+        assert_eq!(look.len(), 27);
+        assert_eq!(
+            message(&look),
+            request(
+                0x1122_3344,
+                Command::Look {
+                    yaw_deg: -12.5,
+                    pitch_deg: 45.25,
+                    speed: 500,
+                }
+            )
+        );
+
+        let spin = encode(&request(7, Command::Spin { yaw_vel: -300 }));
+        assert_eq!(body(&spin), [0x04, 7, 0, 0, 0, 0xD4, 0xFE]);
+        assert_eq!(message(&spin), request(7, Command::Spin { yaw_vel: -300 }));
+
+        assert_eq!(
+            message(&encode(&request(9, Command::Health))),
+            request(9, Command::Health)
+        );
+        assert_eq!(
+            message(&encode(&request(9, Command::Stop))),
+            request(9, Command::Stop)
+        );
+        assert_eq!(
+            message(&encode(&request(9, Command::Home))),
+            request(9, Command::Home)
+        );
+        assert_eq!(
+            message(&encode(&request(3, Command::Rgb { r: 1, g: 2, b: 3 }))),
+            request(3, Command::Rgb { r: 1, g: 2, b: 3 })
+        );
+        assert_eq!(
+            message(&encode(&request(3, Command::Ptt { on: true }))),
+            request(3, Command::Ptt { on: true })
+        );
+        assert_eq!(
+            body(&encode(&request(3, Command::Ptt { on: false }))),
+            [0x08, 3, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn media_flags_bitmap() {
+        for (camera, audio, flags) in [
+            (false, false, 0x00u8),
+            (true, false, 0x01),
+            (false, true, 0x02),
+            (true, true, 0x03),
+        ] {
+            let command = Command::Media { camera, audio };
+            let packet = encode(&request(4, command));
+            assert_eq!(body(&packet), [0x09, 4, 0, 0, 0, flags]);
+            assert_eq!(message(&packet), request(4, command));
+        }
+    }
+
+    #[test]
+    fn replies_roundtrip() {
+        assert_eq!(
+            message(&encode(&reply(11, Reply::Ack))),
+            reply(11, Reply::Ack)
+        );
+        let pose = Pose {
+            yaw_deg: 10.5,
+            pitch_deg: -3.25,
+            spinning: true,
+        };
+        let packet = encode(&reply(12, Reply::Pose(pose)));
+        assert_eq!(body(&packet)[0], 0x81);
+        assert_eq!(message(&packet), reply(12, Reply::Pose(pose)));
+
+        for code in [
+            ErrorCode::Cmd,
+            ErrorCode::Servo,
+            ErrorCode::Rgb,
+            ErrorCode::Camera,
+            ErrorCode::Audio,
+        ] {
+            let packet = encode(&reply(13, Reply::Error(code)));
+            assert_eq!(body(&packet), [0x83, 13, 0, 0, 0, code as u8]);
+            assert_eq!(message(&packet), reply(13, Reply::Error(code)));
+        }
+    }
+
+    #[test]
+    fn health_sparse_and_full() {
+        let sparse = encode(&reply(2, Reply::Health(sparse_health())));
+        assert_eq!(sparse.len(), UDP_HEADER_LEN + 15);
+        assert_eq!(body(&sparse)[0], 0x82);
+        assert_eq!(&body(&sparse)[1..5], &[2, 0, 0, 0]);
+        assert_eq!(
+            &body(&sparse)[5..13],
+            &0x0102_0304_0506_0708u64.to_le_bytes()
+        );
+        assert_eq!(body(&sparse)[13], 0);
+        assert_eq!(body(&sparse)[14], 0);
+        assert_eq!(message(&sparse), reply(2, Reply::Health(sparse_health())));
+
+        let full = encode(&reply(2, Reply::Health(full_health())));
+        assert_eq!(body(&full).len(), CONTROL_MAX_PAYLOAD);
+        assert_eq!(full.len(), UDP_HEADER_LEN + CONTROL_MAX_PAYLOAD);
+        assert_eq!(body(&full)[13], 0x1F);
+        assert_eq!(body(&full)[14], 0x7B);
+        assert_eq!(message(&full), reply(2, Reply::Health(full_health())));
+
+        // A short SSID shrinks the body; absent fields cost nothing.
+        let mut some = full_health();
+        some.ssid = Some(Ssid::new(b"lan").unwrap());
+        some.pose = None;
+        let packet = encode(&reply(2, Reply::Health(some)));
+        assert_eq!(body(&packet).len(), 15 + 4 + 4 + 2 + 2);
+        assert_eq!(message(&packet), reply(2, Reply::Health(some)));
+    }
+
+    #[test]
+    fn health_event_has_no_id() {
+        let packet = encode(&ControlMessage::HealthEvent(full_health()));
+        assert_eq!(body(&packet)[0], 0x90);
+        assert_eq!(body(&packet)[1], full_health().uptime_ms as u8);
+        assert_eq!(message(&packet), ControlMessage::HealthEvent(full_health()));
+    }
+
+    #[test]
+    fn length_bounds_and_short_output() {
+        assert_eq!(encode(&request(1, Command::Hello)).len(), 17);
+        let look = request(
+            1,
+            Command::Look {
+                yaw_deg: 0.0,
+                pitch_deg: 45.0,
+                speed: DEFAULT_LOOK_SPEED,
+            },
+        );
+        let mut exact = [0u8; 27];
+        assert_eq!(control::write_packet(&look, &mut exact), Some(27));
+        let mut short = [0u8; 26];
+        assert_eq!(control::write_packet(&look, &mut short), None);
+        assert_eq!(codec_len(&look), 27);
+
+        let health = reply(1, Reply::Health(full_health()));
+        let mut exact = [0u8; 77];
+        assert_eq!(control::write_packet(&health, &mut exact), Some(77));
+        let mut short = [0u8; 76];
+        assert_eq!(control::write_packet(&health, &mut short), None);
+        assert_eq!(codec_len(&health), 77);
+    }
+
+    fn codec_len(message: &ControlMessage) -> usize {
+        encode(message).len()
+    }
+
+    #[test]
+    fn receive_only_messages_never_written() {
+        let mut packet = [0u8; UDP_MAX_PACKET];
+        for message in [
+            ControlMessage::IncompatibleHello { id: 1, received: 2 },
+            ControlMessage::MissingArgs { id: 1 },
+            ControlMessage::VersionMismatch {
+                id: 1,
+                supported: 2,
+            },
+        ] {
+            assert_eq!(control::write_packet(&message, &mut packet), None);
+        }
+        let mismatch = ControlMessage::VersionMismatch {
+            id: 5,
+            supported: CONTROL_VERSION,
+        };
+        let len = control::write_packet(&mismatch, &mut packet).unwrap();
+        assert_eq!(len, 17);
+        assert_eq!(packet[5], CONTROL_VERSION);
+        assert_eq!(&packet[UDP_HEADER_LEN..len], &[0xFE, 5, 0, 0, 0]);
+    }
+
+    #[test]
+    fn handshake_envelopes() {
+        let hello = vec![
+            b'S', b'C', b'N', b'1', 0x04, 0x02, 0, 0, 0, 0, 1, 0, 0x01, 1, 0, 0, 0,
+        ];
+        assert_eq!(
+            decode(&hello),
+            Some(ControlMessage::IncompatibleHello { id: 1, received: 2 })
+        );
+        let mut mismatch = hello.clone();
+        mismatch[12] = 0xFE;
+        assert_eq!(
+            decode(&mismatch),
+            Some(ControlMessage::VersionMismatch {
+                id: 1,
+                supported: 2
+            })
+        );
+        // Version 0 is the retired JSON protocol in both directions.
+        let mut packet = hello.clone();
+        packet[5] = 0;
+        assert_eq!(decode(&packet), None);
+        let mut packet = mismatch.clone();
+        packet[5] = 0;
+        assert_eq!(decode(&packet), None);
+        // A same-version `0xFE` is not a version-1 message.
+        let mut packet = mismatch.clone();
+        packet[5] = CONTROL_VERSION;
+        assert_eq!(decode(&packet), None);
+        // The body must be exactly tag + id.
+        let mut long = hello.clone();
+        long.push(0);
+        assert_eq!(decode(&long), None);
+        let mut short = hello.clone();
+        short.pop();
+        assert_eq!(decode(&short), None);
+        // Only the two handshake tags survive a foreign version byte.
+        let mut other = hello.clone();
+        other[12] = 0x03;
+        assert_eq!(decode(&other), None);
+        let mut other = hello.clone();
+        other[12] = 0x82;
+        assert_eq!(decode(&other), None);
+    }
+
+    #[test]
+    fn foreign_version_bodies_rejected() {
+        let mut packet = encode(&request(
+            1,
+            Command::Look {
+                yaw_deg: 1.0,
+                pitch_deg: 45.0,
+                speed: 500,
+            },
+        ));
+        packet[5] = 2;
+        assert_eq!(decode(&packet), None);
+        let mut packet = encode(&reply(1, Reply::Health(full_health())));
+        packet[5] = 2;
+        assert_eq!(decode(&packet), None);
+    }
+
+    #[test]
+    fn old_json_never_parses() {
+        let json = br#"{"id":1,"cmd":"hello"}"#;
+        let mut packet = [0u8; UDP_MAX_PACKET];
         MediaHeader {
             kind: MediaKind::Control,
             seq: 0,
             frag_idx: 0,
             frag_cnt: 1,
         }
-        .write(&mut empty)
+        .write(&mut packet)
         .unwrap();
-        assert!(MediaHeader::parse(&empty).is_none());
-        assert!(write_control(&[], &mut packet).is_none());
+        packet[5] = 0;
+        packet[UDP_HEADER_LEN..UDP_HEADER_LEN + json.len()].copy_from_slice(json);
+        let len = UDP_HEADER_LEN + json.len();
+        assert_eq!(decode(&packet[..len]), None);
+        assert!(MediaHeader::parse(&packet[..len]).is_none());
+        packet[5] = CONTROL_VERSION;
+        assert_eq!(decode(&packet[..len]), None);
     }
 
     #[test]
-    fn control_kind_byte() {
-        assert_eq!(MediaKind::from_u8(4), Some(MediaKind::Control));
-        assert_eq!(MediaKind::from_u8(5), None);
+    fn framing_rejects_bad_seq_and_fragments() {
+        let packet = encode(&request(1, Command::Hello));
+        for (offset, bytes) in [(6usize, [1u8, 0]), (8, [1, 0]), (10, [2, 0])] {
+            let mut broken = packet.clone();
+            broken[offset..offset + 2].copy_from_slice(&bytes);
+            assert_eq!(decode(&broken), None);
+        }
+        let mut wrong_kind = packet.clone();
+        wrong_kind[4] = 1;
+        assert_eq!(decode(&wrong_kind), None);
+        assert!(MediaHeader::parse(&wrong_kind).is_none());
     }
 
     #[test]
-    fn json_core_parses_media() {
-        let raw = br#"{"id":3,"cmd":"media","camera":true,"audio":false}"#;
-        let (request, consumed) = serde_json_core::from_slice::<Request>(raw).unwrap();
-        assert_eq!(consumed, raw.len());
-        assert_eq!(request.cmd, CmdKind::Media);
-        assert_eq!(request.camera, Some(true));
-        assert_eq!(request.audio, Some(false));
+    fn short_arguments_classified() {
+        let look = encode(&request(
+            42,
+            Command::Look {
+                yaw_deg: 1.0,
+                pitch_deg: 45.0,
+                speed: 500,
+            },
+        ));
+        // Drop the last speed byte: complete id, short parameters.
+        let cut = &look[..look.len() - 1];
+        assert_eq!(decode(cut), Some(ControlMessage::MissingArgs { id: 42 }));
+        // Truncated id is not even a message.
+        assert_eq!(decode(&look[..UDP_HEADER_LEN + 3]), None);
+        assert_eq!(
+            decode(&look[..UDP_HEADER_LEN + 5]),
+            Some(ControlMessage::MissingArgs { id: 42 })
+        );
+        // Truncated Hello id must not wake anything.
+        let hello = encode(&request(1, Command::Hello));
+        assert_eq!(decode(&hello[..UDP_HEADER_LEN + 3]), None);
+        // MissingArgs is only for parameter tags, and only for short packets.
+        assert_eq!(
+            decode(&encode(&reply(42, Reply::Error(ErrorCode::Cmd)))[..UDP_HEADER_LEN + 4]),
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_field_values_dropped() {
+        // Trailing bytes.
+        let mut trailing = encode(&request(1, Command::Hello));
+        trailing.push(0);
+        assert_eq!(decode(&trailing), None);
+
+        // Presence and state reserved bits.
+        let mut health = encode(&reply(1, Reply::Health(sparse_health())));
+        health[UDP_HEADER_LEN + 13] = 0x20;
+        assert_eq!(decode(&health), None);
+        let mut health = encode(&reply(1, Reply::Health(sparse_health())));
+        health[UDP_HEADER_LEN + 14] = 0x80;
+        assert_eq!(decode(&health), None);
+
+        // Boolean must be 0/1.
+        let mut on = encode(&request(1, Command::Ptt { on: true }));
+        *on.last_mut().unwrap() = 2;
+        assert_eq!(decode(&on), None);
+
+        // Media reserved bits.
+        let mut media = encode(&request(
+            1,
+            Command::Media {
+                camera: true,
+                audio: false,
+            },
+        ));
+        *media.last_mut().unwrap() = 0x04;
+        assert_eq!(decode(&media), None);
+
+        // Unknown error code.
+        let mut error = encode(&reply(1, Reply::Error(ErrorCode::Cmd)));
+        *error.last_mut().unwrap() = 6;
+        assert_eq!(decode(&error), None);
+
+        // SSID length out of 1..=32.
+        let mut health = encode(&reply(1, Reply::Health(full_health())));
+        health[UDP_HEADER_LEN + 15] = 0;
+        assert_eq!(decode(&health), None);
+        let mut health = encode(&reply(1, Reply::Health(full_health())));
+        health[UDP_HEADER_LEN + 15] = 33;
+        assert_eq!(decode(&health), None);
+
+        // Non-finite angles in either direction.
+        let mut look = encode(&request(
+            1,
+            Command::Look {
+                yaw_deg: 1.0,
+                pitch_deg: 45.0,
+                speed: 500,
+            },
+        ));
+        look[UDP_HEADER_LEN + 5..UDP_HEADER_LEN + 9].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(decode(&look), None);
+        let mut packet = [0u8; UDP_MAX_PACKET];
+        assert_eq!(
+            control::write_packet(
+                &request(
+                    1,
+                    Command::Look {
+                        yaw_deg: f32::INFINITY,
+                        pitch_deg: 45.0,
+                        speed: 500,
+                    }
+                ),
+                &mut packet
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn unknown_tag_dropped() {
+        let mut packet = encode(&request(1, Command::Hello));
+        packet[UDP_HEADER_LEN] = 0x0A;
+        assert_eq!(decode(&packet), None);
+        let mut packet = encode(&request(1, Command::Hello));
+        packet[UDP_HEADER_LEN] = 0xFE;
+        assert_eq!(decode(&packet), None);
     }
 
     #[test]
@@ -435,6 +808,22 @@ mod tests {
         assert_eq!(header.frag_idx, 2);
         assert_eq!(header.frag_cnt, 4);
         assert!(payload.is_empty());
+
+        // Media byte 5 stays zero and a non-zero value is rejected.
+        packet[5] = 1;
+        assert!(MediaHeader::parse(&packet[..12]).is_none());
+
+        let mut control = [0u8; UDP_HEADER_LEN + 5];
+        MediaHeader {
+            kind: MediaKind::Control,
+            seq: 0,
+            frag_idx: 0,
+            frag_cnt: 1,
+        }
+        .write(&mut control)
+        .unwrap();
+        assert_eq!(control[5], CONTROL_VERSION);
+        assert_eq!(control[6..8], [0, 0]);
     }
 
     #[test]

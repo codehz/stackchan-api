@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+use stackchan_proto::control::Reply;
 use stackchan_proto::PCM_BYTES;
 
 use crate::device::{device_error, pose_body, Device};
@@ -411,7 +412,7 @@ async fn offer(State(app): State<Arc<App>>, Json(body): Json<OfferBody>) -> Resp
     }
 }
 
-fn forward_pose(result: anyhow::Result<Value>) -> Response {
+fn forward_pose(result: anyhow::Result<Reply>) -> Response {
     match result {
         Ok(reply) => {
             if let Some(code) = device_error(&reply) {
@@ -424,7 +425,7 @@ fn forward_pose(result: anyhow::Result<Value>) -> Response {
     }
 }
 
-fn map_ok(reply: Value, ok_body: Value) -> Response {
+fn map_ok(reply: Reply, ok_body: Value) -> Response {
     if let Some(code) = device_error(&reply) {
         json_error(StatusCode::INTERNAL_SERVER_ERROR, &code)
     } else {

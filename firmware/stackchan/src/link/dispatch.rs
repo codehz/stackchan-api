@@ -1,78 +1,71 @@
 //! Hop command dispatch. Hardware work goes through motion/audio/power/bsp.
 //!
 //! The caller owns the session (the source of the last `hello`), so `hello`
-//! here only answers with health; media goes back to that same address.
+//! and `health` here only answer with a health snapshot; media goes back to
+//! that same address. Every request field is present by construction: a short
+//! packet never reaches this function.
 
 use esp_println::println;
-use stackchan_proto::{CmdKind, Request};
+use stackchan_proto::control::{Command, ErrorCode, Reply};
 
-use super::reply::{Frame, fail, health_reply, motion_fail, ok, pose_reply};
+use super::reply::{health_snapshot, motion_fail, wire_pose};
 use crate::audio;
 use crate::hud;
 use crate::motion;
 use crate::power;
 
-pub(super) async fn dispatch(request: Request, ptt: &mut bool) -> Frame {
-    match request.cmd {
-        CmdKind::Hello => health_reply(request.id),
-        CmdKind::Health => health_reply(request.id),
-        CmdKind::Look => {
+pub(super) async fn dispatch(command: Command, ptt: &mut bool) -> Reply {
+    match command {
+        Command::Hello | Command::Health => Reply::Health(health_snapshot()),
+        Command::Look {
+            yaw_deg,
+            pitch_deg,
+            speed,
+        } => {
             hud::activity();
-            let (Some(yaw), Some(pitch)) = (request.yaw_deg, request.pitch_deg) else {
-                return fail(request.id, "cmd");
-            };
-            match motion::look(yaw, pitch, request.look_speed()).await {
-                Ok(pose) => pose_reply(request.id, pose),
-                Err(error) => motion_fail(request.id, error),
+            match motion::look(yaw_deg, pitch_deg, speed).await {
+                Ok(pose) => Reply::Pose(wire_pose(pose)),
+                Err(error) => motion_fail(error),
             }
         }
-        CmdKind::Spin => {
+        Command::Spin { yaw_vel } => {
             hud::activity();
-            let Some(yaw_vel) = request.yaw_vel else {
-                return fail(request.id, "cmd");
-            };
             match motion::spin(yaw_vel).await {
                 Ok(()) => match motion::refresh_pose().await {
-                    Ok(pose) => pose_reply(request.id, pose),
-                    Err(error) => motion_fail(request.id, error),
+                    Ok(pose) => Reply::Pose(wire_pose(pose)),
+                    Err(error) => motion_fail(error),
                 },
-                Err(error) => motion_fail(request.id, error),
+                Err(error) => motion_fail(error),
             }
         }
-        CmdKind::Stop => {
+        Command::Stop => {
             hud::activity();
             match motion::stop().await {
-                Ok(pose) => pose_reply(request.id, pose),
-                Err(error) => motion_fail(request.id, error),
+                Ok(pose) => Reply::Pose(wire_pose(pose)),
+                Err(error) => motion_fail(error),
             }
         }
-        CmdKind::Home => {
+        Command::Home => {
             hud::activity();
             match motion::home().await {
-                Ok(pose) => pose_reply(request.id, pose),
-                Err(error) => motion_fail(request.id, error),
+                Ok(pose) => Reply::Pose(wire_pose(pose)),
+                Err(error) => motion_fail(error),
             }
         }
-        CmdKind::Rgb => {
+        Command::Rgb { r, g, b } => {
             hud::activity();
-            let (Some(r), Some(g), Some(b)) = (request.r, request.g, request.b) else {
-                return fail(request.id, "cmd");
-            };
             match crate::bsp::i2c::set_rgb(r, g, b).await {
-                Ok(()) => ok(request.id),
+                Ok(()) => Reply::Ack,
                 Err(rgb_error) => {
                     println!("link: rgb failed: {rgb_error:?}");
-                    fail(request.id, "rgb")
+                    Reply::Error(ErrorCode::Rgb)
                 }
             }
         }
-        CmdKind::Ptt => {
+        Command::Ptt { on } => {
             hud::activity();
-            let Some(on) = request.on else {
-                return fail(request.id, "cmd");
-            };
             if on && !audio::wanted() {
-                return fail(request.id, "audio");
+                return Reply::Error(ErrorCode::Audio);
             }
             if on {
                 if !*ptt {
@@ -83,15 +76,21 @@ pub(super) async fn dispatch(request: Request, ptt: &mut bool) -> Frame {
                 *ptt = false;
                 audio::ptt_end();
             }
-            ok(request.id)
+            Reply::Ack
         }
-        CmdKind::Media => {
-            let (Some(camera), Some(audio_on)) = (request.camera, request.audio) else {
-                return fail(request.id, "cmd");
-            };
+        Command::Media {
+            camera,
+            audio: audio_on,
+        } => {
             match power::set_media(camera, audio_on).await {
-                Ok(()) => ok(request.id),
-                Err(code) => fail(request.id, code),
+                Ok(()) => Reply::Ack,
+                Err("camera") => Reply::Error(ErrorCode::Camera),
+                Err("audio") => Reply::Error(ErrorCode::Audio),
+                Err(other) => {
+                    // Keep the local string off the wire; the host only sees a code.
+                    println!("link: media failed: {other}");
+                    Reply::Error(ErrorCode::Cmd)
+                }
             }
         }
     }

@@ -2,7 +2,7 @@
 
 状态：v2 拓扑已落地。省电策略已拍板（§19），固件/中继尚未实现。
 
-设备 hop 是 `link`（单个 UDP 3232：`SCN1` 控制 JSON + 媒体）；浏览器/CLI 打 `host/`。v1 设备 HTTP/MJPEG/WebSocket 已删除，不双栈。
+设备 hop 是 `link`（单个 UDP 3232：`SCN1` 二进制控制 + 媒体）；浏览器/CLI 打 `host/`。v1 设备 HTTP/MJPEG/WebSocket 已删除，不双栈。
 
 ---
 
@@ -53,7 +53,7 @@
 |---|---|
 | 拓扑 | 设备 STA；**中继主动连设备**；设备不对外提供浏览器协议 |
 | 设备媒体 | UDP JPEG 分片 + UDP PCM16；发送阻塞或缺片 → 丢 |
-| 设备控制 | UDP 3232，`SCN1` kind 4，负载是单个 JSON |
+| 设备控制 | UDP 3232，`SCN1` kind 4，单包二进制控制；协议只有版本 1，不协商、不回退 |
 | 设备媒体口 | 同一个 UDP 3232 套接字（控制与媒体共口） |
 | 对端 | 同时只一个会话（= 最近 `hello` 的源地址）；新 `hello` 踢旧；10 s 无控制或断开则 `stop` + 关 PTT + 深空闲（§19） |
 | 中继 | `host/` Rust：webrtc-rs + VP8(oxideav-vp8) + Opus(opus-pure) + axum |
@@ -120,7 +120,7 @@ flowchart LR
   subgraph host [中继 host/]
     Http[axum /v1]
     Rtc[webrtc-rs VP8/Opus]
-    Bridge[UDP 控制 JSON + 媒体]
+    Bridge[UDP 二进制控制 + 媒体]
   end
 
   subgraph fw [固件 embassy]
@@ -160,10 +160,10 @@ flowchart LR
 | `motion` | 零点、夹角、位置/PWM 模式切换、`look`/`spin`/`stop`/`home` | 网络 |
 | `camera` | 采集 + JPEG；发布最新完整帧 | 套接字 |
 | `audio` | 16 kHz PCM 环；PTT 门 | 编解码 |
-| `link` | UDP 3232 控制 JSON + 媒体；把帧打成 `stackchan-proto` | 驱动、HTTP |
+| `link` | UDP 3232 二进制控制 + 媒体；把帧打成 `stackchan-proto` | 驱动、HTTP |
 | `provision` | 串口行协议、NVS Wi-Fi | 配网 UI |
 | `hud` | 只读渲染上述状态 | 输入 |
-| `stackchan-proto` | 帧头、JSON schema、端口常量 | I/O |
+| `stackchan-proto` | 帧头、控制体编解码（`control`）、端口常量 | I/O |
 | `host` | 连设备、转码、WebRTC、HTTP、CLI | 固件 HAL |
 
 未来机内脚本：新模块调用 `motion`/`camera`/`audio` 的 **同一函数**，禁止经 UDP 自环。
@@ -186,27 +186,45 @@ flowchart LR
 4. 10 s 收不到会话的控制数据报、或 Wi-Fi 掉线：`stop`、关 PTT、停媒体、进入深空闲（§19）。
 5. 未 `hello` 成功前不发媒体。`hello` 本身**不**打开相机/音频；由中继随后发 `media`。
 
-控制帧：一个 `SCN1` 数据报（kind 4），负载就是 UTF-8 JSON，**没有**长度前缀。单帧上限 **1024** 字节。请求必须有 `id`（u32）和 `cmd`；响应回同一 `id`，也是 kind 4 数据报。
+控制帧：一个 `SCN1` 数据报（kind 4），负载是**二进制**控制体，**没有**长度前缀。协议只有一个版本：包头 byte 5 = `1`（`CONTROL_VERSION`），`0` 是已删除的 JSON 旧版，永不接受；不协商、不回退。单包负载 ≤ **65** 字节（tag + `id` + 字段），整包 ≤ 77 字节。请求必须有 tag 和 `id`（u32 LE）；回复回同一 `id`。整数小端，`f32` 为 IEEE‑754 小端且必须有限，`bool` 只允许 0/1，保留位必须 0，整包必须正好用完。字段编码以 `crates/stackchan-proto/src/control.rs` 为准。
 
-重试：中继每 **400 ms** 重发未回复的同一条 JSON（`id` 不变）；`hello` 同样重发，直到收到同 `id` 的回复或 3 s 超时。固件对会话内**重复 `id`** 直接重发缓存的响应，不重复执行硬件动作（`look` 在途时尤其重要）。坏 `SCN1`/JSON 直接丢，会话保持；非会话地址来的非 `hello` 命令一律丢弃、不回复。
+版本不匹配只认两种固定握手信封（body 恰好 `tag + id`，5 字节）：`0x01` hello 与 `0xFE` 版本不匹配。收到异版本 hello 回一个 17 字节 `0xFE`（包头 byte 5 是设备自己的版本），不唤醒、不抢占会话、不改任何会话状态；中继收到 `0xFE` 本轮握手立即失败，日志记 `control version mismatch: relay=<local>, device=<remote>`。任何不兼容改动都抬 `CONTROL_VERSION`，不存在两个版本并存。
+
+重试：中继每 **400 ms** 原样重发未回复的同一条包（字节与 `id` 都不变）；`hello` 同样重发，直到收到同 `id` 的 health 回复或 3 s 超时。固件对会话内**重复 `id`** 直接重发缓存的响应，不重复执行硬件动作（`look` 在途时尤其重要）。坏包、异版本包、尾字节直接丢，会话保持；非会话地址来的非 `hello` 命令一律丢弃、不回复。已知请求 tag 但参数被截断（`id` 已完整）→ 只向会话回 `0x83 cmd`，不 dispatch、不续期、不进重试缓存。
 
 ### 6.2 命令
 
-| `cmd` | 字段 | 语义 |
-|---|---|---|
-| `hello` | （无） | 建立/替换会话（源地址即媒体回程）；回复 `health` 体 |
-| `health` | （无） | 同下 JSON |
-| `look` | `yaw_deg`, `pitch_deg`, `speed?` | 绝对姿态 |
-| `spin` | `yaw_vel` | 偏航连续转 |
-| `stop` | （无） | 停转 |
-| `home` | （无） | `look(0, 45)` |
-| `rgb` | `r`, `g`, `b` | 12 灯同色 |
-| `ptt` | `on` | 开/关下行喇叭；开时静音上行 |
-| `media` | `camera`, `audio` | 打开或关闭对应热路径。两字段都必填，缺则 `"cmd"` |
+| tag | 命令 | `id` 之后的字段 | 语义 |
+|---|---|---|---|
+| `01` | hello | （无） | 建立/替换会话（源地址即媒体回程）；回复 health 体 |
+| `02` | health | （无） | 回复 health 体 |
+| `03` | look | `yaw_deg:f32`, `pitch_deg:f32`, `speed:u16` | 绝对姿态 |
+| `04` | spin | `yaw_vel:i16` | 偏航连续转 |
+| `05` | stop | （无） | 停转 |
+| `06` | home | （无） | `look(0, 45)` |
+| `07` | rgb | `r:u8`, `g:u8`, `b:u8` | 12 灯同色 |
+| `08` | ptt | `on:bool` | 开/关下行喇叭；开时静音上行 |
+| `09` | media | 位图 `u8`：bit0 camera、bit1 audio | 打开或关闭对应热路径 |
 
-`look` 缺省 `speed` = 500。`yaw_deg` 夹到 [−128, 128]，`pitch_deg` 夹到 [5, 85]。超出仍 `ok: true`，响应带夹紧后的 `pose`。
+回复：
+
+| tag | 回复 | 字段 |
+|---|---|---|
+| `80` | ack | （无） |
+| `81` | pose | `yaw_deg:f32`, `pitch_deg:f32`, `spinning:bool` |
+| `82` | health | 见下 |
+| `83` | error | `code:u8`：1 cmd、2 servo、3 rgb、4 camera、5 audio |
+| `90` | health 事件 | 同 health，无 `id` |
+
+`look` 的 `speed` 在线上必填：中继缺省补 500（`DEFAULT_LOOK_SPEED`），固件不猜。`yaw_deg` 夹到 [−128, 128]，`pitch_deg` 夹到 [5, 85]。超出仍成功，响应带夹紧后的 pose。
 
 `yaw_vel == 0` 等价 `stop` 的偏航部分。非零 `spin` 须在 10 s 内再次 `spin` 续期，否则固件看门狗 `stop`。
+
+health 体：`uptime_ms:u64`、`present:u8`、`state:u8`，再按 `present` 从低位紧排存在的字段——bit0 SSID（`u8` 长度 1..32 + 原始字节）、bit1 IPv4（网络序四字节）、bit2 RSSI（`i16`）、bit3 battery_mv（`u16`）、bit4 pose（同 `81` 的三字段）。缺失项不占位：无任何字段时 body 15 字节，全满且 32 字节 SSID 时 65 字节。`state`：bit0 camera_ok、bit1 uplink、bit2 ptt、bit3 camera_power、bit4 audio_power、bit5 screen_on、bit6 servos。
+
+固件在会话存活期间 **1 Hz** 推一条 `0x90` 事件（无 `id`）。中继用它刷新 `/v1/health`，不必轮询设备；收到 `0x82` 回复时同样刷新。
+
+中继把上述二进制映射成 HTTP JSON，形状与以前一致（角度一位小数，空值为 `null`，非 UTF-8 SSID 为 `"<non-UTF-8>"`）：
 
 成功：
 
@@ -214,9 +232,9 @@ flowchart LR
 { "id": 1, "ok": true, "pose": { "yaw_deg": 0.0, "pitch_deg": 45.0, "spinning": false } }
 ```
 
-失败：`{ "id": 1, "ok": false, "error": "servo" }`（摄像头未就绪等用 `"camera"` / `"busy"`）。
+失败：`{ "id": 1, "ok": false, "error": "servo" }`（error 即上面 `0x83` 的短码）。
 
-`health` 示例（`hello` 的成功体也是它，外加 `ok`/`id`）：
+`health` 示例（`hello`/`health` 的成功体也带 `id`/`ok`）：
 
 ```json
 {
@@ -230,8 +248,6 @@ flowchart LR
 }
 ```
 
-固件在会话存活期间 **1 Hz** 推一条无 `id` 的 `{ "ev": "health", ... }`，字段与上相同。中继用它刷新 `/v1/health`，不必轮询设备。
-
 ### 6.3 UDP 媒体
 
 每个 UDP 数据报：
@@ -239,8 +255,8 @@ flowchart LR
 | 偏移 | 类型 | 含义 |
 |---|---|---|
 | 0 | 4 bytes | ASCII `SCN1` |
-| 4 | u8 | `1` JPEG，`2` PCM 上行（麦→中继），`3` PCM 下行（中继→喇叭），`4` 控制 JSON |
-| 5 | u8 | flags，v2 必须 0 |
+| 4 | u8 | `1` JPEG，`2` PCM 上行（麦→中继），`3` PCM 下行（中继→喇叭），`4` 二进制控制 |
+| 5 | u8 | 控制协议版本（kind 4 为 `1`）；媒体恒为 0，非 0 直接丢 |
 | 6 | u16 LE | 该类型的序号 |
 | 8 | u16 LE | 分片下标，从 0 |
 | 10 | u16 LE | 分片总数，≥1 |
@@ -248,7 +264,7 @@ flowchart LR
 
 PCM：16 kHz mono PCM16 LE，**恰好 640 字节 / 20 ms**，`frag_idx=0`，`frag_cnt=1`，禁止分片。
 
-控制（kind 4）：单包，`seq=0`、`frag_idx=0`、`frag_cnt=1`，负载 1–1024 字节 JSON。
+控制（kind 4）：单包，`seq=0`、`frag_idx=0`、`frag_cnt=1`，负载 5–65 字节二进制控制体（§6.1）。
 
 JPEG：一帧一个 `seq`，按 1200 字节切开。中继按 `seq` 拼；缺任意片或乱序超时（建议 100 ms）→ **丢整帧**。新 `seq` 到达则丢弃未完成的旧帧。
 
@@ -453,7 +469,7 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 
 - 机内（若做）：调用与 `link` 相同的 Rust 函数，禁止再发明角度单位。
 - 主机：中继 HTTP 客户端，不是设备 hop 客户端。
-- 设备 JSON 是私有 hop，不承诺给第三方。
+- 设备控制帧是私有二进制 hop，不承诺给第三方。
 
 ---
 
@@ -489,8 +505,8 @@ JPEG 来源（实现已选软件 RGB565→JPEG）对外不变。
 
 在现有树上演进，一次切掉设备 HTTP：
 
-1. `crates/stackchan-proto`：UDP 头、JSON 类型、端口常量；host 侧单测分片拼装/缺片丢帧。
-2. 固件 `link` 替换 `http::spawn`：单个 UDP 3232 套接字（控制 JSON + 媒体）；接上现有 handler / `camera::latest` / `audio` 环。
+1. `crates/stackchan-proto`：UDP 头、控制体编解码、端口常量；host 侧单测分片拼装/缺片丢帧。
+2. 固件 `link` 替换 `http::spawn`：单个 UDP 3232 套接字（二进制控制 + 媒体）；接上现有 handler / `camera::latest` / `audio` 环。
 3. 删 `picoserve`、`http.rs`、查看器 HTML；mDNS SRV=3232。
 4. `host/`：`serve` 连设备、转发 `/v1` 运动/health/snapshot。
 5. host：JPEG→VP8、PCM↔Opus、`/v1/webrtc/offer`、查看器页。
@@ -638,7 +654,7 @@ stateDiagram-v2
 
 | 层 | 改动 |
 |---|---|
-| `stackchan-proto` | `CmdKind::Media`；`Request.camera` / `Request.audio` |
+| `stackchan-proto` | `Command::Media { camera, audio }` |
 | 固件 `camera` | 核 1 可暂停；enable 时 GC0308 再 init，不关 ALDO3 |
 | 固件 `audio` | 停上行发布；不寄存器睡眠 |
 | 固件 `bsp` | 背光 BLDO1/DLDO1（缓存 0x90）、VM EN 关、RGB 0 |
