@@ -10,6 +10,7 @@ use stackchan_proto::control::Reply;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
+use crate::pcm::PcmEngine;
 use crate::runtime::runtime;
 use crate::session::{ack_reply, hop_err};
 
@@ -41,12 +42,15 @@ pub struct MediaCtl {
     stop: watch::Sender<bool>,
     epoch: AtomicU64,
     camera_views: AtomicUsize,
+    listen_views: AtomicUsize,
     still_holds: AtomicUsize,
     ptt: AtomicBool,
+    muted: AtomicBool,
     visible: AtomicBool,
     last_cam: Mutex<Option<Instant>>,
     last_aud: Mutex<Option<Instant>>,
     applied: Mutex<Applied>,
+    pcm: PcmEngine,
 }
 
 struct Applied {
@@ -64,8 +68,10 @@ impl MediaCtl {
             stop: watch::channel(true).0,
             epoch: AtomicU64::new(0),
             camera_views: AtomicUsize::new(0),
+            listen_views: AtomicUsize::new(0),
             still_holds: AtomicUsize::new(0),
             ptt: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
             visible: AtomicBool::new(true),
             last_cam: Mutex::new(None),
             last_aud: Mutex::new(None),
@@ -74,6 +80,7 @@ impl MediaCtl {
                 audio: false,
                 last_fail: None,
             }),
+            pcm: PcmEngine::new(),
         })
     }
 
@@ -85,6 +92,8 @@ impl MediaCtl {
         runtime().spawn(async move { ctl.watchdog(epoch).await });
         let ctl = Arc::clone(self);
         runtime().spawn(async move { ctl.jpeg_loop(epoch).await });
+        let ctl = Arc::clone(self);
+        runtime().spawn(async move { ctl.pcm_loop(epoch).await });
         self.kick();
     }
 
@@ -96,6 +105,7 @@ impl MediaCtl {
         self.capturing.send_replace(false);
         self.device.send_replace(None);
         self.decoded.send_replace(None);
+        self.pcm.stop_all();
         *self.last_cam.lock().expect("media last_cam") = None;
         *self.last_aud.lock().expect("media last_aud") = None;
         *self.applied.lock().expect("media applied") = Applied {
@@ -124,8 +134,34 @@ impl MediaCtl {
         let was = self.visible.swap(visible, Ordering::AcqRel);
         if visible {
             self.stamp_cam();
+            self.stamp_aud();
         }
         if was != visible {
+            self.kick();
+        }
+    }
+
+    pub fn add_listen(self: &Arc<Self>) {
+        self.listen_views.fetch_add(1, Ordering::AcqRel);
+        self.stamp_aud();
+        self.kick();
+    }
+
+    pub fn remove_listen(self: &Arc<Self>) {
+        let _ = self
+            .listen_views
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
+        self.kick();
+    }
+
+    pub fn set_muted(self: &Arc<Self>, muted: bool) {
+        let was = self.muted.swap(muted, Ordering::AcqRel);
+        if !muted {
+            self.stamp_aud();
+        }
+        if was != muted {
             self.kick();
         }
     }
@@ -133,7 +169,7 @@ impl MediaCtl {
     pub fn set_ptt(self: &Arc<Self>, on: bool) {
         self.ptt.store(on, Ordering::Release);
         if on {
-            *self.last_aud.lock().expect("media last_aud") = Some(Instant::now());
+            self.stamp_aud();
         }
         self.kick();
     }
@@ -219,6 +255,18 @@ impl MediaCtl {
         }
     }
 
+    fn stamp_aud(&self) {
+        if self.ptt.load(Ordering::Relaxed) || self.listen_now() {
+            *self.last_aud.lock().expect("media last_aud") = Some(Instant::now());
+        }
+    }
+
+    fn listen_now(&self) -> bool {
+        self.listen_views.load(Ordering::Relaxed) > 0
+            && self.visible.load(Ordering::Relaxed)
+            && !self.muted.load(Ordering::Relaxed)
+    }
+
     fn kick(self: &Arc<Self>) {
         let ctl = Arc::clone(self);
         runtime().spawn(async move {
@@ -248,28 +296,34 @@ impl MediaCtl {
     }
 
     fn want_audio(&self, now: Instant) -> bool {
-        let ptt = self.ptt.load(Ordering::Relaxed);
         let last = *self.last_aud.lock().expect("media last_aud");
-        ptt || last.is_some_and(|at| now.duration_since(at) < MEDIA_GRACE)
+        want_audio(
+            self.ptt.load(Ordering::Relaxed),
+            self.listen_now(),
+            last,
+            now,
+        )
     }
 
     async fn apply(&self, ignore_fail: bool) {
         let Some(device) = self.device.borrow().clone() else {
+            self.pcm.sync(None, false, false);
             return;
         };
         let now = Instant::now();
         if self.want_camera(now) {
             self.stamp_cam();
         }
-        if self.ptt.load(Ordering::Relaxed) {
-            *self.last_aud.lock().expect("media last_aud") = Some(now);
-        }
+        self.stamp_aud();
         let want_cam = self.want_camera(now);
         let want_aud = self.want_audio(now);
+        let ptt = self.ptt.load(Ordering::Relaxed);
+        let listen = self.listen_now();
         device.set_jpeg_live(want_cam);
         if !want_cam {
             self.decoded.send_replace(None);
         }
+        self.pcm.sync(Some(&device), listen, ptt);
         {
             let state = self.applied.lock().expect("media applied");
             if want_cam == state.camera && want_aud == state.audio {
@@ -364,6 +418,64 @@ impl MediaCtl {
             }
         }
     }
+
+    async fn pcm_loop(&self, epoch: u64) {
+        let mut device_rx = self.device.subscribe();
+        loop {
+            if self.epoch.load(Ordering::Acquire) != epoch || *self.stop.borrow() {
+                self.pcm.stop_all();
+                return;
+            }
+            let device = device_rx.borrow().clone();
+            let Some(device) = device else {
+                self.pcm.sync(None, false, false);
+                tokio::select! {
+                    _ = until_stop(&self.stop) => {
+                        self.pcm.stop_all();
+                        return;
+                    }
+                    changed = device_rx.changed() => {
+                        if changed.is_err() {
+                            self.pcm.stop_all();
+                            return;
+                        }
+                    }
+                }
+                continue;
+            };
+            let mut pcm_rx = device.subscribe_pcm();
+            loop {
+                if self.epoch.load(Ordering::Acquire) != epoch {
+                    self.pcm.stop_all();
+                    return;
+                }
+                tokio::select! {
+                    _ = until_stop(&self.stop) => {
+                        self.pcm.stop_all();
+                        return;
+                    }
+                    changed = device_rx.changed() => {
+                        if changed.is_err() {
+                            self.pcm.stop_all();
+                            return;
+                        }
+                        break;
+                    }
+                    frame = pcm_rx.recv() => {
+                        match frame {
+                            Ok(pcm) => {
+                                if self.listen_now() {
+                                    self.pcm.push_uplink(&pcm);
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct StillHold {
@@ -399,6 +511,10 @@ pub(crate) fn want_camera(
     now: Instant,
 ) -> bool {
     still || live || last_cam.is_some_and(|at| now.duration_since(at) < MEDIA_GRACE)
+}
+
+pub(crate) fn want_audio(ptt: bool, listen: bool, last_aud: Option<Instant>, now: Instant) -> bool {
+    ptt || listen || last_aud.is_some_and(|at| now.duration_since(at) < MEDIA_GRACE)
 }
 
 pub(crate) fn decode_live_jpeg(jpeg: &[u8]) -> Option<RgbaFrame> {
@@ -493,6 +609,36 @@ mod tests {
     fn still_end_without_live_skips_grace() {
         let now = Instant::now();
         assert!(!want_camera(false, false, None, now));
+    }
+
+    #[test]
+    fn audio_off_without_consumers() {
+        let now = Instant::now();
+        assert!(!want_audio(false, false, None, now));
+    }
+
+    #[test]
+    fn audio_on_while_listen_or_ptt() {
+        let now = Instant::now();
+        assert!(want_audio(true, false, None, now));
+        assert!(want_audio(false, true, None, now));
+    }
+
+    #[test]
+    fn audio_grace_then_off() {
+        let now = Instant::now();
+        assert!(want_audio(
+            false,
+            false,
+            Some(now - Duration::from_secs(1)),
+            now
+        ));
+        assert!(!want_audio(
+            false,
+            false,
+            Some(now - Duration::from_secs(11)),
+            now
+        ));
     }
 
     #[test]

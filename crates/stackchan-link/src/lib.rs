@@ -136,6 +136,10 @@ impl Device {
     }
 
     pub async fn send_pcm_down(&self, pcm: [u8; PCM_BYTES]) {
+        self.try_send_pcm_down(pcm);
+    }
+
+    pub fn try_send_pcm_down(&self, pcm: [u8; PCM_BYTES]) {
         let _ = self.inner.pcm_down.try_send(pcm);
     }
 

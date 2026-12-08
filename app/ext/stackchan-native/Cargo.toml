@@ -14,3 +14,6 @@ nsh-base = "0.8.1"
 stackchan-link = { path = "../../../crates/stackchan-link" }
 stackchan-proto = { path = "../../../crates/stackchan-proto", features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = "0.15"

@@ -1,7 +1,7 @@
 import { mount, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { Badge, LiveJpeg, Session, type Health } from "stackchan-native";
+import { Badge, LiveJpeg, PcmIo, Session, type Health } from "stackchan-native";
 
 const session = new Session();
 
@@ -30,6 +30,7 @@ function App() {
   const host = signal("stackchan.local");
   const status = signal("down");
   const error = signal("");
+  const muted = signal(false);
 
   session.onHealth((h) => {
     status.set(formatHealth(h));
@@ -62,6 +63,15 @@ function App() {
     }
   }
 
+  async function ptt(on: boolean) {
+    error.set("");
+    try {
+      await session.ptt(on);
+    } catch (e) {
+      error.set(hopCode(e));
+    }
+  }
+
   function disconnect() {
     error.set("");
     session.disconnect();
@@ -70,6 +80,7 @@ function App() {
 
   return (
     <View class="flex-1 gap-4 bg-background p-6 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+      <PcmIo muted={muted()} />
       <Text class="text-2xl font-semibold text-foreground">Stack-chan</Text>
       <Text class="text-muted-foreground">{status()}</Text>
       {error() ? <Text class="text-red-500">{error()}</Text> : null}
@@ -84,6 +95,17 @@ function App() {
         <Badge label="Connect" onPress={() => void connect()} />
         <Badge label="Home" onPress={() => void home()} />
         <Badge label="Still" onPress={() => void still()} />
+        <Badge
+          label={muted() ? "Unmute" : "Mute"}
+          onPress={() => muted.set(!muted())}
+        />
+        <View
+          class="rounded-full bg-primary px-4 py-2"
+          onPressDown={() => void ptt(true)}
+          onPressUp={() => void ptt(false)}
+        >
+          <Text class="text-primary-foreground">PTT</Text>
+        </View>
         <Badge label="Disconnect" onPress={disconnect} />
       </View>
     </View>

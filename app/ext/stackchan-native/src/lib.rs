@@ -6,6 +6,8 @@
 mod health;
 mod live_jpeg;
 mod media;
+mod pcm;
+mod pcm_io;
 mod runtime;
 mod session;
 
@@ -14,6 +16,7 @@ use nsh_core::prelude::*;
 
 pub use health::{Audio, Health, Pose, Power, Wifi};
 pub use live_jpeg::LiveJpeg;
+pub use pcm_io::PcmIo;
 pub use session::Session;
 
 /// What the nshm exports to TSX, imported from `stackchan-native`.
@@ -22,6 +25,7 @@ fn native(registry: &mut Registry) {
     registry
         .register::<Badge>()
         .register::<LiveJpeg>()
+        .register::<PcmIo>()
         .class::<Session>();
 }
 
