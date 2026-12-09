@@ -25,6 +25,15 @@ export function hex(r: number, g: number, b: number): string {
   return `#${part(r)}${part(g)}${part(b)}`;
 }
 
+export function rgb(color: string): [number, number, number] {
+  const match = /^#?([0-9a-f]{6})(?:[0-9a-f]{2})?$/i.exec(color.trim());
+  if (!match) {
+    return [0, 0, 0];
+  }
+  const value = parseInt(match[1], 16);
+  return [(value >> 16) & 255, (value >> 8) & 255, value & 255];
+}
+
 export function uptime(ms: number): string {
   const minutes = Math.floor(ms / 60000);
   if (minutes < 60) {
