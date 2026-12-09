@@ -66,7 +66,7 @@
 | ICE | host only，一次 SDP，不 trickle，无 STUN/TURN（仅调试 WebRTC） |
 | 发现 | 默认 `stackchan.local`；NSH 设置与 `--device` 可改；走 OS 解析器 |
 | CLI | `stackchan-host` 子命令打中继 HTTP，不直连设备 |
-| 运动 | `look` 为姿态权威；`drive` 为偏航 PWM 速度 + 绝对俯仰目标（位置模式）；俯仰夹紧 5°–85° |
+| 运动 | `look` 为姿态权威；`drive` 为偏航目标 PWM 速度 + 绝对俯仰目标；位置/速度变化由固件加减速插补，俯仰夹紧 5°–85° |
 | 配网 | USB 串口 → NVS，无 AP |
 | 鉴权 | 无。威胁模型 = 受信局域网 |
 | 并发 | 调试中继侧多路可看可转；后写覆盖，无控制锁。NSH 一进程一台设备 |
@@ -221,7 +221,7 @@ flowchart LR
 | `08` | ptt | `on:bool` | 开/关下行喇叭；开时静音上行 |
 | `09` | media | 位图 `u8`：bit0 camera、bit1 audio | 打开或关闭对应热路径 |
 | `0A` | still | （无） | 暂停直播 DMA，临时切到 VGA，编一张 640×480 q95 JPEG，再恢复直播分辨率；回复 ack |
-| `0B` | drive | `yaw_vel:i16`, `pitch_deg:f32` | 偏航 PWM 速度 + 绝对俯仰目标 |
+| `0B` | drive | `yaw_vel:i16`, `pitch_deg:f32` | 偏航目标 PWM 速度 + 绝对俯仰目标（固件做加速/减速插补） |
 
 回复：
 
@@ -230,12 +230,12 @@ flowchart LR
 | `80` | ack | （无） |
 | `81` | pose | `yaw_deg:f32`, `pitch_deg:f32`, `spinning:bool` |
 | `82` | health | 见下 |
-| `83` | error | `code:u8`：1 cmd、2 servo、3 rgb、4 camera、5 audio、6 rate_limited（新增值，旧中继把未知 code 整包丢弃并重试） |
+| `83` | error | `code:u8`：1 cmd、2 servo、3 rgb、4 camera、5 audio、6 rate_limited（保留值，固件不再发送） |
 | `90` | health 事件 | 同 health，无 `id` |
 
 `look` 的 `speed` 在线上必填：中继缺省补 500（`DEFAULT_LOOK_SPEED`），固件不猜。`yaw_deg` 夹到 [−128, 128]，`pitch_deg` 夹到 [5, 85]。超出仍成功，响应带夹紧后的 pose。
 
-`drive` 的 `yaw_vel` 是 −1000…1000 的偏航 PWM 速度；`pitch_deg` 是绝对俯仰目标，固件夹到 [5, 85]，位置模式以固定低速（`DRIVE_PITCH_SPEED = 200`，满速 1000）写向该角，摇杆快速拉满时俯仰平滑跟随而不是瞬甩。`yaw_vel = 0` 只停偏航（PWM 0，wheel 模式滑行），俯仰目标保持不变；显式 `stop` 才会把俯仰也停在当前位置。`spinning` 在偏航 PWM 驱动时为 true。非零 `yaw_vel` 须在 10 s 内再次 `drive` 续期，否则固件看门狗 `stop`。`look` / `home` / `stop` 取消偏航驱动。
+`drive` 的 `yaw_vel` 是偏航的**目标** PWM 速度（−1000…1000），固件以 4000/s 的斜率把当前 PWM 命令推向目标（0→1000 约 250 ms）；连续到来的 `drive` 只改目标，斜率从当前值继续，不会跳变。`pitch_deg` 是绝对俯仰目标，固件夹到 [5, 85]，用位置模式轨迹跟随：最大 400 步/s（约 125°/s），先加速、中间匀速、再减速，新目标从中途的当前位置/速度续接。`yaw_vel = 0` 让偏航平滑减速到 0（保持 wheel 模式滑行），俯仰目标保持不变；显式 `stop` 才立即把偏航 PWM 置 0 并把俯仰停在当前位置。`spinning` 在偏航 PWM 命令或目标非零时为 true。非零 `yaw_vel` 须在 10 s 内再次 `drive` 续期，否则固件看门狗 `stop`。`look` / `home` / `stop` 取消偏航驱动。`look` 的 `speed` 是位置轨迹的最大步/s（0 表示满速 1000）；`look`/`drive` 都不做命令限流。
 
 偏航符号与 M5Stack 官方 StackChan 约定一致：`yaw_deg` 与 `yaw_vel` 正值都是机器人**左侧**（俯视逆时针），负值是**右侧**（顺时针）。`yaw_deg` 是相对出厂零点 raw 460 的绝对舵机角（`raw = 460 + 3.2·deg`），不是累计航向；PWM 连续转后读回的只是当前位置（raw 0…1000），不能当连续角度积分。PWM 方向位在 `GOAL_TIME` 的 bit 10，不是 bit 15。
 
@@ -327,7 +327,7 @@ Web 与 CLI 是调试入口。专用客户端是 NSH，打 hop，不经浏览器
 | GET | `/v1/health` | 新鲜（≤3 s）的设备 health + 中继字段；过期或无会话 → 503 |
 | GET | `/v1/camera/snapshot` | `image/jpeg` **640×480 q95**。中继发 hop `still`：固件暂停直播、切 VGA 拍一张、恢复 QVGA 直播。无相机消费者时先 `media camera=true`。等待上限 **8 s**（命令）+ **10 s**（拼帧）；失败 503 `"camera"`。直播缓存不再当作快照 |
 | POST | `/v1/motion/look` | 原样转发 `look` |
-| POST | `/v1/motion/drive` | `{ "yaw_vel": i16, "pitch_deg": f32 }`；中继把 50 ms 内的重复请求合并为一个 `drive` |
+| POST | `/v1/motion/drive` | `{ "yaw_vel": i16, "pitch_deg": f32 }`；原样转发，不合并、不限频 |
 | POST | `/v1/motion/stop` | 原样转发 `stop` |
 | POST | `/v1/motion/home` | 原样转发 `home` |
 | PUT | `/v1/rgb` | 原样转发 `rgb` |
@@ -361,7 +361,7 @@ Web 与 CLI 是调试入口。专用客户端是 NSH，打 hop，不经浏览器
 
 中继 **5 s** 收不到控制 UDP（媒体不算）拆会话（设备重启/掉电常见半开连接）；解析与 `hello` 各超时 3 s（`hello` 每 400 ms 重发），随后每 2 s 重连。写接口 `Content-Type: application/json`。
 
-中继对 `drive`：距上一条 `drive` 不足 50 ms 的请求直接回 `202 {"ok":true,"coalesced":true}`，只把最新值挂起，后台每 50 ms 把挂起值发给设备；松开摇杆的 `yaw_vel = 0` 立即发送。`yaw_vel` 非零且 2 s 内不再续期，中继先发 `stop`（设备 10 s 看门狗仍是底线）。浏览器页关闭应 `stop` + `ptt off`。
+中继对 `drive`：每个请求原样转发，不做 50 ms 合并或限频；平滑由设备固件的加减速插补完成。`yaw_vel` 非零且 2 s 内不再续期，中继先发 `stop`（设备 10 s 看门狗仍是底线）。浏览器页关闭应 `stop` + `ptt off`。
 
 ### 7.3 WebRTC
 
@@ -448,17 +448,19 @@ stateDiagram-v2
 不变量：
 
 - 俯仰永远位置模式，永远夹在 5°–85°，禁止 PWM 连转。
-- `drive` 的偏航是 PWM 速度，俯仰是绝对目标；`yaw_vel = 0` 只停偏航，俯仰继续到目标。
+- `drive` 的偏航是目标 PWM 速度，俯仰是绝对目标；`yaw_vel = 0` 让偏航减速到 0，俯仰继续到目标。
+- 所有位置/速度变化都由固件 20 ms 运动任务做加速限幅插补：位置轨迹限速（`look` 用 `speed`，`drive` 俯仰固定 400 步/s）、限加速度 1600 步/s²；偏航 PWM 限斜率 4000/s。中间命令只改目标，从当前设定点/速度续接。
+- 舵机本身没有可写加速度寄存器（SCSCL 41 无定义，83 出厂加速度只读），所以阶梯式目标只可能靠软件插补消除。
 - 非零 `yaw_vel` 10 s 无续期：看门狗 `stop`。
 - Wi-Fi 断开或 hop 会话结束：走 `stop`。
-- `stop`：偏航 PWM=0，**保持轮式模式**（不切回位置环）。切回位置并用「当前读数」当目标会把滞后角当 goal、time/speed=0 即全速追过去，表现为松手反向回弹。俯仰读回并停在当前位置。读失败先重新使能 PY32 VM EN 重试一次，仍失败返回错误（不再静默保持旧角）。`look` / `home` 才把偏航 EEPROM 限位写回并进入位置模式。
+- `stop` 立即生效：偏航 PWM=0，**保持轮式模式**（不切回位置环）。位置模式下的 `look` 轨迹被取消并读回当前角作为保持目标；俯仰读回并停在当前位置。切回位置并用「当前读数」当目标会把滞后角当 goal、time/speed=0 即全速追过去，表现为松手反向回弹。`look` / `home` 才把偏航 EEPROM 限位写回并进入位置模式。
 - 舵机总线 Uart/Timeout：重新断言 PY32 VM EN；若舵机确实掉电，先轮询到 SCS0009 真正应答（上电后约 680 ms，不能只看 PY32 锁存），再重建 response level、位置模式与扭矩，然后重试原命令一次。
 - 每次 `look`/`drive`/`stop` 都读回一次确认总线存活；总线已死则 `ok: false`，而不是假成功。
 - 堵转：不做官方那套电流检测；靠俯仰夹紧。文档警告手扳电机。
 
 `home`：`look(0, 45)`，不是重写零点。
 
-**舵机命令限流**：`look`、`drive`、`home` 共用一个令牌桶——每 40 ms 恢复 1 个令牌、最多积 2 个；超出的命令**不执行、不读总线**，直接回 `0x83` code 6 `rate_limited`。`stop` 永不限流，保证任何情况下都能停头。中继对 `rate_limited` 视为已合并，回 `202 {"ok":true,"throttled":true}` 而不是 5xx；浏览器摇杆本就丢弃响应。限流是加法式协议变更（同 `0x91` pose 事件），不抬 `CONTROL_VERSION`。
+**不做舵机命令限流**：`look`、`drive`、`home` 都立即接受并只更新轨迹目标；固件内部 20 ms tick 才写总线，命令本身不读/写总线之外的额外操作（`drive` 保留一次存活读）。`stop` 永远立即执行。`ErrorCode::RateLimited`（6）保留在线上枚举里兼容旧中继，但新固件不再返回。
 
 ---
 
@@ -560,7 +562,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 | 流 | 浏览器打开中继 `/` 画面动；第二标签也能看；故意限速中继时画面卡顿但不把控制 POST 打爆 |
 | 丢帧 | 中继侧统计可见缺片/丢帧；设备核 0 不因媒体阻塞 `look` |
 | 姿态 | `look` yaw ±90、pitch 5 与 85；请求 pitch 0 或 90 时实际停在 5/85 |
-| 连续转 | `drive` 偏航持续转、`pitch_deg` 跟随摇杆；松手 `yaw_vel=0` 后头停、俯仰保持；杀中继后 2 s `stop`；`drive` 后不再续期，10 s 内自动停；俯仰顶到 5°/85° 后不再堵转 |
+| 连续转 | `drive` 偏航持续转、`pitch_deg` 跟随摇杆；速度指令跳变时偏航平滑加/减速、无电流锁死声；松手 `yaw_vel=0` 后头平滑停、俯仰保持；杀中继后 2 s `stop`；`drive` 后不再续期，10 s 内自动停；俯仰顶到 5°/85° 后不再堵转 |
 | 抢连 | 第二个 `serve` 踢掉第一个；设备只向新对端发 UDP |
 | 设备重启 | 运行中复位设备：查看器 3 s 内变 `link down`，health 变 503；设备重新入网后中继自动重连，不需重启 `serve` |
 | 掉电恢复 | 运行中重新上电舵机（或 PY32 复位）后，下一次 `look`/`stop` 自动恢复，不需要重启固件 |

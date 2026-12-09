@@ -22,9 +22,6 @@ use crate::rtc::MediaHub;
 
 const VIEWER: &str = include_str!("viewer.html");
 const MEDIA_GRACE: Duration = Duration::from_secs(10);
-/// Minimum spacing between drive commands sent to the device. Joystick pointer
-/// events arrive faster than the SCS bus plus hop round trip can retire.
-const DRIVE_INTERVAL: Duration = Duration::from_millis(50);
 /// A yaw drive not refreshed for this long is stopped by the relay; the
 /// firmware 10 s watchdog stays the backstop.
 const DRIVE_STALE: Duration = Duration::from_secs(2);
@@ -39,19 +36,11 @@ pub struct App {
     media_state: Mutex<MediaState>,
 }
 
-#[derive(Clone, Copy)]
-struct DriveCmd {
-    yaw_vel: i16,
-    pitch_deg: f32,
-}
-
 struct DriveGate {
     /// When the last drive datagram was sent; `None` after look/stop/home.
     last_sent: Option<Instant>,
-    /// Last yaw velocity sent, so a release always bypasses the rate limit.
+    /// Last yaw velocity sent, so a stalled stick is detected.
     yaw_vel: i16,
-    /// Latest value that arrived inside the interval; sent on a later tick.
-    pending: Option<DriveCmd>,
 }
 
 struct MediaState {
@@ -71,7 +60,6 @@ impl App {
             drive: Mutex::new(DriveGate {
                 last_sent: None,
                 yaw_vel: 0,
-                pending: None,
             }),
             snapshot_holds: AtomicUsize::new(0),
             capture_holds: AtomicUsize::new(0),
@@ -174,7 +162,6 @@ impl App {
         let mut gate = self.drive.lock().await;
         gate.last_sent = None;
         gate.yaw_vel = 0;
-        gate.pending = None;
     }
 }
 
@@ -404,37 +391,16 @@ struct DriveBody {
     pitch_deg: f32,
 }
 
-/// Yaw velocity plus an absolute pitch target. Pointer events can arrive per
-/// frame, so at most one datagram is sent per [`DRIVE_INTERVAL`]; a release
-/// (`yaw_vel == 0` after a non-zero drive) always goes through so the head
-/// cannot keep turning after the pointer is up.
+/// Yaw velocity plus an absolute pitch target. Every pointer update is
+/// forwarded: the firmware retargets its acceleration-limited ramp from the
+/// current setpoint, so there is nothing to coalesce here.
 async fn drive(State(app): State<Arc<App>>, Json(body): Json<DriveBody>) -> Response {
-    let now = Instant::now();
-    let cmd = DriveCmd {
-        yaw_vel: body.yaw_vel,
-        pitch_deg: body.pitch_deg,
-    };
-    let mut gate = app.drive.lock().await;
-    gate.pending = Some(cmd);
-    let release = cmd.yaw_vel == 0 && gate.yaw_vel != 0;
-    if !release
-        && gate
-            .last_sent
-            .is_some_and(|at| now.duration_since(at) < DRIVE_INTERVAL)
     {
-        return no_store(
-            (
-                StatusCode::ACCEPTED,
-                Json(json!({ "ok": true, "coalesced": true })),
-            )
-                .into_response(),
-        );
+        let mut gate = app.drive.lock().await;
+        gate.last_sent = Some(Instant::now());
+        gate.yaw_vel = body.yaw_vel;
     }
-    let cmd = gate.pending.take().expect("set above");
-    gate.last_sent = Some(now);
-    gate.yaw_vel = cmd.yaw_vel;
-    drop(gate);
-    forward_pose(app.device.drive(cmd.yaw_vel, cmd.pitch_deg).await)
+    forward_pose(app.device.drive(body.yaw_vel, body.pitch_deg).await)
 }
 
 async fn stop(State(app): State<Arc<App>>) -> Response {
@@ -618,8 +584,9 @@ async fn offer(State(app): State<Arc<App>>, Json(body): Json<OfferBody>) -> Resp
 fn forward_pose(result: anyhow::Result<Reply>) -> Response {
     match result {
         Ok(reply) => {
-            // The device coalesced the command away; the next refresh carries
-            // the same intent, so this is not an HTTP failure.
+            // Legacy firmware acknowledged a throttled command with
+            // rate_limited; treat it as accepted. Current firmware never sends
+            // it and shapes motion in its ramp instead.
             if rate_limited(&reply) {
                 return no_store(
                     (
@@ -661,40 +628,20 @@ fn no_store(mut response: Response) -> Response {
 
 pub async fn drive_watchdog(app: Arc<App>) {
     loop {
-        tokio::time::sleep(DRIVE_INTERVAL).await;
-        let now = Instant::now();
-        let action = {
+        // Only staleness is enforced now; commands themselves are not spaced.
+        tokio::time::sleep(DRIVE_STALE / 4).await;
+        let stale = {
             let mut gate = app.drive.lock().await;
-            if gate.yaw_vel != 0
-                && gate
-                    .last_sent
-                    .is_some_and(|at| now.duration_since(at) > DRIVE_STALE)
-            {
+            if gate.yaw_vel != 0 && gate.last_sent.is_some_and(|at| at.elapsed() > DRIVE_STALE) {
                 gate.last_sent = None;
                 gate.yaw_vel = 0;
-                gate.pending = None;
-                Some(None)
-            } else if gate.pending.is_some()
-                && !gate
-                    .last_sent
-                    .is_some_and(|at| now.duration_since(at) < DRIVE_INTERVAL)
-            {
-                let cmd = gate.pending.take().expect("checked above");
-                gate.last_sent = Some(now);
-                gate.yaw_vel = cmd.yaw_vel;
-                Some(Some(cmd))
+                true
             } else {
-                None
+                false
             }
         };
-        match action {
-            Some(Some(cmd)) => {
-                let _ = app.device.drive(cmd.yaw_vel, cmd.pitch_deg).await;
-            }
-            Some(None) => {
-                let _ = app.device.stop().await;
-            }
-            None => {}
+        if stale {
+            let _ = app.device.stop().await;
         }
     }
 }

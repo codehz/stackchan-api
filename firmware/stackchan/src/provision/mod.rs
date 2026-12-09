@@ -219,10 +219,7 @@ async fn handle_drive(args: &str) {
     let pitch = args.next().and_then(|value| value.parse::<f32>().ok());
 
     match (yaw_vel, pitch) {
-        (Some(yaw_vel), Some(pitch)) => match motion::drive(yaw_vel, pitch).await {
-            Ok(()) => report_pose(motion::refresh_pose().await),
-            Err(error) => println!("err: motion {error:?}"),
-        },
+        (Some(yaw_vel), Some(pitch)) => report_pose(motion::drive(yaw_vel, pitch).await),
         _ => println!("err: usage: drive <yaw_vel -1000..1000> <pitch_deg 5..85>"),
     }
 }

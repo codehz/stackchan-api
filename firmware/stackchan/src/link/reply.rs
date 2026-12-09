@@ -46,10 +46,6 @@ pub(super) fn wire_pose(pose: motion::Pose) -> Pose {
 }
 
 pub(super) fn motion_fail(error: motion::MotionError) -> Reply {
-    // Throttling is expected under load and must not spam the serial log.
-    if matches!(error, motion::MotionError::RateLimited) {
-        return Reply::Error(ErrorCode::RateLimited);
-    }
     esp_println::println!("link: motion error: {error:?}");
     Reply::Error(ErrorCode::Servo)
 }

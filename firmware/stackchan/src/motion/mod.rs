@@ -6,6 +6,13 @@
 //! loop cannot chase a stale goal. Pitch never leaves position mode and
 //! slews to the absolute target of a drive, clamped to 5°–85°.
 //!
+//! The SCSCL memory map has no writable acceleration register (address 41 is
+//! undefined; the factory acceleration at 83 is read-only), so acceleration
+//! and deceleration are shaped here: a 50 Hz task walks acceleration-limited
+//! trajectories and streams intermediate servo goals. Commands only retarget
+//! the trajectory, keeping its current setpoint and velocity, so a new drive
+//! value mid-move bends the ramp instead of snapping the head.
+//!
 //! Units: degrees at the API edge, raw steps (0..=1000) on the wire.
 //! `raw = zero + degrees * 3.2` with the official zero points yaw 460,
 //! pitch 620.
@@ -45,19 +52,24 @@ pub(crate) const RAW_MAX: u16 = 1000;
 /// sign bit of `GOAL_SPEED` in closed-loop wheel mode and is ignored here.
 /// M5's StackChan BSP (`SCSCL::WritePWM`) encodes the reverse flag the same way.
 const PWM_DIRECTION_BIT: u16 = 1 << 10;
+/// One-shot writes (hold/stop) let the position loop use its own speed.
 const MOVE_TIME_MS: u16 = 0;
-/// Position-mode speed for the absolute pitch target of a drive command.
-/// Kept low (1000 = top speed, 0 also means max) so a stick flick slews the
-/// head up/down smoothly instead of slamming to the angle.
-const DRIVE_PITCH_SPEED: u16 = 200;
+/// Interpolation step floor. The task sleeps this long and then measures the
+/// real interval, so bus time does not stretch the commanded velocity; that
+/// measured interval is also written as the servo goal time.
+const TICK_MS: u64 = 20;
+/// Acceleration of the position-mode trajectories, raw steps/s².
+const POS_ACCEL: f32 = 1600.0;
+/// Max pitch speed for a `drive` target, raw steps/s (1000 = full speed).
+/// Keeps a stick flick from slamming the head up/down.
+const DRIVE_PITCH_SPEED: f32 = 400.0;
+/// Yaw PWM slew, PWM units/s: 0 → 1000 in 250 ms.
+const YAW_VEL_ACCEL: f32 = 4000.0;
+/// Raw steps within this distance count as arrived.
+const POSE_DEADBAND: f32 = 0.5;
 /// A held velocity drive stops if no client refreshes it; a dropped viewer
 /// must not leave the head turning until someone sends `stop`.
 const DRIVE_TIMEOUT_MS: u64 = 10_000;
-/// Servo command admission: one token every 40 ms, at most two saved. The
-/// relay already spaces `drive` at 50 ms; the burst absorbs network jitter.
-/// `stop` is never limited.
-const ADMIT_INTERVAL_MS: u64 = 40;
-const ADMIT_BURST: u8 = 2;
 /// Budget for the SCS0009 boot after VM EN is asserted: measured ~680 ms past
 /// the PY32 latch before the first position read answers.
 const SERVO_BOOT_TIMEOUT: Duration = Duration::from_millis(2000);
@@ -71,8 +83,6 @@ pub enum MotionError {
     Checksum,
     /// The servo rail could not be restored after a bus fault.
     Power,
-    /// Too soon after the last admitted command; nothing was sent to the bus.
-    RateLimited,
 }
 
 #[derive(Clone, Copy)]
@@ -82,61 +92,132 @@ pub struct Pose {
     pub spinning: bool,
 }
 
+/// One position-mode axis, tracked in raw servo steps.
+///
+/// `cmd` is the setpoint last streamed to the servo, not the measured angle;
+/// retargeting from it keeps a new command continuous with the ramp already in
+/// flight. The raw goal is only written when its rounded value changes, so an
+/// idle axis costs no bus time.
+struct Axis {
+    goal: f32,
+    cmd: f32,
+    vel: f32,
+    vmax: f32,
+    active: bool,
+    /// `cmd` came from a servo read or a hold write. Until then a command must
+    /// read the present position before it can ramp from anything real.
+    known: bool,
+    written: Option<u16>,
+}
+
+impl Axis {
+    const fn unknown() -> Self {
+        Self {
+            goal: 0.0,
+            cmd: 0.0,
+            vel: 0.0,
+            vmax: 1.0,
+            active: false,
+            known: false,
+            written: None,
+        }
+    }
+
+    /// Adopt a measured position (or a hold goal) with zero velocity.
+    fn reset(&mut self, cmd: f32) {
+        self.goal = cmd;
+        self.cmd = cmd;
+        self.vel = 0.0;
+        self.active = false;
+        self.known = true;
+        self.written = None;
+    }
+
+    fn forget(&mut self) {
+        self.active = false;
+        self.vel = 0.0;
+        self.known = false;
+        self.written = None;
+    }
+
+    /// Retarget without touching the setpoint or velocity: an intermediate
+    /// command bends the ramp, it never restarts it.
+    fn aim(&mut self, goal: f32, vmax: f32) {
+        self.goal = goal;
+        self.vmax = vmax.max(1.0);
+        if (goal - self.cmd).abs() <= POSE_DEADBAND {
+            self.cmd = goal;
+            self.vel = 0.0;
+            self.active = false;
+        } else {
+            self.active = true;
+        }
+    }
+
+    /// Advance one tick and return a new raw goal when it changed.
+    ///
+    /// Constant acceleration with a braking-distance gate: full speed while
+    /// far away, then decelerate so the axis lands on the goal instead of
+    /// overshooting. A retarget behind the current motion first brakes through
+    /// zero and then accelerates the other way, because the velocity error is
+    /// clamped by `POS_ACCEL * dt`.
+    fn step(&mut self, dt: f32) -> Option<u16> {
+        if !self.active {
+            return None;
+        }
+        let err = self.goal - self.cmd;
+        let dist = err.abs();
+        if dist <= POSE_DEADBAND {
+            self.cmd = self.goal;
+            self.vel = 0.0;
+            self.active = false;
+        } else {
+            let dir = err.signum();
+            let brake = self.vel * self.vel / (2.0 * POS_ACCEL);
+            let v_target = if dist <= brake { 0.0 } else { dir * self.vmax };
+            let dv = (v_target - self.vel).clamp(-POS_ACCEL * dt, POS_ACCEL * dt);
+            self.vel += dv;
+            let next = self.cmd + self.vel * dt;
+            let next_err = self.goal - next;
+            if next_err.signum() != dir || next_err.abs() <= POSE_DEADBAND {
+                self.cmd = self.goal;
+                self.vel = 0.0;
+                self.active = false;
+            } else {
+                self.cmd = next;
+            }
+        }
+        let raw = self.cmd_raw();
+        if self.written == Some(raw) {
+            None
+        } else {
+            Some(raw)
+        }
+    }
+
+    fn cmd_raw(&self) -> u16 {
+        (self.cmd + 0.5).clamp(RAW_MIN as f32, RAW_MAX as f32) as u16
+    }
+}
+
 pub struct Motion {
     bus: Bus,
     pose: Pose,
     /// Yaw is in open-loop PWM, not position mode. Stays true after a
     /// drive-stop (PWM 0) until `look`/`home` restore limits.
     yaw_pwm: bool,
-    /// Non-zero PWM duty currently applied in wheel mode.
-    yaw_driving: bool,
-    /// Last pitch angle written to the position loop; `None` forces a rewrite
-    /// after a power cycle wiped the servo state.
-    pitch_target: Option<f32>,
+    /// Target yaw PWM velocity from the last drive (−1000…1000).
+    yaw_vel_target: i16,
+    /// Present PWM command, slewed toward the target.
+    yaw_pwm_cmd: f32,
+    /// Last encoded duty written, so a resting wheel costs no bus time.
+    yaw_pwm_sent: Option<u16>,
+    /// Position-mode trajectory for yaw (`look`/`home`).
+    yaw_pos: Axis,
+    /// Pitch is always position mode.
+    pitch: Axis,
     /// Deadline for a held yaw drive; `None` when yaw is at rest.
     drive_deadline: Option<Instant>,
-    /// Shared token bucket for discrete servo commands.
-    admit: Admit,
-}
-
-/// Token bucket for `look`/`drive`/`home`. Rejected commands never touch the
-/// bus, so a flood costs one clock read and one UDP reply.
-struct Admit {
-    tokens: u8,
-    last: Instant,
-}
-
-impl Admit {
-    fn new() -> Self {
-        Self {
-            tokens: ADMIT_BURST,
-            last: Instant::now(),
-        }
-    }
-
-    /// Consume one token if the refill interval has elapsed. `now` is the
-    /// caller's `Instant::now()`, taken under the motion lock.
-    fn take(&mut self, now: Instant) -> bool {
-        if self.tokens < ADMIT_BURST {
-            let elapsed_ms = now.saturating_duration_since(self.last).as_millis();
-            let steps = elapsed_ms / ADMIT_INTERVAL_MS;
-            if steps > 0 {
-                let add = steps.min(u64::from(ADMIT_BURST - self.tokens)) as u8;
-                self.tokens += add;
-                self.last += Duration::from_millis(u64::from(add) * ADMIT_INTERVAL_MS);
-                if self.tokens == ADMIT_BURST {
-                    self.last = now;
-                }
-            }
-        } else {
-            self.last = now;
-        }
-        if self.tokens == 0 {
-            return false;
-        }
-        self.tokens -= 1;
-        true
-    }
 }
 
 static STORE: Exclusive<Motion> = Exclusive::new();
@@ -158,8 +239,8 @@ pub async fn look(yaw_deg: f32, pitch_deg: f32, speed: u16) -> Result<Pose, Moti
     with_motion(async |motion| motion.look(yaw_deg, pitch_deg, speed).await).await
 }
 
-/// Continuous yaw velocity plus an absolute pitch target.
-pub async fn drive(yaw_vel: i16, pitch_deg: f32) -> Result<(), MotionError> {
+/// Smoothly retarget the yaw wheel velocity and the absolute pitch angle.
+pub async fn drive(yaw_vel: i16, pitch_deg: f32) -> Result<Pose, MotionError> {
     with_motion(async |motion| motion.drive(yaw_vel, pitch_deg).await).await
 }
 
@@ -214,40 +295,28 @@ pub async fn restore_after_power_cycle() -> Result<(), MotionError> {
     .await
 }
 
-/// Stops a drive that no client has refreshed, so a crashed viewer cannot keep
-/// the head turning into its cable or a mechanical stop.
+/// Drives the interpolation and the held-drive watchdog.
+///
+/// The sleep is a floor, not a period: the real interval is measured so bus
+/// transactions (each write drains for a few ms) do not slow the commanded
+/// velocity. When nothing is moving the tick only takes the lock and returns.
 #[embassy_executor::task]
-pub async fn drive_watchdog_task() -> ! {
+pub async fn motion_task() -> ! {
+    let mut last = Instant::now();
     loop {
-        Timer::after(Duration::from_millis(500)).await;
+        Timer::after(Duration::from_millis(TICK_MS)).await;
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(last).as_micros() as f32 / 1_000_000.0;
+        last = now;
         let mut guard = STORE.lock().await;
         let Some(motion) = guard.get() else {
             continue;
         };
-        let expired = motion.driving()
-            && motion
-                .drive_deadline
-                .is_some_and(|deadline| Instant::now() >= deadline);
-        if expired {
-            println!("motion: drive watchdog stopped the head");
-            if let Err(error) = motion.stop().await {
-                println!("motion: watchdog stop failed: {error:?}");
-            }
-        }
+        motion.tick(dt.clamp(0.005, 0.100)).await;
     }
 }
 
 impl Motion {
-    /// Admit one discrete servo command. `stop` bypasses this and can always
-    /// halt the head.
-    fn admit(&mut self) -> Result<(), MotionError> {
-        if self.admit.take(Instant::now()) {
-            Ok(())
-        } else {
-            Err(MotionError::RateLimited)
-        }
-    }
-
     fn new(uart: Uart<'static, Async>) -> Self {
         Self {
             bus: Bus::new(uart),
@@ -257,10 +326,12 @@ impl Motion {
                 spinning: false,
             },
             yaw_pwm: false,
-            yaw_driving: false,
-            pitch_target: None,
+            yaw_vel_target: 0,
+            yaw_pwm_cmd: 0.0,
+            yaw_pwm_sent: None,
+            yaw_pos: Axis::unknown(),
+            pitch: Axis::unknown(),
             drive_deadline: None,
-            admit: Admit::new(),
         }
     }
 
@@ -282,26 +353,22 @@ impl Motion {
                     pose.yaw_deg, pose.pitch_deg
                 );
                 hud::set_pose(pose.yaw_deg, pose.pitch_deg, false);
-                let _ = self
-                    .bus
-                    .write_position(
-                        YAW_SERVO_ID,
-                        angle_to_raw(pose.yaw_deg, YAW_ZERO_RAW),
-                        MOVE_TIME_MS,
-                        0,
-                    )
-                    .await;
+                let yaw_raw = angle_to_raw(pose.yaw_deg, YAW_ZERO_RAW);
                 let pitch = pose.pitch_deg.clamp(PITCH_MIN_DEG, PITCH_MAX_DEG);
+                let pitch_raw = angle_to_raw(pitch, PITCH_ZERO_RAW);
                 let _ = self
                     .bus
-                    .write_position(
-                        PITCH_SERVO_ID,
-                        angle_to_raw(pitch, PITCH_ZERO_RAW),
-                        MOVE_TIME_MS,
-                        0,
-                    )
+                    .write_position(YAW_SERVO_ID, yaw_raw, MOVE_TIME_MS, 0)
                     .await;
-                self.pitch_target = Some(pitch);
+                let _ = self
+                    .bus
+                    .write_position(PITCH_SERVO_ID, pitch_raw, MOVE_TIME_MS, 0)
+                    .await;
+                self.yaw_pos.reset(f32::from(yaw_raw));
+                self.yaw_pos.written = Some(yaw_raw);
+                self.pitch.reset(f32::from(pitch_raw));
+                self.pitch.written = Some(pitch_raw);
+                self.pose.pitch_deg = pitch;
             }
             Err(error) => println!("motion: servo read failed: {error:?}"),
         }
@@ -313,134 +380,238 @@ impl Motion {
         pitch_deg: f32,
         speed: u16,
     ) -> Result<Pose, MotionError> {
-        self.admit()?;
         let yaw = clamp_yaw(yaw_deg);
         let pitch = clamp_pitch(pitch_deg);
-        let speed = speed.min(1000);
+        let vmax = look_speed_vmax(speed);
+        let yaw_raw = angle_to_raw(yaw, YAW_ZERO_RAW);
+        let pitch_raw = angle_to_raw(pitch, PITCH_ZERO_RAW);
 
         for attempt in 0..3 {
             if self.yaw_pwm {
                 self.bus.set_position_mode(YAW_SERVO_ID).await?;
                 self.yaw_pwm = false;
+                self.yaw_pwm_cmd = 0.0;
+                self.yaw_pwm_sent = None;
+                self.yaw_pos.forget();
             }
-            self.yaw_driving = false;
-            self.write_look(yaw, pitch, speed).await?;
-            self.pitch_target = Some(pitch);
+            self.yaw_vel_target = 0;
+            self.drive_deadline = None;
+            if !self.yaw_pos.known {
+                // Coming from wheel mode (or a failed bring-up): the measured
+                // angle is the only honest starting point, and the hold write
+                // stops the position loop from chasing the previous goal.
+                let raw = self
+                    .read_u16_checked(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
+                    .await?;
+                self.bus
+                    .write_position(YAW_SERVO_ID, raw, MOVE_TIME_MS, 0)
+                    .await?;
+                self.yaw_pos.reset(f32::from(raw));
+                self.yaw_pos.written = Some(raw);
+                self.pose.yaw_deg = raw_to_angle(raw, YAW_ZERO_RAW);
+            }
+            if !self.pitch.known {
+                let raw = self
+                    .read_u16_checked(PITCH_SERVO_ID, scs::ADDR_PRESENT_POSITION)
+                    .await?;
+                self.pitch.reset(f32::from(raw));
+                self.pitch.written = Some(raw);
+                self.pose.pitch_deg = raw_to_angle(raw, PITCH_ZERO_RAW);
+            }
+
+            self.yaw_pos.aim(f32::from(yaw_raw), vmax);
+            self.pitch.aim(f32::from(pitch_raw), vmax);
             match self.verify_bus().await {
                 Ok(false) => break,
-                // The read re-enabled the servo rail, so the moves above were
-                // applied to powered-off servos and must be repeated.
+                // The read re-enabled the servo rail, so the trajectory state
+                // above was applied to powered-off servos and must be redone.
                 Ok(true) if attempt < 2 => continue,
                 Ok(true) => return Err(MotionError::Power),
                 Err(error) => return Err(error),
             }
         }
 
-        self.drive_deadline = None;
         self.pose.yaw_deg = yaw;
         self.pose.pitch_deg = pitch;
         self.sync_driving();
         Ok(self.snapshot())
     }
 
-    async fn write_look(&mut self, yaw: f32, pitch: f32, speed: u16) -> Result<(), MotionError> {
-        self.bus
-            .write_position(
-                YAW_SERVO_ID,
-                angle_to_raw(yaw, YAW_ZERO_RAW),
-                MOVE_TIME_MS,
-                speed,
-            )
-            .await?;
-        self.bus
-            .write_position(
-                PITCH_SERVO_ID,
-                angle_to_raw(pitch, PITCH_ZERO_RAW),
-                MOVE_TIME_MS,
-                speed,
-            )
-            .await
-    }
-
-    /// Continuous drive: yaw velocity `-1000..=1000` on open-loop PWM and an
-    /// absolute pitch target clamped to 5°–85°. Zero yaw coasts the wheel and
-    /// leaves pitch at its target; the pitch loop is only rewritten when the
-    /// target changes.
-    pub async fn drive(&mut self, yaw_vel: i16, pitch_deg: f32) -> Result<(), MotionError> {
-        self.admit()?;
+    /// Retarget yaw velocity and the absolute pitch angle. The wheel velocity
+    /// is slewed in the tick task, so consecutive drive commands (even at
+    /// pointer-event rate) bend the ramp instead of stepping the PWM duty.
+    pub async fn drive(&mut self, yaw_vel: i16, pitch_deg: f32) -> Result<Pose, MotionError> {
         let yaw_vel = yaw_vel.clamp(-1000, 1000);
         let pitch = clamp_pitch(pitch_deg);
+        let pitch_raw = angle_to_raw(pitch, PITCH_ZERO_RAW);
 
         for attempt in 0..3 {
-            self.apply_yaw_vel(yaw_vel).await?;
-            self.apply_pitch_target(pitch).await?;
-            match self.verify_bus().await {
-                Ok(false) => {
-                    if yaw_vel == 0 {
-                        self.drive_deadline = None;
-                        self.sync_driving();
-                    } else {
-                        self.arm_drive();
+            if !self.pitch.known {
+                let raw = self
+                    .read_u16_checked(PITCH_SERVO_ID, scs::ADDR_PRESENT_POSITION)
+                    .await?;
+                self.pitch.reset(f32::from(raw));
+                self.pitch.written = Some(raw);
+            }
+            if yaw_vel != 0 {
+                // A wheel command supersedes a yaw position trajectory.
+                self.yaw_pos.active = false;
+                if !self.yaw_pwm {
+                    // Mark the mode before the EEPROM switch. If this future
+                    // is cancelled half-way, `look` still restores position
+                    // mode instead of writing a position into wheel mode.
+                    self.yaw_pwm = true;
+                    self.yaw_pwm_cmd = 0.0;
+                    self.yaw_pwm_sent = None;
+                    if let Err(error) = self.bus.set_pwm_mode(YAW_SERVO_ID).await {
+                        self.yaw_pwm = false;
+                        return Err(error);
                     }
-                    return Ok(());
                 }
+                self.yaw_vel_target = yaw_vel;
+                self.drive_deadline =
+                    Some(Instant::now() + Duration::from_millis(DRIVE_TIMEOUT_MS));
+            } else {
+                // Do not switch modes when only the pitch target changed.
+                self.yaw_vel_target = 0;
+                self.drive_deadline = None;
+            }
+            self.pitch.aim(f32::from(pitch_raw), DRIVE_PITCH_SPEED);
+
+            match self.verify_bus().await {
+                Ok(false) => break,
                 Ok(true) if attempt < 2 => continue,
                 Ok(true) => return Err(MotionError::Power),
                 Err(error) => return Err(error),
             }
         }
-        Err(MotionError::Power)
+
+        self.pose.pitch_deg = pitch;
+        self.sync_driving();
+        Ok(self.snapshot())
     }
 
-    async fn apply_yaw_vel(&mut self, yaw_vel: i16) -> Result<(), MotionError> {
-        if yaw_vel == 0 {
-            if self.yaw_driving {
-                self.stop_yaw_drive().await?;
+    /// One interpolation step: stream changed position goals, slew the yaw
+    /// wheel toward its target, then service the held-drive watchdog.
+    async fn tick(&mut self, dt: f32) {
+        if self
+            .drive_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            println!("motion: drive watchdog stopped the head");
+            if let Err(error) = self.stop().await {
+                println!("motion: watchdog stop failed: {error:?}");
             }
-            return Ok(());
+            return;
         }
-        let encoded = encode_pwm(yaw_vel);
-        if !self.yaw_pwm {
-            // Mark the mode before the EEPROM switch. If this future is
-            // cancelled half-way, `look` still restores position mode
-            // instead of writing a position into wheel mode.
-            self.yaw_pwm = true;
-            if let Err(error) = self.bus.set_pwm_mode(YAW_SERVO_ID).await {
-                self.yaw_pwm = false;
-                return Err(error);
+
+        let yaw_position = !self.yaw_pwm && self.yaw_pos.active;
+        let wheel =
+            self.yaw_pwm && (self.yaw_vel_target != 0 || self.yaw_pwm_cmd.abs() >= POSE_DEADBAND);
+        if !yaw_position && !self.pitch.active && !wheel {
+            return;
+        }
+
+        let mut failed = false;
+        // Intermediate goals carry speed 0 and the measured tick length as the
+        // servo goal time, which makes the time register authoritative and
+        // eases the shaft between setpoints instead of sprinting to each one.
+        let goal_time_ms = (dt * 1000.0) as u16;
+        if yaw_position && let Some(raw) = self.yaw_pos.step(dt) {
+            match self
+                .bus
+                .write_position(YAW_SERVO_ID, raw, goal_time_ms, 0)
+                .await
+            {
+                Ok(()) => self.yaw_pos.written = Some(raw),
+                Err(error) => {
+                    println!("motion: yaw ramp write failed: {error:?}");
+                    failed = true;
+                }
             }
         }
-        self.bus
-            .write_u16(YAW_SERVO_ID, scs::ADDR_GOAL_TIME, encoded)
-            .await?;
-        self.yaw_driving = true;
-        Ok(())
+        if !failed && let Some(raw) = self.pitch.step(dt) {
+            match self
+                .bus
+                .write_position(PITCH_SERVO_ID, raw, goal_time_ms, 0)
+                .await
+            {
+                Ok(()) => self.pitch.written = Some(raw),
+                Err(error) => {
+                    println!("motion: pitch ramp write failed: {error:?}");
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            self.abort_ramps();
+            return;
+        }
+
+        if self.yaw_pwm {
+            self.step_yaw_wheel(dt).await;
+        }
+
+        if self.yaw_pos.known && !self.yaw_pwm {
+            self.pose.yaw_deg = raw_to_angle(self.yaw_pos.cmd_raw(), YAW_ZERO_RAW);
+        }
+        if self.pitch.known {
+            self.pose.pitch_deg = raw_to_angle(self.pitch.cmd_raw(), PITCH_ZERO_RAW);
+        }
+        self.sync_driving();
     }
 
-    async fn apply_pitch_target(&mut self, pitch: f32) -> Result<(), MotionError> {
-        if self.pitch_target == Some(pitch) {
-            return Ok(());
+    async fn step_yaw_wheel(&mut self, dt: f32) {
+        let target = f32::from(self.yaw_vel_target);
+        let dv = (target - self.yaw_pwm_cmd).clamp(-YAW_VEL_ACCEL * dt, YAW_VEL_ACCEL * dt);
+        self.yaw_pwm_cmd += dv;
+        if target == 0.0 && self.yaw_pwm_cmd.abs() < POSE_DEADBAND {
+            self.yaw_pwm_cmd = 0.0;
         }
-        self.bus
-            .write_position(
-                PITCH_SERVO_ID,
-                angle_to_raw(pitch, PITCH_ZERO_RAW),
-                MOVE_TIME_MS,
-                DRIVE_PITCH_SPEED,
-            )
-            .await?;
-        self.pitch_target = Some(pitch);
-        Ok(())
+        let duty = encode_pwm(round_signed(self.yaw_pwm_cmd));
+        if self.yaw_pwm_sent != Some(duty) {
+            match self
+                .bus
+                .write_u16(YAW_SERVO_ID, scs::ADDR_GOAL_TIME, duty)
+                .await
+            {
+                Ok(()) => self.yaw_pwm_sent = Some(duty),
+                Err(error) => {
+                    println!("motion: yaw pwm write failed: {error:?}");
+                    self.abort_ramps();
+                    return;
+                }
+            }
+        }
+        if self.yaw_pwm_cmd == 0.0 && target == 0.0 {
+            // Settle: one read gives the HUD and health an honest angle. Wheel
+            // mode is kept, so the position loop cannot chase a stale goal.
+            match self
+                .bus
+                .read_u16(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
+                .await
+            {
+                Ok(raw) => {
+                    self.pose.yaw_deg = raw_to_angle(raw, YAW_ZERO_RAW);
+                    self.yaw_pos.reset(f32::from(raw));
+                }
+                Err(error) => println!("motion: yaw rest read failed: {error:?}"),
+            }
+        }
     }
 
     pub async fn stop(&mut self) -> Result<Pose, MotionError> {
-        if self.yaw_driving {
-            self.stop_yaw_drive().await?;
-        }
-        // Halt any pitch slew at the present angle; this also proves the bus
-        // answers when nothing was driving.
-        self.stop_pitch().await?;
         self.drive_deadline = None;
+        self.yaw_vel_target = 0;
+        self.pitch.active = false;
+
+        if self.yaw_pwm {
+            self.stop_yaw_drive().await?;
+        } else if self.yaw_pos.active {
+            self.stop_yaw_position().await?;
+        }
+
+        self.stop_pitch().await?;
         self.sync_driving();
         Ok(self.snapshot())
     }
@@ -453,48 +624,64 @@ impl Motion {
     /// toward that stale goal. Continuous drive should coast; `look`/`home`
     /// are the ones that switch back to the position loop.
     async fn stop_yaw_drive(&mut self) -> Result<(), MotionError> {
+        self.yaw_vel_target = 0;
+        self.yaw_pwm_cmd = 0.0;
+        self.yaw_pwm_sent = Some(0);
         self.bus
             .write_u16(YAW_SERVO_ID, scs::ADDR_GOAL_TIME, 0)
             .await?;
-        self.yaw_driving = false;
         let raw = self
             .read_u16_checked(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
             .await?;
+        self.pose.yaw_deg = raw_to_angle(raw, YAW_ZERO_RAW);
+        self.yaw_pos.reset(f32::from(raw));
+        Ok(())
+    }
+
+    /// Halt a position-mode look ramp at the measured angle.
+    async fn stop_yaw_position(&mut self) -> Result<(), MotionError> {
+        let raw = self
+            .read_u16_checked(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
+            .await?;
+        self.bus
+            .write_position(YAW_SERVO_ID, raw, MOVE_TIME_MS, 0)
+            .await?;
+        self.yaw_pos.reset(f32::from(raw));
+        self.yaw_pos.written = Some(raw);
         self.pose.yaw_deg = raw_to_angle(raw, YAW_ZERO_RAW);
         Ok(())
     }
 
     async fn stop_pitch(&mut self) -> Result<(), MotionError> {
-        let current = self
+        let raw = self
             .read_u16_checked(PITCH_SERVO_ID, scs::ADDR_PRESENT_POSITION)
-            .await
-            .map(|raw| raw_to_angle(raw, PITCH_ZERO_RAW))?;
-        let current = clamp_pitch(current);
-        self.bus
-            .write_position(
-                PITCH_SERVO_ID,
-                angle_to_raw(current, PITCH_ZERO_RAW),
-                MOVE_TIME_MS,
-                0,
-            )
             .await?;
-        self.pose.pitch_deg = current;
-        self.pitch_target = Some(current);
+        self.bus
+            .write_position(PITCH_SERVO_ID, raw, MOVE_TIME_MS, 0)
+            .await?;
+        self.pitch.reset(f32::from(raw));
+        self.pitch.written = Some(raw);
+        self.pose.pitch_deg = raw_to_angle(raw, PITCH_ZERO_RAW);
         Ok(())
     }
 
     fn driving(&self) -> bool {
-        self.yaw_driving
-    }
-
-    fn arm_drive(&mut self) {
-        self.drive_deadline = Some(Instant::now() + Duration::from_millis(DRIVE_TIMEOUT_MS));
-        self.sync_driving();
+        self.yaw_pwm && (self.yaw_vel_target != 0 || self.yaw_pwm_cmd.abs() >= POSE_DEADBAND)
     }
 
     fn sync_driving(&mut self) {
         self.pose.spinning = self.driving();
         hud::set_pose(self.pose.yaw_deg, self.pose.pitch_deg, self.pose.spinning);
+    }
+
+    /// A ramp write failed. Do not hammer the bus inside the tick: leave a
+    /// deadline in the past so the next tick runs the normal `stop` path,
+    /// which can recover the servo rail once.
+    fn abort_ramps(&mut self) {
+        self.yaw_pos.active = false;
+        self.pitch.active = false;
+        self.yaw_vel_target = 0;
+        self.drive_deadline = Some(Instant::now());
     }
 
     /// Live pose with a single bus-fault recovery attempt.
@@ -527,7 +714,15 @@ impl Motion {
     fn store_pose(&mut self, yaw_raw: u16, pitch_raw: u16) {
         self.pose.yaw_deg = raw_to_angle(yaw_raw, YAW_ZERO_RAW);
         self.pose.pitch_deg = raw_to_angle(pitch_raw, PITCH_ZERO_RAW);
-        hud::set_pose(self.pose.yaw_deg, self.pose.pitch_deg, self.pose.spinning);
+        // Re-seed a resting axis from the measurement; a running trajectory
+        // keeps its own setpoint so the next tick does not step backwards.
+        if !self.yaw_pwm && !self.yaw_pos.active {
+            self.yaw_pos.reset(f32::from(yaw_raw));
+        }
+        if !self.pitch.active {
+            self.pitch.reset(f32::from(pitch_raw));
+        }
+        hud::set_pose(self.pose.yaw_deg, self.pose.pitch_deg, self.driving());
     }
 
     /// Reads a register, re-asserting servo power once if the line is dead.
@@ -543,19 +738,30 @@ impl Motion {
     }
 
     /// Confirms the bus answers. Returns `true` when the read had to power
-    /// the servos back on, meaning the caller's previous write was lost.
+    /// the servos back on, meaning the caller's previous writes were lost.
     async fn verify_bus(&mut self) -> Result<bool, MotionError> {
         match self
             .bus
             .read_u16(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
             .await
         {
-            Ok(_) => Ok(false),
+            Ok(raw) => {
+                self.pose.yaw_deg = raw_to_angle(raw, YAW_ZERO_RAW);
+                if !self.yaw_pwm && !self.yaw_pos.active {
+                    self.yaw_pos.reset(f32::from(raw));
+                }
+                Ok(false)
+            }
             Err(MotionError::Uart | MotionError::Timeout) => {
                 let cycled = self.recover_bus().await?;
-                self.bus
+                let raw = self
+                    .bus
                     .read_u16(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
                     .await?;
+                self.pose.yaw_deg = raw_to_angle(raw, YAW_ZERO_RAW);
+                if !self.yaw_pwm && !self.yaw_pos.active {
+                    self.yaw_pos.reset(f32::from(raw));
+                }
                 Ok(cycled)
             }
             Err(error) => Err(error),
@@ -628,10 +834,11 @@ impl Motion {
     async fn reseat_after_cycle(&mut self) -> Result<(), MotionError> {
         // The servos power-cycled, so mode, torque and goals are gone.
         self.yaw_pwm = false;
-        self.yaw_driving = false;
-        self.pitch_target = None;
-        self.drive_deadline = None;
+        self.yaw_vel_target = 0;
+        self.yaw_pwm_cmd = 0.0;
+        self.yaw_pwm_sent = None;
         self.pose.spinning = false;
+        self.drive_deadline = None;
         for id in [YAW_SERVO_ID, PITCH_SERVO_ID] {
             self.bus.configure_servo(id).await?;
         }
@@ -657,13 +864,18 @@ impl Motion {
                 .bus
                 .write_position(PITCH_SERVO_ID, pitch_raw, MOVE_TIME_MS, 0)
                 .await;
-            self.pitch_target = Some(clamp_pitch(self.pose.pitch_deg));
+            self.yaw_pos.reset(f32::from(yaw_raw));
+            self.yaw_pos.written = Some(yaw_raw);
+            self.pitch.reset(f32::from(pitch_raw));
+            self.pitch.written = Some(pitch_raw);
             hud::set_pose(self.pose.yaw_deg, self.pose.pitch_deg, false);
             println!(
                 "motion: servo power restored yaw={:.1} pitch={:.1}",
                 self.pose.yaw_deg, self.pose.pitch_deg
             );
         } else {
+            self.yaw_pos.forget();
+            self.pitch.forget();
             println!("motion: servo power restored, position read failed");
         }
         Ok(())
@@ -679,8 +891,11 @@ impl Motion {
             .write_u16(YAW_SERVO_ID, scs::ADDR_GOAL_TIME, 0)
             .await;
         self.yaw_pwm = false;
-        self.yaw_driving = false;
-        self.pitch_target = None;
+        self.yaw_vel_target = 0;
+        self.yaw_pwm_cmd = 0.0;
+        self.yaw_pwm_sent = None;
+        self.yaw_pos.forget();
+        self.pitch.forget();
         self.pose.spinning = false;
         self.drive_deadline = None;
 
@@ -751,6 +966,25 @@ fn clamp_yaw(degrees: f32) -> f32 {
 
 fn clamp_pitch(degrees: f32) -> f32 {
     degrees.clamp(PITCH_MIN_DEG, PITCH_MAX_DEG)
+}
+
+/// `look` speed is raw steps/s, the same unit as the servo goal-speed
+/// register; 0 keeps its old "maximum speed" meaning.
+fn look_speed_vmax(speed: u16) -> f32 {
+    if speed == 0 {
+        1000.0
+    } else {
+        f32::from(speed.min(1000))
+    }
+}
+
+/// `f32::round` is std-only; cast truncates toward zero, so bias before it.
+fn round_signed(value: f32) -> i16 {
+    if value >= 0.0 {
+        (value + 0.5) as i16
+    } else {
+        (value - 0.5) as i16
+    }
 }
 
 fn encode_pwm(velocity: i16) -> u16 {

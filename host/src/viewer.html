@@ -141,6 +141,8 @@ const STICK_DEAD = 0.08;
 const YAW_MAX = 1000;
 const PITCH_MIN = 5;
 const PITCH_MAX = 85;
+// The stick posts at this cadence; the firmware ramps between targets, so
+// this is UI pacing, not a command throttle.
 const DRIVE_INTERVAL = 50;
 let stickHeld = false;
 let stickTimer = null;
@@ -193,7 +195,7 @@ function releaseStick() {
   if (stickTimer) { clearInterval(stickTimer); stickTimer = null; }
   desiredYaw = 0;
   setKnob(0, pitchToNy(desiredPitch));
-  // 松开必须立即生效，绕过中继的 50 ms 合并窗口。
+  // 松开立即发送；设备会把它当作目标速度 0 平滑减速。
   sentYaw = 0;
   sentPitch = desiredPitch;
   postDrive(0, desiredPitch);
