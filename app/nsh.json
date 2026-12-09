@@ -13,6 +13,7 @@
       "media": ["microphone"]
     },
     "clipboard": true,
-    "picker": true
+    "picker": true,
+    "windows": true
   }
 }

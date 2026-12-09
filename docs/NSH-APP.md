@@ -144,6 +144,8 @@ app TSX           → stackchan-native（nshm specifier）
 
 `nsh-core` 版本锁到本机 `nsh` 0.8.1 带的那套，不自行抬。
 
+根节点是 `<Window>`，`nsh.json` `"capabilities"` 必须含 `"windows": true`：首个窗口同样要授权，缺失时启动即报 `windows of the app's own are not granted by capabilities.windows`。
+
 ### 6.1 运行时桥
 
 NSH `spawn` 不是 tokio。nshm 进程内 **一个** 多线程 `tokio::Runtime`（`OnceLock`）：
