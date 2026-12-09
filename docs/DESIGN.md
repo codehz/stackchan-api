@@ -237,6 +237,8 @@ flowchart LR
 
 两轴速度各 −1000…1000，与摇杆同尺度。`yaw_vel` 走偏航 PWM（可转圈）；`pitch_vel` 只改俯仰，固件在位置模式把目标写成 5° 或 85°、速度为 `|pitch_vel|`，到限位即停。某一轴为 0 只停该轴；两轴都 0 等价 `stop`。`spinning` 在任一轴仍在驱动时为 true。非零 `spin` 须在 10 s 内再次 `spin` 续期，否则固件看门狗 `stop`。`look` / `home` 取消两轴速度。
 
+偏航符号与 M5Stack 官方 StackChan 约定一致：`yaw_deg` 与 `yaw_vel` 正值都是机器人**左侧**（俯视逆时针），负值是**右侧**（顺时针）。`yaw_deg` 是相对出厂零点 raw 460 的绝对舵机角（`raw = 460 + 3.2·deg`），不是累计航向；PWM 连续转后读回的只是当前位置（raw 0…1000），不能当连续角度积分。PWM 方向位在 `GOAL_TIME` 的 bit 10，不是 bit 15。
+
 `rgb` 的 r/g/b 与 HTML color picker 同空间（sRGB 编码）。WS2812 PWM 是线性光；固件按 IEC 61966-2-1 EOTF 转线性，再量化到 RGB565。中继原样转发，不改字节。
 
 health 体：`uptime_ms:u64`、`present:u8`、`state:u8`，再按 `present` 从低位紧排存在的字段——bit0 SSID（`u8` 长度 1..32 + 原始字节）、bit1 IPv4（网络序四字节）、bit2 RSSI（`i16`）、bit3 battery_mv（`u16`）、bit4 pose（同 `81` 的三字段）。缺失项不占位：无任何字段时 body 15 字节，全满且 32 字节 SSID 时 65 字节。`state`：bit0 camera_ok、bit1 uplink、bit2 ptt、bit3 camera_power、bit4 audio_power、bit5 screen_on、bit6 servos。

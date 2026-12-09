@@ -9,6 +9,11 @@
 //! Units: degrees at the API edge, raw steps (0..=1000) on the wire.
 //! `raw = zero + degrees * 3.2` with the official zero points yaw 460,
 //! pitch 620.
+//!
+//! Yaw signs follow M5Stack's StackChan convention: positive is the servo's
+//! increasing-position direction, documented as "turn left" (counter-clockwise
+//! seen from above); negative is "turn right" (clockwise). `spin` uses the same
+//! sign for PWM: positive CCW, negative CW.
 
 mod scs;
 
@@ -36,7 +41,10 @@ const RAW_PER_DEGREE: f32 = 3.2;
 const RAW_MIN: u16 = 0;
 pub(crate) const RAW_MAX: u16 = 1000;
 
-const PWM_DIRECTION_BIT: u16 = 1 << 15;
+/// SCSCL PWM mode takes the direction in bit 10 of `GOAL_TIME`; bit 15 is the
+/// sign bit of `GOAL_SPEED` in closed-loop wheel mode and is ignored here.
+/// M5's StackChan BSP (`SCSCL::WritePWM`) encodes the reverse flag the same way.
+const PWM_DIRECTION_BIT: u16 = 1 << 10;
 const MOVE_TIME_MS: u16 = 0;
 /// A held velocity drive stops if no client refreshes it; a dropped viewer
 /// must not leave the head turning until someone sends `stop`.
