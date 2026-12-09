@@ -196,7 +196,7 @@ pub fn set_servos(on: bool) {
 pub async fn hud_task(mut display: LcdDisplay) -> ! {
     LAST_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
     let mut frame = 0u32;
-    let mut last = [Line::new(); 5];
+    let mut last = [LcdLine::new(); 5];
     let mut screen_cleared = false;
     loop {
         if frame.is_multiple_of(BATTERY_EVERY_FRAMES) {
@@ -245,7 +245,7 @@ async fn apply_backlight() {
 pub async fn serial_status_task() -> ! {
     loop {
         let status = snapshot();
-        let mut line = Line::new();
+        let mut line = SerialLine::new();
         match status.ip {
             Some(ip) => {
                 let _ = write!(&mut line, "ip={ip}");
@@ -277,17 +277,17 @@ pub async fn serial_status_task() -> ! {
 fn render(
     display: &mut LcdDisplay,
     status: &Status,
-    last: &mut [Line; 5],
+    last: &mut [LcdLine; 5],
     screen_cleared: &mut bool,
 ) {
     static DRAW_FAILED_LOGGED: AtomicBool = AtomicBool::new(false);
 
     let mut lines = [
-        Line::new(),
-        Line::new(),
-        Line::new(),
-        Line::new(),
-        Line::new(),
+        LcdLine::new(),
+        LcdLine::new(),
+        LcdLine::new(),
+        LcdLine::new(),
+        LcdLine::new(),
     ];
 
     match status.ip {
@@ -373,7 +373,7 @@ fn render(
     *last = lines;
 }
 
-fn draw_lines(display: &mut LcdDisplay, lines: &[Line; 5]) {
+fn draw_lines(display: &mut LcdDisplay, lines: &[LcdLine; 5]) {
     let mut y = LINE_BASE_Y;
     for line in lines {
         draw_line(display, line, y);
@@ -381,7 +381,7 @@ fn draw_lines(display: &mut LcdDisplay, lines: &[Line; 5]) {
     }
 }
 
-fn draw_line(display: &mut LcdDisplay, line: &Line, baseline_y: i32) {
+fn draw_line(display: &mut LcdDisplay, line: &LcdLine, baseline_y: i32) {
     let style = MonoTextStyle::new(&FONT_6X10, Rgb565::WHITE);
     let _ = Text::new(line.as_str(), Point::new(LINE_X, baseline_y), style).draw(display);
 }
@@ -403,16 +403,24 @@ fn flag(value: Option<bool>) -> &'static str {
     }
 }
 
+/// LCD line: 320 px at 6 px per glyph, with margin.
+const LCD_LINE_LEN: usize = 48;
+/// Serial status line: must hold `ip=… yaw=… pitch=… spinning=… batt=…`.
+const SERIAL_LINE_LEN: usize = 96;
+
 #[derive(Clone, Copy, PartialEq)]
-struct Line {
-    bytes: [u8; 48],
+struct Line<const N: usize> {
+    bytes: [u8; N],
     len: usize,
 }
 
-impl Line {
+type LcdLine = Line<LCD_LINE_LEN>;
+type SerialLine = Line<SERIAL_LINE_LEN>;
+
+impl<const N: usize> Line<N> {
     const fn new() -> Self {
         Self {
-            bytes: [0; 48],
+            bytes: [0; N],
             len: 0,
         }
     }
@@ -422,7 +430,7 @@ impl Line {
     }
 }
 
-impl core::fmt::Write for Line {
+impl<const N: usize> core::fmt::Write for Line<N> {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
         let end = self.len + text.len();
         if end > self.bytes.len() {
