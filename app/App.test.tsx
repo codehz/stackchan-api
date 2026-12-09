@@ -107,3 +107,19 @@ test("wide layout keeps controls beside the preview", async () => {
   expect(controls).not.toBeNull();
   expect(preview!.x + preview!.width).toBeLessThanOrEqual(controls!.x);
 });
+
+test("preview actions sit below the picture", async () => {
+  for (const size of [
+    { width: 390, height: 844 },
+    { width: 1280, height: 800 },
+  ]) {
+    const app = await open("./App.tsx", size);
+    const stage = app.layout("id:preview-stage");
+    const actions = app.layout("id:preview-actions");
+    expect(stage).not.toBeNull();
+    expect(actions).not.toBeNull();
+    expect(stage!.y + stage!.height).toBeLessThanOrEqual(actions!.y);
+    expect(actions!.x).toBeGreaterThanOrEqual(stage!.x);
+    expect(actions!.x + actions!.width).toBeLessThanOrEqual(stage!.x + stage!.width + 1);
+  }
+});

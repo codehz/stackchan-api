@@ -184,7 +184,7 @@ Rust `#[component]`，不是 TSX `<Image src={blob}>`。
 
 1. 订阅 `Device::subscribe_jpeg`。
 2. 后台解码 JPEG → 8-bit 直通 RGBA（`image` crate，host 已用）。QVGA：320×240×4 ≈ 300 KiB；只保留最新一帧 `Arc<[u8]>`。
-3. 两层稳定 `image(ImageSrc::rgba)`：新帧写到下层，`on_load` 后再抬升。Linux 每次 rgba 都是新 URI，换 `src` 会先清纹理；`dynamic()` 换图会拆装 widget。不用 GPU view（Linux 兼容差），不用 canvas（`draw_image` 只有 URI，带不走 RGBA）。
+3. 两层稳定 `image(ImageSrc::rgba)`：新帧写到下层，`on_load` 后再抬升。`object-fit: contain`，槽位与帧比例不一致时留边，不裁切。Linux 每次 rgba 都是新 URI，换 `src` 会先清纹理；`dynamic()` 换图会拆装 widget。不用 GPU view（Linux 兼容差），不用 canvas（`draw_image` 只有 URI，带不走 RGBA）。
 4. 无帧：两层都清空，占位底，不留上一张过期图（`set_jpeg_live(false)` 时清空）。
 
 快照不进 `LiveJpeg`：`still()` 的 VGA 字节给 TSX 另开预览（一次性，可用临时 `ImageSrc` 或写 cache 文件）。直播 DMA 在 `still` 期间会停，组件应显示「拍照中」。
@@ -236,10 +236,10 @@ nsh 进程是 **唯一** hop 对端，没有 WebRTC peer 计数。nshm 维护与
 窗口是相机 App 的骨架，不是调试面板的移植：
 
 - 顶栏：设备名、连接点（`Online` / `Connecting` / `Offline`）、host/IP/RSSI 摘要、设置弹层（host 输入与连接/断开）。
-- 预览是主内容：`LiveJpeg` 占满预览区，底部半透明操作条（Snapshot / 按住 PTT / Mute），状态角标浮在画面上。
-- 宽屏（≥ 860 pt）：左预览、右 380 pt 控制栏。窄屏：4:3 预览在上，控制栏在下并自行滚动。两者互不覆盖，预览不会被控制 UI 盖住。
+- 预览是主内容，和操作条共用一张卡片：`LiveJpeg` 占满卡片上半，Snapshot / 按住 PTT / Mute 排在画面下方，不盖住画面。状态角标仍浮在画面上。
+- 宽屏（≥ 860 pt）：左预览卡片、右 380 pt 控制栏。窄屏：画面在卡片上半（高度不超过屏高 46%），操作条贴在画面下沿，控制栏在卡片下方并自行滚动。控制栏与预览互不覆盖。直播和快照都 `contain`：比例不一致时留黑边，不裁画面。
 - 控制栏分段：`Pose`（偏航/俯仰滑条、Look/Home/Stop、按住 Spin L/R）、`Light`（RGB 滑条、色块预设、Apply）、`Info`（Wi-Fi、信号、电量、姿态、相机/音频、UDP、uptime）。
-- 快照 VGA 结果作为预览区内的覆盖层打开（带大小说明与 Close），不再挤到预览下方。
+- 快照 VGA 结果替换卡片上半的画面（同样 `contain`），大小说明与 Close 放在下方操作条，不在画面上再盖一层。
 
 必须有：
 

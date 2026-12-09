@@ -42,7 +42,7 @@ fn frame_layer(
         .inset_0()
         .w_full()
         .h_full()
-        .object_fit(ResizeMode::Cover)
+        .object_fit(ResizeMode::Contain)
         .fade_duration(0.0)
         .z_index(move || i32::from(z_front.get() == is_a))
         .on_load(move |_: &Size<DevicePixels>| {
@@ -52,7 +52,8 @@ fn frame_layer(
         })
 }
 
-/// Live QVGA preview. Empty while down, capturing, or between frames.
+/// Live QVGA preview. Contained in the slot (letterboxed, never cropped).
+/// Empty while down, capturing, or between frames.
 #[component]
 pub fn LiveJpeg(_props: LiveJpegProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let slot_a = signal(None::<RgbaFrame>);
@@ -118,10 +119,9 @@ pub fn LiveJpeg(_props: LiveJpegProps, _cx: Scope<NoEvent>) -> impl IntoElement 
     view()
         .relative()
         .w_full()
-        .aspect_ratio(4.0 / 3.0)
+        .h_full()
         .overflow_hidden()
-        .rounded_lg()
-        .bg(move || theme().muted)
+        .bg(AdaptiveColor::rgb(0x000000, 0x000000))
         .child(frame_layer(slot_a, front_a.clone(), true))
         .child(frame_layer(slot_b, front_a, false))
         .child(when(

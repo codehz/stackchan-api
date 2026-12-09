@@ -608,11 +608,11 @@ function App() {
     </Popover>
   );
 
-  const preview = (
+  const stage = (
     <View
-      testID="preview"
-      class="relative flex-1 min-w-0 min-h-0 overflow-hidden bg-black"
-      style={{ borderRadius: 16 }}
+      testID="preview-stage"
+      class="relative min-h-0 overflow-hidden bg-black"
+      style={wide() ? { flex: 1 } : { height: previewHeight() }}
     >
       <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}>
         <LiveJpeg class="w-full h-full" style={{ backgroundColor: "#000000" }} />
@@ -658,61 +658,60 @@ function App() {
         </View>
       ) : null}
 
-      <View
-        class="flex-row items-center gap-2.5 px-3 pb-3 pt-10"
-        style={{
-          position: "absolute",
-          right: 0,
-          bottom: 0,
-          left: 0,
-          backgroundImage: "linear-gradient(to top, rgba(0,0,0,0.72), rgba(0,0,0,0))",
-        }}
-      >
-        <ActionButton
-          label={capturing() ? "Capturing…" : "Snapshot"}
-          tone="ghost"
-          busy={capturing()}
-          onPress={() => void snapshot()}
-        />
-        <Button
-          class="flex-1 flex-row items-center justify-center rounded-full border border-transparent bg-destructive px-4 py-3"
-          activeStyle={{ opacity: 0.75 }}
-          onPressDown={() => void ptt(true)}
-          onPressUp={() => void ptt(false)}
-        >
-          <Text class="text-sm font-semibold text-white">
-            {pttOn() ? "Release to stop" : "Hold to talk"}
-          </Text>
-        </Button>
-        <ActionButton
-          label={muted() ? "Unmute" : "Mute"}
-          tone="ghost"
-          onPress={() => muted.set(!muted())}
-        />
-      </View>
-
       {stillSrc() ? (
         <View
-          class="bg-black/90 p-3"
-          style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, zIndex: 20 }}
+          class="bg-black"
+          style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}
         >
           <Image
             src={stillSrc()}
-            class="w-full flex-1"
-            style={{ objectFit: "contain", borderRadius: 8 }}
+            class="w-full h-full"
+            style={{ objectFit: "contain" }}
           />
-          <View class="flex-row items-center justify-between gap-3 pt-3">
-            <Text class="text-xs text-white/70">{stillMeta()}</Text>
-            <Button
-              class="rounded-full border border-white/20 bg-white/10 px-4 py-2"
-              activeStyle={{ opacity: 0.7 }}
-              onPress={clearStill}
-            >
-              <Text class="text-xs font-medium text-white">Close</Text>
-            </Button>
-          </View>
         </View>
       ) : null}
+    </View>
+  );
+
+  const preview = (
+    <View
+      testID="preview"
+      class="min-w-0 min-h-0 overflow-hidden rounded-2xl border border-border bg-card"
+      style={wide() ? { flex: 1 } : undefined}
+    >
+      {stage}
+      <View testID="preview-actions" class="flex-row items-center gap-2 border-t border-border p-2.5">
+        {stillSrc() ? (
+          <>
+            <Text class="flex-1 text-xs text-muted-foreground">{stillMeta()}</Text>
+            <ActionButton label="Close" onPress={clearStill} />
+          </>
+        ) : (
+          <>
+            <ActionButton
+              label={capturing() ? "Capturing…" : "Snapshot"}
+              tone="ghost"
+              busy={capturing()}
+              onPress={() => void snapshot()}
+            />
+            <Button
+              class="flex-1 flex-row items-center justify-center rounded-xl bg-destructive px-4 py-2.5"
+              activeStyle={{ opacity: 0.75 }}
+              onPressDown={() => void ptt(true)}
+              onPressUp={() => void ptt(false)}
+            >
+              <Text class="text-sm font-semibold text-white">
+                {pttOn() ? "Release to stop" : "Hold to talk"}
+              </Text>
+            </Button>
+            <ActionButton
+              label={muted() ? "Unmute" : "Mute"}
+              tone="ghost"
+              onPress={() => muted.set(!muted())}
+            />
+          </>
+        )}
+      </View>
     </View>
   );
 
@@ -824,10 +823,8 @@ function App() {
           class="min-h-0 min-w-0"
           style={{
             flexGrow: wide() ? 1 : 0,
-            flexShrink: 0,
-            height: wide() ? undefined : previewHeight(),
+            flexShrink: wide() ? 1 : 0,
             padding: wide() ? 12 : 0,
-            paddingBottom: wide() ? 12 : 0,
           }}
         >
           {preview}
