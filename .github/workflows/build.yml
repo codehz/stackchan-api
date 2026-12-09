@@ -23,6 +23,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Cache Xtensa toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.rustup/toolchains/esp
+          key: xtensa-esp-${{ runner.os }}-${{ hashFiles('firmware/stackchan/rust-toolchain.toml') }}
+
       - name: Install Xtensa toolchain
         uses: esp-rs/xtensa-toolchain@v1.7
         with:
