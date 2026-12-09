@@ -2,8 +2,9 @@
 //!
 //! Yaw (ID 1) and pitch (ID 2) share UART1 at 1 Mbaud (TX = GPIO6,
 //! RX = GPIO7). Yaw can switch to open-loop PWM ("spin") by clearing the
-//! EEPROM angle limits; pitch never leaves position mode and slews toward
-//! its 5°/85° stops at the commanded speed.
+//! EEPROM angle limits; `stop` leaves it there at PWM 0 so the position
+//! loop cannot chase a stale goal. Pitch never leaves position mode and
+//! slews toward its 5°/85° stops at the commanded speed.
 //!
 //! Units: degrees at the API edge, raw steps (0..=1000) on the wire.
 //! `raw = zero + degrees * 3.2` with the official zero points yaw 460,
@@ -65,8 +66,11 @@ pub struct Pose {
 pub struct Motion {
     bus: Bus,
     pose: Pose,
-    /// Yaw is in open-loop PWM, not position mode.
+    /// Yaw is in open-loop PWM, not position mode. Stays true after a
+    /// spin-stop (PWM 0) until `look`/`home` restore limits.
     yaw_pwm: bool,
+    /// Non-zero PWM duty currently applied in wheel mode.
+    yaw_driving: bool,
     /// Pitch position-mode slew; 0 when holding.
     pitch_vel: i16,
     /// Deadline for a held drive; `None` when neither axis is moving.
@@ -180,6 +184,7 @@ impl Motion {
                 spinning: false,
             },
             yaw_pwm: false,
+            yaw_driving: false,
             pitch_vel: 0,
             spin_deadline: None,
         }
@@ -244,6 +249,7 @@ impl Motion {
                 self.bus.set_position_mode(YAW_SERVO_ID).await?;
                 self.yaw_pwm = false;
             }
+            self.yaw_driving = false;
             self.pitch_vel = 0;
             self.write_look(yaw, pitch, speed).await?;
             match self.verify_bus().await {
@@ -311,16 +317,16 @@ impl Motion {
 
     async fn apply_yaw_vel(&mut self, yaw_vel: i16) -> Result<(), MotionError> {
         if yaw_vel == 0 {
-            if self.yaw_pwm {
-                self.stop_yaw().await?;
+            if self.yaw_driving {
+                self.stop_yaw_drive().await?;
             }
             return Ok(());
         }
         let encoded = encode_pwm(yaw_vel);
         if !self.yaw_pwm {
             // Mark the mode before the EEPROM switch. If this future is
-            // cancelled half-way, the next look/stop still restores
-            // position mode instead of writing into wheel mode.
+            // cancelled half-way, `look` still restores position mode
+            // instead of writing a position into wheel mode.
             self.yaw_pwm = true;
             if let Err(error) = self.bus.set_pwm_mode(YAW_SERVO_ID).await {
                 self.yaw_pwm = false;
@@ -329,7 +335,9 @@ impl Motion {
         }
         self.bus
             .write_u16(YAW_SERVO_ID, scs::ADDR_GOAL_TIME, encoded)
-            .await
+            .await?;
+        self.yaw_driving = true;
+        Ok(())
     }
 
     async fn apply_pitch_vel(&mut self, pitch_vel: i16) -> Result<(), MotionError> {
@@ -357,8 +365,8 @@ impl Motion {
 
     pub async fn stop(&mut self) -> Result<Pose, MotionError> {
         let mut moved = false;
-        if self.yaw_pwm {
-            self.stop_yaw().await?;
+        if self.yaw_driving {
+            self.stop_yaw_drive().await?;
             moved = true;
         }
         if self.pitch_vel != 0 {
@@ -375,29 +383,22 @@ impl Motion {
         Ok(self.snapshot())
     }
 
-    async fn stop_yaw(&mut self) -> Result<(), MotionError> {
-        // No silent fallback: if the current position cannot be read, holding
-        // a stale angle would be a lie. The checked read re-enables VM EN and
-        // retries once.
-        let current = self
-            .read_u16_checked(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
-            .await
-            .map(|raw| raw_to_angle(raw, YAW_ZERO_RAW))?;
-
+    /// Kill yaw PWM without restoring angle limits.
+    ///
+    /// Re-entering position mode here is what looks like a reverse twitch:
+    /// present position is sampled while still moving (or GOAL_POSITION still
+    /// holds the last `look` target), then time=0/speed=0 means "max speed"
+    /// toward that stale goal. Continuous spin should coast; `look`/`home`
+    /// are the ones that switch back to the position loop.
+    async fn stop_yaw_drive(&mut self) -> Result<(), MotionError> {
         self.bus
             .write_u16(YAW_SERVO_ID, scs::ADDR_GOAL_TIME, 0)
             .await?;
-        self.bus.set_position_mode(YAW_SERVO_ID).await?;
-        self.bus
-            .write_position(
-                YAW_SERVO_ID,
-                angle_to_raw(current, YAW_ZERO_RAW),
-                MOVE_TIME_MS,
-                0,
-            )
+        self.yaw_driving = false;
+        let raw = self
+            .read_u16_checked(YAW_SERVO_ID, scs::ADDR_PRESENT_POSITION)
             .await?;
-        self.pose.yaw_deg = current;
-        self.yaw_pwm = false;
+        self.pose.yaw_deg = raw_to_angle(raw, YAW_ZERO_RAW);
         Ok(())
     }
 
@@ -421,7 +422,7 @@ impl Motion {
     }
 
     fn driving(&self) -> bool {
-        self.yaw_pwm || self.pitch_vel != 0
+        self.yaw_driving || self.pitch_vel != 0
     }
 
     fn arm_drive(&mut self) {
@@ -565,6 +566,7 @@ impl Motion {
     async fn reseat_after_cycle(&mut self) -> Result<(), MotionError> {
         // The servos power-cycled, so mode, torque and goals are gone.
         self.yaw_pwm = false;
+        self.yaw_driving = false;
         self.pitch_vel = 0;
         self.spin_deadline = None;
         self.pose.spinning = false;
@@ -614,6 +616,7 @@ impl Motion {
             .write_u16(YAW_SERVO_ID, scs::ADDR_GOAL_TIME, 0)
             .await;
         self.yaw_pwm = false;
+        self.yaw_driving = false;
         self.pitch_vel = 0;
         self.pose.spinning = false;
         self.spin_deadline = None;

@@ -437,7 +437,10 @@ stateDiagram-v2
   Position --> Position: look / home
   Position --> Drive: spin 任一轴 vel≠0
   Drive --> Drive: spin 续期（10 s 内）
-  Drive --> Position: stop / look / home / 会话结束 / Wi-Fi 断开 / 续期超时
+  Drive --> WheelIdle: stop / 续期超时（偏航 PWM=0，保持轮式）
+  Drive --> Position: look / home / 会话结束 / Wi-Fi 断开
+  WheelIdle --> Drive: spin yaw≠0
+  WheelIdle --> Position: look / home / 会话结束 / Wi-Fi 断开
 ```
 
 不变量：
@@ -446,7 +449,7 @@ stateDiagram-v2
 - `spin` 可同时改偏航 PWM 与俯仰扫角；单轴 0 不影响另一轴。
 - 非零 `spin`（任一轴）10 s 无续期：看门狗 `stop`。
 - Wi-Fi 断开或 hop 会话结束：走 `stop`。
-- `stop`：偏航 PWM=0 并切回位置，目标角 = 当前读数；俯仰若在扫角则读回并保持；读失败先重新使能 PY32 VM EN 重试一次，仍失败返回错误（不再静默保持旧角）。
+- `stop`：偏航 PWM=0，**保持轮式模式**（不切回位置环）。切回位置并用「当前读数」当目标会把滞后角当 goal、time/speed=0 即全速追过去，表现为松手反向回弹。俯仰若在扫角则读回并保持。读失败先重新使能 PY32 VM EN 重试一次，仍失败返回错误（不再静默保持旧角）。`look` / `home` 才把偏航 EEPROM 限位写回并进入位置模式。
 - 舵机总线 Uart/Timeout：重新断言 PY32 VM EN；若舵机确实掉电，先轮询到 SCS0009 真正应答（上电后约 680 ms，不能只看 PY32 锁存），再重建 response level、位置模式与扭矩，然后重试原命令一次。
 - 每次 `look`/`spin`/`stop` 都读回一次确认总线存活；总线已死则 `ok: false`，而不是假成功。
 - 堵转：不做官方那套电流检测；靠俯仰夹紧。文档警告手扳电机。
