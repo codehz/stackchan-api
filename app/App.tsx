@@ -448,7 +448,7 @@ function App() {
         ? `Dialing ${host()}…`
         : "Not connected";
   const previewHeight = () =>
-    Math.min((windowSize().width - 24) * 0.75, windowSize().height * 0.46);
+    Math.min(windowSize().width * 0.75, windowSize().height * 0.46);
 
   session.onHealth((h) => {
     health.set(h);
@@ -836,7 +836,7 @@ function App() {
   const preview = (
     <View
       testID="preview"
-      class="min-w-0 min-h-0 overflow-hidden rounded-2xl border border-border bg-card"
+      class="min-w-0 min-h-0 overflow-hidden"
       style={wide() ? { flex: 1 } : undefined}
     >
       {stage}
@@ -997,7 +997,6 @@ function App() {
         class="flex-1 min-h-0"
         style={{
           flexDirection: wide() ? "row" : "column",
-          gap: wide() ? 0 : 12,
         }}
       >
         <View
@@ -1005,8 +1004,6 @@ function App() {
           style={{
             flexGrow: wide() ? 1 : 0,
             flexShrink: wide() ? 1 : 0,
-            padding: 12,
-            paddingBottom: wide() ? 12 : 0,
           }}
         >
           {preview}
