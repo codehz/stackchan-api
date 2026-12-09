@@ -235,7 +235,7 @@ flowchart LR
 
 `look` 的 `speed` 在线上必填：中继缺省补 500（`DEFAULT_LOOK_SPEED`），固件不猜。`yaw_deg` 夹到 [−128, 128]，`pitch_deg` 夹到 [5, 85]。超出仍成功，响应带夹紧后的 pose。
 
-`drive` 的 `yaw_vel` 是 −1000…1000 的偏航 PWM 速度；`pitch_deg` 是绝对俯仰目标，固件夹到 [5, 85]，位置模式以固定速度写向该角。`yaw_vel = 0` 只停偏航（PWM 0，wheel 模式滑行），俯仰目标保持不变；显式 `stop` 才会把俯仰也停在当前位置。`spinning` 在偏航 PWM 驱动时为 true。非零 `yaw_vel` 须在 10 s 内再次 `drive` 续期，否则固件看门狗 `stop`。`look` / `home` / `stop` 取消偏航驱动。
+`drive` 的 `yaw_vel` 是 −1000…1000 的偏航 PWM 速度；`pitch_deg` 是绝对俯仰目标，固件夹到 [5, 85]，位置模式以固定低速（`DRIVE_PITCH_SPEED = 200`，满速 1000）写向该角，摇杆快速拉满时俯仰平滑跟随而不是瞬甩。`yaw_vel = 0` 只停偏航（PWM 0，wheel 模式滑行），俯仰目标保持不变；显式 `stop` 才会把俯仰也停在当前位置。`spinning` 在偏航 PWM 驱动时为 true。非零 `yaw_vel` 须在 10 s 内再次 `drive` 续期，否则固件看门狗 `stop`。`look` / `home` / `stop` 取消偏航驱动。
 
 偏航符号与 M5Stack 官方 StackChan 约定一致：`yaw_deg` 与 `yaw_vel` 正值都是机器人**左侧**（俯视逆时针），负值是**右侧**（顺时针）。`yaw_deg` 是相对出厂零点 raw 460 的绝对舵机角（`raw = 460 + 3.2·deg`），不是累计航向；PWM 连续转后读回的只是当前位置（raw 0…1000），不能当连续角度积分。PWM 方向位在 `GOAL_TIME` 的 bit 10，不是 bit 15。
 

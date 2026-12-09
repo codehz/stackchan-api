@@ -47,7 +47,9 @@ pub(crate) const RAW_MAX: u16 = 1000;
 const PWM_DIRECTION_BIT: u16 = 1 << 10;
 const MOVE_TIME_MS: u16 = 0;
 /// Position-mode speed for the absolute pitch target of a drive command.
-const DRIVE_PITCH_SPEED: u16 = 1000;
+/// Kept low (1000 = top speed, 0 also means max) so a stick flick slews the
+/// head up/down smoothly instead of slamming to the angle.
+const DRIVE_PITCH_SPEED: u16 = 200;
 /// A held velocity drive stops if no client refreshes it; a dropped viewer
 /// must not leave the head turning until someone sends `stop`.
 const DRIVE_TIMEOUT_MS: u64 = 10_000;
