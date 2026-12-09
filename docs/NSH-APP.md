@@ -120,7 +120,6 @@ app TSX           → stackchan-native（nshm specifier）
 - `subscribe_pcm() -> broadcast::Receiver<[u8; PCM_BYTES]>`
 - `send_pcm_down([u8; PCM_BYTES])`：`try_send`，满则丢。
 - `health() -> Option<HealthView>`：类型化结构。HTTP JSON 只在 `host/src/health_json.rs` 映射（字段与现 `/v1/health` 设备段一致）。
-- `pose() -> Option<Pose>`：`0x91` 事件、运动回复或 health 里的最新姿态。
 - `set_jpeg_live` / `clear_jpeg` / `target` / `udp_stats`
 
 不变量（与现实现相同，禁止改语义）：

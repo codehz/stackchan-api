@@ -232,7 +232,6 @@ flowchart LR
 | `82` | health | 见下 |
 | `83` | error | `code:u8`：1 cmd、2 servo、3 rgb、4 camera、5 audio、6 rate_limited（新增值，旧中继把未知 code 整包丢弃并重试） |
 | `90` | health 事件 | 同 health，无 `id` |
-| `91` | pose 事件 | 同 `81`，无 `id` |
 
 `look` 的 `speed` 在线上必填：中继缺省补 500（`DEFAULT_LOOK_SPEED`），固件不猜。`yaw_deg` 夹到 [−128, 128]，`pitch_deg` 夹到 [5, 85]。超出仍成功，响应带夹紧后的 pose。
 
@@ -244,7 +243,7 @@ flowchart LR
 
 health 体：`uptime_ms:u64`、`present:u8`、`state:u8`，再按 `present` 从低位紧排存在的字段——bit0 SSID（`u8` 长度 1..32 + 原始字节）、bit1 IPv4（网络序四字节）、bit2 RSSI（`i16`）、bit3 battery_mv（`u16`）、bit4 pose（同 `81` 的三字段）。缺失项不占位：无任何字段时 body 15 字节，全满且 32 字节 SSID 时 65 字节。`state`：bit0 camera_ok、bit1 uplink、bit2 ptt、bit3 camera_power、bit4 audio_power、bit5 screen_on、bit6 servos。
 
-固件在会话存活期间 **1 Hz** 推一条 `0x90` 事件（无 `id`）。中继用它刷新 `/v1/health`，不必轮询设备；收到 `0x82` 回复时同样刷新。角度在会话内另走 `0x91`：独立任务约 50 ms 读一次舵机，仅当偏航/俯仰（按 0.1°）或 `spinning` 变化时发一包，UDP 忙则丢。不抬 `CONTROL_VERSION`（旧对端丢未知 tag）。中继把 `0x91` 与 `0x81` 写进最新 pose，并补进缓存的 health.pose。
+固件在会话存活期间 **1 Hz** 推一条 `0x90` 事件（无 `id`）。中继用它刷新 `/v1/health`，不必轮询设备；收到 `0x82` 回复时同样刷新。
 
 中继把上述二进制映射成 HTTP JSON，形状与以前一致（角度一位小数，空值为 `null`，非 UTF-8 SSID 为 `"<non-UTF-8>"`）：
 
@@ -311,7 +310,7 @@ JPEG：一帧一个 `seq`，按 1200 字节切开。中继按 `seq` 拼；缺任
 `GET /` → `text/html` 单页。页内：
 
 - `<video>` 走 WebRTC（见 §7.3）
-- 虚拟摇杆 / 滑条：滑条 `look`；摇杆水平 = 偏航速度、垂直 = 绝对俯仰角，松开后偏航停、俯仰保持。摇杆上按 health 的 `pose.yaw_deg` 画出相对当前朝向的 0°/90°/180°/270° 红色参考线：中线 = 当前朝向、横向满宽 180°，90° 一侧在 0° 右侧（0→90 向右），只画落在画布内的线，`yaw=0` 时只剩中线上的一条
+- 虚拟摇杆 / 滑条：滑条 `look`；摇杆水平 = 偏航速度、垂直 = 绝对俯仰角，松开后偏航停、俯仰保持
 - PTT：`getUserMedia` 接到 PeerConnection 音频发送；非 secure context 时按钮禁用并提示
 - RGB 色块
 - 显示 health：姿态、电量、设备 IP、中继统计
@@ -326,7 +325,6 @@ Web 与 CLI 是调试入口。专用客户端是 NSH，打 hop，不经浏览器
 | 方法 | 路径 | 语义 |
 |---|---|---|
 | GET | `/v1/health` | 新鲜（≤3 s）的设备 health + 中继字段；过期或无会话 → 503 |
-| GET | `/v1/pose` | 最新姿态（pose 事件 / 运动回复 / health），一位小数；无会话 → 503。查看器 100 ms 拉一次，驱动摇杆参考线 |
 | GET | `/v1/camera/snapshot` | `image/jpeg` **640×480 q95**。中继发 hop `still`：固件暂停直播、切 VGA 拍一张、恢复 QVGA 直播。无相机消费者时先 `media camera=true`。等待上限 **8 s**（命令）+ **10 s**（拼帧）；失败 503 `"camera"`。直播缓存不再当作快照 |
 | POST | `/v1/motion/look` | 原样转发 `look` |
 | POST | `/v1/motion/drive` | `{ "yaw_vel": i16, "pitch_deg": f32 }`；中继把 50 ms 内的重复请求合并为一个 `drive` |

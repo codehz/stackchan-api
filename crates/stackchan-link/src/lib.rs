@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use stackchan_proto::{
-    control::{self, Command, ControlMessage, ErrorCode, Health, Pose, Reply},
+    control::{self, Command, ControlMessage, ErrorCode, Health, Reply},
     JpegAssembler, MediaHeader, MediaKind, CONTROL_MAX_PAYLOAD, CONTROL_PORT, CONTROL_VERSION,
     DEFAULT_LOOK_SPEED, PCM_BYTES, UDP_HEADER_LEN, UDP_MAX_PACKET,
 };
@@ -53,7 +53,6 @@ struct Inner {
     commands: mpsc::Sender<Pending>,
     jpeg: watch::Sender<Option<Vec<u8>>>,
     health: watch::Sender<Option<(Instant, HealthView)>>,
-    pose: watch::Sender<Option<(Instant, Pose)>>,
     pcm_up: broadcast::Sender<[u8; PCM_BYTES]>,
     pcm_down: mpsc::Sender<[u8; PCM_BYTES]>,
     target: Mutex<String>,
@@ -86,14 +85,12 @@ impl Device {
         let (commands, command_rx) = mpsc::channel(16);
         let (jpeg, _) = watch::channel(None);
         let (health, _) = watch::channel(None);
-        let (pose, _) = watch::channel(None);
         let (pcm_up, _) = broadcast::channel(32);
         let (pcm_down, pcm_down_rx) = mpsc::channel(8);
         let inner = Arc::new(Inner {
             commands,
             jpeg,
             health,
-            pose,
             pcm_up,
             pcm_down,
             target: Mutex::new(String::new()),
@@ -112,7 +109,6 @@ impl Device {
         self.inner.jpeg_live.store(false, Ordering::Release);
         let _ = self.inner.jpeg.send_replace(None);
         let _ = self.inner.health.send_replace(None);
-        let _ = self.inner.pose.send_replace(None);
     }
 
     pub fn subscribe_jpeg(&self) -> watch::Receiver<Option<Vec<u8>>> {
@@ -133,19 +129,6 @@ impl Device {
             return None;
         }
         Some(*view)
-    }
-
-    /// Latest pose from a pose event, motion reply, or health snapshot.
-    pub fn pose(&self) -> Option<Pose> {
-        {
-            let guard = self.inner.pose.borrow();
-            if let Some((at, pose)) = guard.as_ref() {
-                if at.elapsed() <= HEALTH_STALE {
-                    return Some(*pose);
-                }
-            }
-        }
-        self.health()?.health.pose
     }
 
     pub fn subscribe_pcm(&self) -> broadcast::Receiver<[u8; PCM_BYTES]> {
@@ -533,13 +516,20 @@ fn handle_udp(
 
 fn ingest(inner: &Inner, pending: &mut HashMap<u32, PendingEntry>, message: ControlMessage) {
     match message {
-        ControlMessage::HealthEvent(health) => apply_health(inner, health, None),
-        ControlMessage::PoseEvent(pose) => apply_pose(inner, pose),
+        ControlMessage::HealthEvent(health) => {
+            let _ = inner
+                .health
+                .send_replace(Some((Instant::now(), HealthView { health, id: None })));
+        }
         ControlMessage::Reply { id, reply } => {
-            match reply {
-                Reply::Health(health) => apply_health(inner, health, Some(id)),
-                Reply::Pose(pose) => apply_pose(inner, pose),
-                _ => {}
+            if let Reply::Health(health) = reply {
+                let _ = inner.health.send_replace(Some((
+                    Instant::now(),
+                    HealthView {
+                        health,
+                        id: Some(id),
+                    },
+                )));
             }
             let Some(entry) = pending.get(&id) else {
                 return;
@@ -555,28 +545,6 @@ fn ingest(inner: &Inner, pending: &mut HashMap<u32, PendingEntry>, message: Cont
         }
         _ => {}
     }
-}
-
-fn apply_pose(inner: &Inner, pose: Pose) {
-    let now = Instant::now();
-    let _ = inner.pose.send_replace(Some((now, pose)));
-    let next = inner.health.borrow().map(|(_, mut view)| {
-        view.health.pose = Some(pose);
-        (now, view)
-    });
-    if let Some(view) = next {
-        let _ = inner.health.send_replace(Some(view));
-    }
-}
-
-fn apply_health(inner: &Inner, health: Health, id: Option<u32>) {
-    let now = Instant::now();
-    if let Some(pose) = health.pose {
-        let _ = inner.pose.send_replace(Some((now, pose)));
-    }
-    let _ = inner
-        .health
-        .send_replace(Some((now, HealthView { health, id })));
 }
 
 #[cfg(test)]
@@ -614,14 +582,12 @@ mod tests {
         let (commands, command_rx) = mpsc::channel(8);
         let (jpeg, _) = watch::channel(None);
         let (health, _) = watch::channel(None);
-        let (pose, _) = watch::channel(None);
         let (pcm_up, _) = broadcast::channel(4);
         let (pcm_down, pcm_down_rx) = mpsc::channel(4);
         let inner = Arc::new(Inner {
             commands,
             jpeg,
             health,
-            pose,
             pcm_up,
             pcm_down,
             target: Mutex::new(String::new()),
@@ -859,45 +825,6 @@ mod tests {
         let event = device.health().unwrap();
         assert_eq!(event.id, None);
         assert_eq!(event.health.rssi, Some(-53));
-    }
-
-    #[test]
-    fn pose_event_patches_health_and_pose() {
-        let (inner, _commands, _pcm) = test_inner();
-        let device = Device {
-            inner: Arc::clone(&inner),
-        };
-        let mut pending = HashMap::new();
-        ingest(
-            &inner,
-            &mut pending,
-            ControlMessage::HealthEvent(sample_health()),
-        );
-        let pose = Pose {
-            yaw_deg: 8.75,
-            pitch_deg: 30.0,
-            spinning: true,
-        };
-        ingest(&inner, &mut pending, ControlMessage::PoseEvent(pose));
-        assert_eq!(device.pose(), Some(pose));
-        let health = device.health().unwrap();
-        assert_eq!(health.health.pose, Some(pose));
-        assert_eq!(health.id, None);
-
-        ingest(
-            &inner,
-            &mut pending,
-            ControlMessage::Reply {
-                id: 9,
-                reply: Reply::Pose(Pose {
-                    yaw_deg: 1.0,
-                    pitch_deg: 45.0,
-                    spinning: false,
-                }),
-            },
-        );
-        assert_eq!(device.pose().unwrap().yaw_deg, 1.0);
-        assert_eq!(device.health().unwrap().health.pose.unwrap().yaw_deg, 1.0);
     }
 
     #[tokio::test]

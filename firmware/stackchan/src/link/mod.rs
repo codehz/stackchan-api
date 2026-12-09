@@ -15,19 +15,18 @@ mod reply;
 
 use core::task::{Context, Poll, Waker};
 
-use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
+use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpEndpoint, Stack};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::pubsub::WaitResult;
-use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Ticker, Timer};
 use esp_println::println;
 use stackchan_proto::{
     self as proto, CONTROL_MAX_PAYLOAD, CONTROL_VERSION, MEDIA_PORT, MediaKind, UDP_HEADER_LEN,
     UDP_MAX_PACKET,
-    control::{self, Command, ControlMessage, ErrorCode, Pose, Reply},
+    control::{self, Command, ControlMessage, ErrorCode, Reply},
 };
 use static_cell::StaticCell;
 
@@ -38,11 +37,9 @@ use crate::motion;
 use crate::power;
 
 use dispatch::dispatch;
-use reply::{health_snapshot, wire_pose};
+use reply::health_snapshot;
 
 const SESSION_IDLE: Duration = Duration::from_secs(10);
-const POSE_POLL: Duration = Duration::from_millis(50);
-const POSE_IDLE_POLL: Duration = Duration::from_millis(200);
 
 static UDP_RX_META: StaticCell<[PacketMetadata; 8]> = StaticCell::new();
 static UDP_RX: StaticCell<[u8; 8 * UDP_MAX_PACKET]> = StaticCell::new();
@@ -60,8 +57,6 @@ struct SlowCmd {
 /// Media/Still run off the UDP loop so `drive_session` keeps polling.
 static SLOW_CMDS: Channel<CriticalSectionRawMutex, SlowCmd, 1> = Channel::new();
 static SLOW_REPLIES: Channel<CriticalSectionRawMutex, (u32, IpEndpoint, Reply), 1> = Channel::new();
-/// Latest measured pose for the hop loop; overwritten if UDP is busy.
-static POSE_SIGNAL: Signal<CriticalSectionRawMutex, Pose> = Signal::new();
 
 fn is_slow(command: Command) -> bool {
     matches!(command, Command::Media { .. } | Command::Still)
@@ -69,7 +64,6 @@ fn is_slow(command: Command) -> bool {
 
 pub fn spawn(spawner: &embassy_executor::Spawner, stack: Stack<'static>) {
     spawner.spawn(slow_cmd_task().unwrap());
-    spawner.spawn(pose_report_task().unwrap());
     spawner.spawn(link_task(stack).unwrap());
 }
 
@@ -80,50 +74,6 @@ async fn slow_cmd_task() {
         let SlowCmd { id, dest, command } = SLOW_CMDS.receive().await;
         let reply = dispatch(command, &mut ptt).await;
         SLOW_REPLIES.send((id, dest, reply)).await;
-    }
-}
-
-fn pose_key(pose: motion::Pose) -> (i16, i16, bool) {
-    (
-        deg_tenths(pose.yaw_deg),
-        deg_tenths(pose.pitch_deg),
-        pose.spinning,
-    )
-}
-
-fn deg_tenths(deg: f32) -> i16 {
-    let scaled = deg * 10.0;
-    if scaled >= 0.0 {
-        (scaled + 0.5) as i16
-    } else {
-        (scaled - 0.5) as i16
-    }
-}
-
-/// Sample servos off the UDP loop. Emit only when tenths-of-a-degree or
-/// `spinning` change so a held `drive` can update the pad without 1 Hz health.
-#[embassy_executor::task]
-async fn pose_report_task() {
-    let mut last: Option<(i16, i16, bool)> = None;
-    loop {
-        if !hud::snapshot().link {
-            last = None;
-            POSE_SIGNAL.reset();
-            Timer::after(POSE_IDLE_POLL).await;
-            continue;
-        }
-        let wait = match motion::refresh_pose().await {
-            Ok(pose) => {
-                let key = pose_key(pose);
-                if last != Some(key) {
-                    last = Some(key);
-                    POSE_SIGNAL.signal(wire_pose(pose));
-                }
-                POSE_POLL
-            }
-            Err(_) => POSE_IDLE_POLL,
-        };
-        Timer::after(wait).await;
     }
 }
 
@@ -267,7 +217,7 @@ async fn drive_session(
         };
         let idle_at = *last_ctrl + SESSION_IDLE;
 
-        match select3(
+        match select(
             select4(
                 udp.recv_from(udp_buf),
                 camera::wait_for_frame(),
@@ -275,11 +225,10 @@ async fn drive_session(
                 select(health.next(), Timer::at(idle_at)),
             ),
             SLOW_REPLIES.receive(),
-            POSE_SIGNAL.wait(),
         )
         .await
         {
-            Either3::First(Either4::First(Ok((len, meta)))) => {
+            Either::First(Either4::First(Ok((len, meta)))) => {
                 let src = meta.endpoint;
                 if src.port == 0 {
                     continue;
@@ -312,8 +261,8 @@ async fn drive_session(
                     audio::send_downlink(payload);
                 }
             }
-            Either3::First(Either4::First(Err(_))) => {}
-            Either3::First(Either4::Second(())) => {
+            Either::First(Either4::First(Err(_))) => {}
+            Either::First(Either4::Second(())) => {
                 if !camera::wanted() {
                     continue;
                 }
@@ -328,7 +277,7 @@ async fn drive_session(
                     (Some(_), None) => println!("link: frame signal with no jpeg"),
                 }
             }
-            Either3::First(Either4::Third(WaitResult::Message(chunk))) => {
+            Either::First(Either4::Third(WaitResult::Message(chunk))) => {
                 if let Some(endpoint) = *session
                     && let Some(len) = proto::write_pcm(MediaKind::PcmUp, pcm_seq, &chunk, datagram)
                 {
@@ -336,8 +285,8 @@ async fn drive_session(
                     pcm_seq = pcm_seq.wrapping_add(1);
                 }
             }
-            Either3::First(Either4::Third(WaitResult::Lagged(_))) => {}
-            Either3::First(Either4::Fourth(Either::First(()))) => {
+            Either::First(Either4::Third(WaitResult::Lagged(_))) => {}
+            Either::First(Either4::Fourth(Either::First(()))) => {
                 if let Some(dest) = *session {
                     // A missed health tick is harmless: the host keeps its own
                     // staleness timer and the session stays up.
@@ -345,21 +294,13 @@ async fn drive_session(
                     let _ = send_control(udp, dest, &event, datagram).await;
                 }
             }
-            Either3::First(Either4::Fourth(Either::Second(()))) => return "idle",
-            Either3::Second((id, dest, reply)) => {
+            Either::First(Either4::Fourth(Either::Second(()))) => return "idle",
+            Either::Second((id, dest, reply)) => {
                 inflight = false;
                 *last_id = Some(id);
                 *last_reply = ControlMessage::Reply { id, reply };
                 if *session == Some(dest) {
                     let _ = send_control(udp, dest, last_reply, datagram).await;
-                }
-            }
-            Either3::Third(pose) => {
-                if let Some(dest) = *session {
-                    let event = ControlMessage::PoseEvent(pose);
-                    if let Some(len) = control::write_packet(&event, datagram) {
-                        let _ = try_send_udp(udp, &datagram[..len], dest);
-                    }
                 }
             }
         }

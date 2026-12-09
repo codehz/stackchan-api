@@ -23,7 +23,6 @@ const YAW_MAX = 1000;
 const PITCH_MIN = 5;
 const PITCH_MAX = 85;
 const DRIVE_INTERVAL = 50;
-const STICK_REFS = [0, 90, 180, 270];
 const WIDE_MIN = 860;
 const FLASH_MS = 1500;
 
@@ -62,11 +61,6 @@ function numeric(value: number | [number, number]): number {
 /** Knob height for a pitch: −1 at the top (85°), 1 at the bottom (5°). */
 function pitchToNy(pitch: number): number {
   return ((pitch - PITCH_MAX) / (PITCH_MIN - PITCH_MAX)) * 2 - 1;
-}
-
-function wrap180(deg: number): number {
-  const d = ((deg % 360) + 360) % 360;
-  return d > 180 ? d - 360 : d;
 }
 
 function hex(r: number, g: number, b: number): string {
@@ -160,7 +154,6 @@ function Joystick(props: {
   ny: Signal<number>;
   pitch: Signal<number>;
   held: Signal<boolean>;
-  heading: () => number;
   onSize: (width: number, height: number) => void;
   onDown: (x: number, y: number) => void;
   onMove: (x: number, y: number) => void;
@@ -193,35 +186,6 @@ function Joystick(props: {
           class="absolute top-0 bottom-0 w-px bg-border"
           style={{ left: "50%", pointerEvents: "none" }}
         />
-        {STICK_REFS.map((deg) => {
-          const delta = wrap180(props.heading() - deg);
-          if (!Number.isFinite(delta) || Math.abs(delta) >= 90) {
-            return null;
-          }
-          return (
-            <View
-              class="absolute top-0 bottom-0 w-0.5 bg-red-400/80"
-              style={{
-                left: `${50 - delta / 1.8}%`,
-                marginLeft: -1,
-                pointerEvents: "none",
-              }}
-            >
-              <Text
-                class="rounded-sm bg-muted px-1 text-[10px] text-red-400"
-                style={{
-                  position: "absolute",
-                  bottom: 2,
-                  left: -18,
-                  width: 36,
-                  textAlign: "center",
-                }}
-              >
-                {deg}°
-              </Text>
-            </View>
-          );
-        })}
         <View
           testID="stick-knob"
           class="absolute size-9 rounded-full border border-border bg-foreground/20"
@@ -275,7 +239,6 @@ function PosePanel(props: {
   knobX: Signal<number>;
   knobY: Signal<number>;
   stickHeld: Signal<boolean>;
-  heading: () => number;
   onLook: () => void;
   onHome: () => void;
   onStop: () => void;
@@ -318,7 +281,6 @@ function PosePanel(props: {
           ny={props.knobY}
           pitch={props.pitch}
           held={props.stickHeld}
-          heading={props.heading}
           onSize={props.onStickSize}
           onDown={props.onStickDown}
           onMove={props.onStickMove}
@@ -473,7 +435,6 @@ function App() {
   const dot = () =>
     linked() ? "bg-emerald-500" : connecting() ? "bg-amber-500" : "bg-muted-foreground";
   const ip = () => health()?.wifi.ip ?? target();
-  const heading = () => health()?.pose?.yaw_deg ?? Number.NaN;
   const subtitle = () =>
     linked()
       ? `${ip() || "hop"} · ${signalPercent(health()?.wifi.rssi)}`
@@ -943,7 +904,6 @@ function App() {
             knobX={knobX}
             knobY={knobY}
             stickHeld={stickHeld}
-            heading={heading}
             onLook={() => void lookNow()}
             onHome={() => void home()}
             onStop={() => void stop()}

@@ -581,24 +581,6 @@ mod tests {
     }
 
     #[test]
-    fn pose_event_has_no_id() {
-        let pose = Pose {
-            yaw_deg: -12.5,
-            pitch_deg: 45.0,
-            spinning: true,
-        };
-        let packet = encode(&ControlMessage::PoseEvent(pose));
-        assert_eq!(packet.len(), UDP_HEADER_LEN + 10);
-        let mut expected = vec![0x91];
-        expected.extend_from_slice(&(-12.5f32).to_le_bytes());
-        expected.extend_from_slice(&(45.0f32).to_le_bytes());
-        expected.push(1);
-        assert_eq!(body(&packet), expected.as_slice());
-        assert_eq!(message(&packet), ControlMessage::PoseEvent(pose));
-        assert_eq!(decode(&packet[..packet.len() - 1]), None);
-    }
-
-    #[test]
     fn length_bounds_and_short_output() {
         assert_eq!(encode(&request(1, Command::Hello)).len(), 17);
         let look = request(

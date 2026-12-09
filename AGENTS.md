@@ -166,7 +166,7 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. The hop is binary (no serde
 | `crates/stackchan-proto/src/lib.rs` | Ports 3232, `CONTROL_VERSION=3`, `CONTROL_MAX_PAYLOAD=65`, `UDP_MAX_PAYLOAD=1200`, `PCM_BYTES=640`, `MAGIC=SCN1` |
 | `crates/stackchan-link/src/lib.rs` | `Device` hop client |
 | `host/src/main.rs` | clap: `serve`, `health`, `look`, `drive`, `stop`, `home`, `rgb`, `snapshot` |
-| `host/src/http.rs` | `/`, `/v1/health`, `/v1/pose`, `/v1/camera/snapshot`, `/v1/motion/*`, `/v1/rgb`, `/v1/audio/ptt`, `/v1/webrtc/offer` |
+| `host/src/http.rs` | `/`, `/v1/health`, `/v1/camera/snapshot`, `/v1/motion/*`, `/v1/rgb`, `/v1/audio/ptt`, `/v1/webrtc/offer` |
 | `host/src/viewer.html` | Embedded at compile time (`include_str!`) |
 | `app/nsh.json` | NSH mixed app; nshm path `ext/stackchan-native` |
 | `app/ext/stackchan-native/src/lib.rs` | nshm hello exports |

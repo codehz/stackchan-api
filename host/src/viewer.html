@@ -27,9 +27,6 @@
     linear-gradient(to bottom, transparent calc(25% - 1px), #262630 calc(25% - 1px) calc(25% + 1px), transparent calc(25% + 1px)),
     linear-gradient(to bottom, transparent calc(50% - 1px), #262630 calc(50% - 1px) calc(50% + 1px), transparent calc(50% + 1px)),
     linear-gradient(to bottom, transparent calc(75% - 1px), #262630 calc(75% - 1px) calc(75% + 1px), transparent calc(75% + 1px)); }
-  .refs { position: absolute; inset: 0; pointer-events: none; }
-  .ref { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #d05050; display: none; }
-  .ref span { position: absolute; left: 50%; bottom: 3px; transform: translateX(-50%); padding: 0 3px; border-radius: 3px; background: rgba(26, 26, 34, 0.75); color: #f08a8a; font-size: 11px; line-height: 14px; white-space: nowrap; }
   .knob { position: absolute; width: 36px; height: 36px; border-radius: 50%; background: #3a3a48; border: 1px solid #4a4a58; transform: translate(-50%, -50%); pointer-events: none; left: 50%; top: 50%; }
   #health { margin: 0; white-space: pre-wrap; color: #aab; font-size: 12px; }
   #health.down { color: #c88; }
@@ -51,7 +48,7 @@
         <button id="home">回中</button>
         <button id="stop">停止</button>
       </div>
-      <div id="stick" class="stick" title="拖动：左右转头，上下俯仰"><div id="refs" class="refs"></div><div id="knob" class="knob"></div></div>
+      <div id="stick" class="stick" title="拖动：左右转头，上下俯仰"><div id="knob" class="knob"></div></div>
       <div class="muted">左右拖动控制转头速度，上下拖动设置俯仰角（5°–85°）。松开后停转，俯仰保持。</div>
     </fieldset>
     <fieldset><legend>对讲</legend>
@@ -226,34 +223,6 @@ function releaseStick() {
   setKnob(0, pitchToNy(desiredPitch));
 }
 
-// 参考线表示相对当前朝向的角度：中线 = 当前朝向，横向 180° 满宽，0→90 度向右。
-// 0/90/180/270 度四条线按 yaw 滑动，落在画布外或正好压边的线不画。
-const REF_DEGS = [0, 90, 180, 270];
-const refLines = REF_DEGS.map((deg) => {
-  const el = document.createElement('div');
-  el.className = 'ref';
-  const tag = document.createElement('span');
-  tag.textContent = deg + '度';
-  el.appendChild(tag);
-  $('refs').appendChild(el);
-  return { deg, el };
-});
-
-function wrap180(deg) {
-  const d = ((deg % 360) + 360) % 360;
-  return d > 180 ? d - 360 : d;
-}
-
-function updateRefs(yawDeg) {
-  const usable = Number.isFinite(yawDeg);
-  for (const { deg, el } of refLines) {
-    const d = usable ? wrap180(yawDeg - deg) : 180;
-    // 中线左右各 90°；|d| ≥ 90 即压边或出界，不显示（yaw=0 时只留中线上的一条）。
-    el.style.display = Math.abs(d) < 90 ? 'block' : 'none';
-    if (Math.abs(d) < 90) el.style.left = (50 - d / 1.8) + '%';
-  }
-}
-
 $('rgbApply').onclick = async () => {
   const hex = $('rgb').value;
   const r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
@@ -347,18 +316,9 @@ pttButton.addEventListener('pointerdown', (event) => { event.preventDefault(); p
 pttButton.addEventListener('pointerup', stopPtt);
 pttButton.addEventListener('pointercancel', stopPtt);
 
-let lastPose = null;
-
 function showDisconnected(detail) {
-  lastPose = null;
-  updateRefs(NaN);
   $('health').classList.add('down');
   $('health').textContent = 'link     down\n' + (detail || 'device unreachable');
-}
-
-
-function poseText(pose) {
-  return (pose.yaw_deg ?? '-') + ' / ' + (pose.pitch_deg ?? '-') + (pose.spinning ? ' SPIN' : '');
 }
 
 function showHealth(health) {
@@ -367,17 +327,16 @@ function showHealth(health) {
     return;
   }
   const wifi = health.wifi || {};
-  const pose = lastPose || health.pose || {};
+  const pose = health.pose || {};
   const audio = health.audio || {};
   const relay = health.relay || {};
-  updateRefs(pose.yaw_deg);
   $('health').classList.remove('down');
   $('health').textContent =
     'link     up\n' +
     'ip       ' + (wifi.ip || 'none') + '\n' +
     'ssid     ' + (wifi.ssid || '-') + '  ' + (wifi.rssi ?? '-') + ' dBm\n' +
     'battery  ' + (health.battery_mv ?? '-') + ' mV\n' +
-    'yaw/pitch ' + poseText(pose) + '\n' +
+    'yaw/pitch ' + (pose.yaw_deg ?? '-') + ' / ' + (pose.pitch_deg ?? '-') + (pose.spinning ? ' SPIN' : '') + '\n' +
     'camera   ' + health.camera + '\n' +
     'audio    uplink=' + audio.uplink + ' ptt=' + audio.ptt + '\n' +
     'relay    ' + (relay.device || '-') + ' peers=' + (relay.webrtc_peers ?? '-');
@@ -397,29 +356,8 @@ async function pollHealth() {
   }
 }
 
-async function pollPose() {
-  try {
-    const response = await fetch('/v1/pose', { cache: 'no-store' });
-    if (!response.ok) {
-      lastPose = null;
-      updateRefs(NaN);
-      return;
-    }
-    lastPose = await response.json();
-    updateRefs(lastPose.yaw_deg);
-    const pre = $('health');
-    if (!pre.classList.contains('down')) {
-      pre.textContent = pre.textContent.replace(/yaw\/pitch .*/, 'yaw/pitch ' + poseText(lastPose));
-    }
-  } catch (error) {
-    lastPose = null;
-  }
-}
-
 pollHealth();
 setInterval(pollHealth, 1000);
-pollPose();
-setInterval(pollPose, 100);
 
 startRtc();
 document.addEventListener('pointerdown', playRemote);
