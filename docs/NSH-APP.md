@@ -126,7 +126,7 @@ app TSX           → stackchan-native（nshm specifier）
 
 - 控制版本不协商；`0xFE` 立刻失败。
 - 未回复命令每 400 ms **原样**重发同一数据报。
-- 5 s 无控制 UDP 拆会话；媒体不续期。
+- 10 s 无控制 UDP 拆会话；媒体不续期。`serve` 每 4 s 的 `Health` 会续期。
 - JPEG 缺片/新 `seq`/超时丢整帧。
 - UDP 不可立即完成 → 丢，不准排队。
 

@@ -609,17 +609,20 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 
 ## 19. 省电
 
-目的：hop 对端（NSH app 或 `stackchan-host serve`）常驻时不要让设备一直 JPEG + I2S + 背光；桌上无人看时关屏。
+目的：hop 对端按需出现（NSH app 打开时、调试 `stackchan-host serve` 运行时），设备常态是**无会话深空闲**；会话内也不要一直 JPEG + I2S + 背光，桌上无人看时关屏。
 
 ### 19.1 谁判定空闲
 
-设备不知道浏览器。中继维持 hop 会话 ≠ 有人在看。
+设备不知道浏览器。中继维持 hop 会话 ≠ 有人在看。会话是短时活动态，不是常驻连接：
+
+- NSH app：打开时 `hello`，关窗/退出即断；设备 10 s 后入睡。
+- `stackchan-host serve`：仅调试。它每 **4 s** 发一个 `Health` 控制包续会话，所以开着 `serve` 设备不会进深空闲；调试完要停掉。
 
 | 层 | 条件 | 行为 |
 |---|---|---|
 | 热 | WebRTC peer &gt; 0，或 snapshot/capture/ptt/play 进行中 | `media` 打开对应轨 |
-| 媒体空闲 | 会话仍在，且上表消费者消失超过 **10 s**（snapshot 除外，见下） | `media camera=false audio=false` |
-| 深空闲 | hop 会话结束 / Wi‑Fi 掉 / 10 s 无控制 UDP | 固件本地：媒体关 + RGB 0 + PY32 VM EN 关 + Wi‑Fi modem sleep |
+| 媒体空闲 | 会话仍在，消费者消失超过 **10 s**（短会话通常直接结束，不经此态） | `media camera=false audio=false` |
+| 深空闲（默认） | hop 会话结束 / Wi‑Fi 掉 / 10 s 无控制 UDP | 固件本地：媒体关 + RGB 0 + PY32 VM EN 关 + Wi‑Fi modem sleep |
 
 **消费者（中继）**
 
@@ -644,7 +647,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 | 字段 | true | false |
 |---|---|---|
 | `camera` | 核 1 DMA+JPEG、UDP JPEG（ALDO3 保持） | 停 DMA/JPEG |
-| `audio` | PCM UDP 上行；I2S 时钟 + 编解码器 | 停上行与 I2S DMA；ES7210 reset、AW88298 I2SEN=0 |
+| `audio` | PCM UDP 上行；I2S 时钟 + 编解码器 | 停上行与 I2S DMA；ES7210 reset、AW88298 PWDN=1 |
 
 默认（`hello` 之后、尚未 `media`）：两轨都关。旧中继不发 `media` 则永远无画面——hop 私有，固件与 `host/` 必须一起更新。
 
@@ -652,17 +655,21 @@ PTT 在 `audio=false` 时失败 `"audio"`。中继先 `media audio=true` 再 `pt
 
 会话里 1 Hz `health` 照发（kind 4 数据报），不算消费者，不点亮屏。
 
-### 19.3 深空闲（固件，无会话）
+### 19.3 深空闲（固件，无会话，默认态）
+
+设备多数时间停在这里：开机后等 `hello`、NSH 关窗后、`serve` 停止 10 s 后。策略以这一段为优化目标，而不是会话内长期驻留。
 
 在媒体空闲之上额外（仅当**没有** hop 会话，含等 `hello` 的空窗；peer replace 除外）：
 
 1. `stop` + `ptt` 关（已有）。
 2. 记住当前姿态（读失败则跳过恢复）。
 3. RGB 全 0。
-4. PY32 VM EN 关。机械不垂头；下次 `hello` 后 `enable_servo_power`，等 SCS0009 应答（约 680 ms）后重建扭矩/位置模式并保持当前姿态，再 `look(上次 yaw, pitch)`。偏移与冷启动同类，接受。
+4. PY32 VM EN 关。机械不垂头；下次 `hello` 后 `enable_servo_power`，等 SCS0009 应答（约 680 ms）后重建扭矩/位置模式并保持当前姿态，再 `look(上次 yaw, pitch)`。偏移与冷启动同类，接受。会话按需出现，这段唤醒延迟换常驻功耗。
 5. `WifiController::set_power_saving` 打开 modem sleep。`hello` 成功立刻再走现有 `disable_power_save`。有会话期间禁止 PS。
 
 媒体空闲（会话还在）以及第二路 `serve` 踢第一路：**不**关 VM EN、**不**关 RGB、**不**开 Wi‑Fi PS。新会话仍须再发 `media`。
+
+深空闲保留关联（modem sleep），不是 deep sleep：ESP32‑S3 station 无法被 Wi‑Fi 从 deep sleep 唤醒，断关联就没有“随时 `hello`”能力。
 
 ### 19.4 屏幕
 
@@ -688,14 +695,14 @@ stateDiagram-v2
 |---|---|
 | `stackchan-proto` | `Command::Media { camera, audio }` |
 | 固件 `camera` | 核 1 可暂停；enable 先 `reassert_power_rails`；SCCB 在独立任务；失败脉冲一次 ALDO3 |
-| 固件 `audio` | 停上行发布；不寄存器睡眠 |
+| 固件 `audio` | 停 TX/RX DMA 后 PWDN/reset；enable 先恢复时钟再 init |
 | 固件 `bsp` | 背光 BLDO1/DLDO1（缓存 0x90）、VM EN 关、RGB 0 |
 | 固件 `link` | `media` dispatch；session 结束走深空闲；`hello` 后恢复舵机姿态 |
 | 固件 `net` | 仅深空闲开 PS；`hello` 后必须再 `disable_power_save` |
 | 固件 `hud` | 背光状态；health `power.*` |
 | `host` `rtc`/`http` + `stackchan-link` | 消费者计数、10 s 宽限、snapshot 一次性唤醒、`Device::media` |
 
-核 1 捕获循环改为等 `camera wanted` 信号，禁止在关轨后空转 `spin_loop`。
+核 1 停车分支应等 `camera wanted` 信号，禁止 50 ms 轮询或 `spin_loop`。
 
 ### 19.6 不变量
 
