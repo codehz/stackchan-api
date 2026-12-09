@@ -1879,7 +1879,7 @@ dependencies = [
  "cpal",
  "image",
  "jni",
- "libc",
+ "log",
  "ndk-context",
  "nsh-base",
  "nsh-core",

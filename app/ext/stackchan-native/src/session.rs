@@ -73,7 +73,6 @@ impl Session {
             }
         };
         let device = on_link(async move { wait_for_hello(host).await }).await?;
-        crate::pcm::warm_audio();
 
         this.with_mut(|session| {
             session.pumps_stop.store(false, Ordering::Release);

@@ -207,7 +207,7 @@ Linux v1 与 Android：
 
 PTT：TSX 按住 → `session.ptt(true)` 且 `PcmIo` 开采集；松开两条都关。设备 PTT 期间本就静音上行，客户端不必 AEC。
 
-Android：cpal 的 Oboe 后端（`cfg(target_os = "android")`）。NSH 不初始化 `ndk_context`，nshm 在 UI 线程用 `JNI_GetCreatedJavaVMs` + `NshView$Lifecycles` 取到 Activity 后初始化（`android_audio.rs`）；音频线程只检查 `context_ready()`，未就绪时由 200 ms media watchdog 重试。
+Android：cpal 的 Oboe 后端（`cfg(target_os = "android")`）。NSH 0.8.1 在首个 `NshView` 创建时已把 VM 与 `Application` 写进 `ndk_context`，nshm 不再自建；`android_audio.rs` 只负责 `RECORD_AUDIO`——PTT 时用 `NshView` 的 Activity 弹 `requestPermissions`。未授权时采集返回固定错误、只记一次日志；授权后 200 ms media watchdog 自动开流。
 
 麦克风权限：Linux 走 PipeWire/Pulse；Android 的 `RECORD_AUDIO` 由 `nsh.json` `capabilities.webview.media: ["microphone"]` 让 `nsh package` 写进 manifest，首次 PTT 在 UI 线程 `requestPermissions`。授权前采集启动失败只记一次日志；授权后下一次 watchdog 自动开流。
 
@@ -292,6 +292,7 @@ env "CC_armv7-linux-androideabi=$BIN/armv7a-linux-androideabi26-clang" \
 ```
 
 - hop/Session/`LiveJpeg`/`PcmIo` 全部编进 `libnsh.so`；PCM 用 cpal/Oboe，不是 `AudioTrack` 手写 JNI。
+- Oboe 的 C++ 运行库（`libc++_static` + `libc++abi`）由 nshm 的 `build.rs` 静态并入 `libnsh.so`；APK 不带 `libc++_shared.so`（NSH 的链接行不加 C++ 运行库，漏了会在 `System.loadLibrary` 报 `__cxa_pure_virtual`）。
 - 发现：不要假设 mDNS；设置里的 IP 是主路径。
 - 权限：`INTERNET`、`ACCESS_NETWORK_STATE`（runtime 自带）、`RECORD_AUDIO`（nsh.json `capabilities.webview.media`）；首次 PTT 弹系统授权。
 - `nsh package` 不收 `[package.metadata.nsh.android.permissions]`；`RECORD_AUDIO` 只能借 `webview.media` 声明。

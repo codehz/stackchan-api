@@ -13,17 +13,18 @@ pub const FRAME_SAMPLES: usize = PCM_BYTES / 2;
 pub const MAX_PLAY_FRAMES: usize = 4;
 pub const MAX_PLAY_SAMPLES: usize = FRAME_SAMPLES * MAX_PLAY_FRAMES;
 
-/// Initializes the Android audio context (`ndk-context` for cpal/Oboe).
-/// No-op elsewhere.
-pub(crate) fn warm_audio() {
-    #[cfg(target_os = "android")]
-    crate::android_audio::warm();
-}
-
 /// Asks for `RECORD_AUDIO` when PTT starts. No-op off Android.
 pub(crate) fn ensure_microphone() {
     #[cfg(target_os = "android")]
     crate::android_audio::ensure_microphone();
+}
+
+/// Diagnostics go to the platform log on Android (`logcat`), stderr elsewhere.
+fn warn(message: std::fmt::Arguments<'_>) {
+    #[cfg(target_os = "android")]
+    log::warn!("{message}");
+    #[cfg(not(target_os = "android"))]
+    eprintln!("{message}");
 }
 
 /// Local play/capture. cpal `Stream` is not `Send` on ALSA, so it lives on
@@ -112,10 +113,12 @@ fn pcm_thread(
                                 Ok(stream) => {
                                     output = Some(stream);
                                     last_output_error = None;
+                                    #[cfg(target_os = "android")]
+                                    log::info!("pcm: output stream started");
                                 }
                                 Err(error) => {
                                     if last_output_error.as_deref() != Some(error.as_str()) {
-                                        eprintln!("pcm: output: {error}");
+                                        warn(format_args!("pcm: output: {error}"));
                                         last_output_error = Some(error);
                                     }
                                 }
@@ -132,10 +135,12 @@ fn pcm_thread(
                                     Ok(stream) => {
                                         input = Some(stream);
                                         last_input_error = None;
+                                        #[cfg(target_os = "android")]
+                                        log::info!("pcm: input stream started");
                                     }
                                     Err(error) => {
                                         if last_input_error.as_deref() != Some(error.as_str()) {
-                                            eprintln!("pcm: input: {error}");
+                                            warn(format_args!("pcm: input: {error}"));
                                             last_input_error = Some(error);
                                         }
                                     }
@@ -274,8 +279,6 @@ pub fn pack_frame(samples: &[i16]) -> [u8; PCM_BYTES] {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn start_output(play: Arc<Mutex<VecDeque<i16>>>) -> Result<cpal::Stream, String> {
-    #[cfg(target_os = "android")]
-    crate::android_audio::context_ready()?;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     let host = cpal::default_host();
@@ -289,7 +292,7 @@ fn start_output(play: Arc<Mutex<VecDeque<i16>>>) -> Result<cpal::Stream, String>
     let channels = config.channels() as usize;
     let format = config.sample_format();
     let stream_config = config.config();
-    let err = |error| eprintln!("pcm: output callback: {error}");
+    let err = |error| warn(format_args!("pcm: output callback: {error}"));
 
     let stream = match format {
         cpal::SampleFormat::F32 => {
@@ -348,7 +351,9 @@ fn start_input(
     capturing: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, String> {
     #[cfg(target_os = "android")]
-    crate::android_audio::context_ready()?;
+    if !crate::android_audio::granted() {
+        return Err("microphone permission not granted".to_owned());
+    }
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     let host = cpal::default_host();
@@ -362,7 +367,7 @@ fn start_input(
     let channels = config.channels() as usize;
     let format = config.sample_format();
     let stream_config = config.config();
-    let err = |error| eprintln!("pcm: input callback: {error}");
+    let err = |error| warn(format_args!("pcm: input callback: {error}"));
 
     let stream = match format {
         cpal::SampleFormat::F32 => {
