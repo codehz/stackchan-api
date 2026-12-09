@@ -21,7 +21,11 @@ use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 use tokio::time::{interval_at, sleep_until, timeout, timeout_at, Instant};
 
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Android's `.local` resolver sends one-shot mDNS queries from an ephemeral
+/// port. It resolves AAAA and A in parallel; with an IPv4-only responder both
+/// spend 2.2 s on the IPv6 multicast leg, and the AAAA query another 2.2 s on
+/// the IPv4 leg before `getaddrinfo` returns the A record.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Hello RTT budget; the hello datagram is resent every [`CONTROL_RETRY`].
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);

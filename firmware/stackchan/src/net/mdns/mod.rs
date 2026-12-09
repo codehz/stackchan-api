@@ -71,7 +71,9 @@ pub async fn mdns_task(stack: Stack<'static>) -> ! {
         let Some(ip) = current_ip(stack) else {
             continue;
         };
-        let Some(response) = packet::build_response(&query[..len], ip, &mut reply) else {
+        let Some(response) =
+            packet::build_response(&query[..len], ip, meta.endpoint.port, &mut reply)
+        else {
             continue;
         };
         let destination = if response.unicast {

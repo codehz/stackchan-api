@@ -78,7 +78,7 @@
 实现时自行敲定、不另开设计讨论的默认：
 
 - 中继资源前缀 `/v1/`。
-- mDNS：`stackchan.local`，`_stackchan._udp` SRV 端口 **3232**；TXT `udp=3232`。
+- mDNS：`stackchan.local`，`_stackchan._udp` SRV 端口 **3232**；TXT `udp=3232`。源端口非 5353 的 one-shot 查询按 RFC 6762 §6.7 回 legacy 单播（Android `getaddrinfo()` 解析 `.local` 依赖这点）。
 - 角度 API 用浮点度，固件内部再换成官方 0.1° 单位。
 - RGB、运动、PTT 互不互斥；并发后写覆盖。
 - 协议 crate：`crates/stackchan-proto`，`no_std`，固件与 `stackchan-link` 共用。hop 会话不进 proto。

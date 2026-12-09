@@ -177,7 +177,7 @@ session.disconnect();
 
 `Health` / `Pose` 字段与 `DESIGN.md` §6.2 JSON 设备段同名（`yaw_deg` 一位小数在 **映射层** 做，link 内部保持 `f32`）。
 
-设置：上次 host 写入 NSH `Storage`。Android 上 `.local` 常不可解析，UI 必须能填 IP（v1 Linux 也要有这个输入，避免 Avahi 缺失时卡死）。
+设置：上次 host 写入 NSH `Storage`。Android 12+ 的 resolver 支持 `getaddrinfo()` 解析 `.local`（one-shot mDNS），前提是 AP 转发组播且默认网络不是 VPN/移动数据；旧版 Android 和模拟器仍可能失败。UI 必须能填 IP（v1 Linux 也要有这个输入，避免 Avahi 缺失时卡死）。
 
 ### 6.3 `LiveJpeg` 组件
 
@@ -353,7 +353,7 @@ nsh run app --target linux
 - **cpal 设备选择**：默认输出可能不是扬声器。v1 用系统默认；失败在 UI 显示 `audio`。
 - **GTK + cpal**：已知可共存；若 GL 上下文线程冲突，把播放放到 cpal 回调内拷贝环形缓冲，解码仍在 tokio。
 - **JPEG 解码 CPU**：QVGA ~6 fps 远小于一核；VGA 快照一次性。
-- **`.local` on Android / 无 Avahi 的 Linux**：必须允许 IP。
+- **`.local` on Android / 无 Avahi 的 Linux**：Android 12+ 走系统 resolver 的 one-shot mDNS；旧版、VPN 默认网络或 AP 过滤组播时失败。必须允许 IP。
 - **第二 `hello`**：用户同时开查看器与 nsh 会「画面突然没了」。UI 提示，不在协议层加锁。
 
 ---

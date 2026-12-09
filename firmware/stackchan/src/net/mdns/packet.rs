@@ -28,6 +28,8 @@ const CLASS_MASK: u16 = 0x7FFF;
 
 const TTL_HOST: u32 = 120;
 const TTL_SERVICE: u32 = 4500;
+/// RFC 6762 §6.7 caps TTLs in legacy unicast responses at ten seconds.
+const LEGACY_TTL: u32 = 10;
 const CONTROL_PORT: u16 = stackchan_proto::CONTROL_PORT;
 const TXT_UDP: &[u8] = b"\x08udp=3232";
 const MAX_NAME_LEN: usize = 64;
@@ -35,13 +37,19 @@ const MAX_NAME_JUMPS: u8 = 8;
 
 pub struct Response {
     pub len: usize,
-    /// The querier asked for a unicast response (QU bit).
+    /// Send the reply to the query's source address and port instead of the
+    /// multicast group.
     pub unicast: bool,
 }
 
 /// Builds a response to an mDNS query, or returns `None` when the packet is
 /// not a query we answer.
-pub fn build_response(query: &[u8], ip: Ipv4Addr, reply: &mut [u8]) -> Option<Response> {
+pub fn build_response(
+    query: &[u8],
+    ip: Ipv4Addr,
+    source_port: u16,
+    reply: &mut [u8],
+) -> Option<Response> {
     if query.len() < 12 || reply.len() < 12 {
         return None;
     }
@@ -54,34 +62,36 @@ pub fn build_response(query: &[u8], ip: Ipv4Addr, reply: &mut [u8]) -> Option<Re
         return None;
     }
 
-    let mut read = 12;
-    let mut write = 12;
-    let mut answers = 0u16;
-    let mut unicast = false;
+    // RFC 6762 §6.7: a query from a source port other than 5353 is a
+    // one-shot (legacy) query. It gets a conventional unicast DNS response:
+    // query ID echoed, cache-flush clear, TTL <= 10 s. Android's `.local`
+    // resolver (getaddrinfo) sends exactly this.
+    let legacy = source_port != PORT;
 
+    // First pass: find the end of the question section and the QU bit.
+    // Compression would make an echoed question point into the query, so such
+    // a section is not copied verbatim.
+    let mut read = 12;
+    let mut qu = false;
+    let mut echoable = true;
     for question in 0..question_count {
         let mut name = [0u8; MAX_NAME_LEN];
-        let (next, name_len) = read_name(query, read, &mut name)?;
+        let (next, _len, compressed) = read_name(query, read, &mut name)?;
         read = next;
         if read + 4 > query.len() {
             return None;
         }
-        let qtype = u16::from_be_bytes([query[read], query[read + 1]]);
-        let qclass = u16::from_be_bytes([query[read + 2], query[read + 3]]);
-        read += 4;
-
+        if compressed {
+            echoable = false;
+        }
         if question == 0 {
-            unicast = qclass & CLASS_UNICAST_RESPONSE != 0;
+            qu = u16::from_be_bytes([query[read + 2], query[read + 3]]) & CLASS_UNICAST_RESPONSE
+                != 0;
         }
-        if qclass & CLASS_MASK != CLASS_IN {
-            continue;
-        }
-        answers += add_answers(reply, &mut write, &name[..name_len], qtype, ip)?;
+        read += 4;
     }
-
-    if answers == 0 {
-        return None;
-    }
+    let questions_end = read;
+    let unicast = legacy || qu;
 
     reply[0..2].copy_from_slice(&query[0..2]);
     if !unicast {
@@ -89,9 +99,41 @@ pub fn build_response(query: &[u8], ip: Ipv4Addr, reply: &mut [u8]) -> Option<Re
         reply[0..2].fill(0);
     }
     reply[2..4].copy_from_slice(&0x8400u16.to_be_bytes()); // QR=1, AA=1
-    reply[4..6].fill(0); // no question echo
-    reply[6..8].copy_from_slice(&answers.to_be_bytes());
     reply[8..12].fill(0);
+
+    let mut write = 12;
+    let mut qdcount = 0u16;
+    if legacy && echoable {
+        let section = query.get(12..questions_end)?;
+        reply
+            .get_mut(write..write + section.len())?
+            .copy_from_slice(section);
+        write += section.len();
+        qdcount = question_count;
+    }
+
+    // Second pass: write answers from parsed names, never raw query bytes.
+    let mut read = 12;
+    let mut answers = 0u16;
+    for _ in 0..question_count {
+        let mut name = [0u8; MAX_NAME_LEN];
+        let (next, name_len, _) = read_name(query, read, &mut name)?;
+        read = next;
+        let qtype = u16::from_be_bytes([query[read], query[read + 1]]);
+        let qclass = u16::from_be_bytes([query[read + 2], query[read + 3]]);
+        read += 4;
+        if qclass & CLASS_MASK != CLASS_IN {
+            continue;
+        }
+        answers += add_answers(reply, &mut write, &name[..name_len], qtype, ip, legacy)?;
+    }
+
+    if answers == 0 {
+        return None;
+    }
+
+    reply[4..6].copy_from_slice(&qdcount.to_be_bytes());
+    reply[6..8].copy_from_slice(&answers.to_be_bytes());
 
     Some(Response {
         len: write,
@@ -166,8 +208,16 @@ fn add_answers(
     qname: &[u8],
     qtype: u16,
     ip: Ipv4Addr,
+    legacy: bool,
 ) -> Option<u16> {
     let wants = |record_type: u16| qtype == record_type || qtype == TYPE_ANY;
+    // Legacy unicast replies must not set cache-flush (RFC 6762 §6.7).
+    let class = if legacy {
+        CLASS_IN
+    } else {
+        CLASS_IN | CLASS_CACHE_FLUSH
+    };
+    let ttl = |value: u32| if legacy { value.min(LEGACY_TTL) } else { value };
     let mut answers = 0;
 
     if qname == HOST_NAME && wants(TYPE_A) {
@@ -176,8 +226,8 @@ fn add_answers(
             write,
             HOST_NAME,
             TYPE_A,
-            CLASS_IN | CLASS_CACHE_FLUSH,
-            TTL_HOST,
+            class,
+            ttl(TTL_HOST),
             &ip.octets(),
         )?;
         answers += 1;
@@ -191,7 +241,7 @@ fn add_answers(
             SERVICE_NAME,
             TYPE_PTR,
             CLASS_IN,
-            TTL_SERVICE,
+            ttl(TTL_SERVICE),
             &rdata[..rdata_len],
         )?;
         answers += 1;
@@ -206,8 +256,8 @@ fn add_answers(
                 write,
                 INSTANCE_NAME,
                 TYPE_SRV,
-                CLASS_IN | CLASS_CACHE_FLUSH,
-                TTL_HOST,
+                class,
+                ttl(TTL_HOST),
                 &rdata[..rdata_len],
             )?;
             answers += 1;
@@ -218,8 +268,8 @@ fn add_answers(
                 write,
                 INSTANCE_NAME,
                 TYPE_TXT,
-                CLASS_IN | CLASS_CACHE_FLUSH,
-                TTL_HOST,
+                class,
+                ttl(TTL_HOST),
                 TXT_UDP,
             )?;
             answers += 1;
@@ -234,7 +284,7 @@ fn add_answers(
             SERVICES_NAME,
             TYPE_PTR,
             CLASS_IN,
-            TTL_SERVICE,
+            ttl(TTL_SERVICE),
             &rdata[..rdata_len],
         )?;
         answers += 1;
@@ -286,13 +336,13 @@ fn write_name(buffer: &mut [u8], write: &mut usize, name: &[u8]) -> Option<()> {
 }
 
 /// Reads a (possibly compressed) name into `out`, lower-cased and without the
-/// trailing dot. Returns the offset after the name in the original packet and
-/// the lower-cased length.
+/// trailing dot. Returns the offset after the name in the original packet, the
+/// lower-cased length, and whether a compression pointer was followed.
 fn read_name(
     message: &[u8],
     mut offset: usize,
     out: &mut [u8; MAX_NAME_LEN],
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, bool)> {
     let mut next = 0;
     let mut jumped = false;
     let mut length = 0;
@@ -304,7 +354,7 @@ fn read_name(
             if !jumped {
                 next = offset + 1;
             }
-            return Some((next, length));
+            return Some((next, length, jumped));
         }
 
         match byte & 0xC0 {
