@@ -143,6 +143,9 @@ jobs:
   nsh-android:
     name: nsh app (Android)
     runs-on: ubuntu-latest
+    env:
+      ANDROID_SDK_ROOT: ${{ runner.temp }}/android-sdk
+      ANDROID_HOME: ${{ runner.temp }}/android-sdk
     steps:
       - uses: actions/checkout@v4
 
@@ -150,7 +153,7 @@ jobs:
         uses: jlumbroso/free-disk-space@v1.3.1
         with:
           tool-cache: false
-          android: false
+          android: true
 
       - uses: actions/setup-java@v4
         with:
@@ -165,10 +168,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            /usr/local/lib/android/sdk/ndk/${{ env.NDK_VERSION }}
-            /usr/local/lib/android/sdk/build-tools/35.0.1
-            /usr/local/lib/android/sdk/platforms/android-35
-          key: android-sdk-${{ runner.os }}-35-35.0.1-${{ env.NDK_VERSION }}
+            ${{ env.ANDROID_SDK_ROOT }}/cmdline-tools
+            ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
+            ${{ env.ANDROID_SDK_ROOT }}/build-tools/35.0.1
+            ${{ env.ANDROID_SDK_ROOT }}/platforms/android-35
+          key: android-sdk-v2-${{ runner.os }}-35-35.0.1-${{ env.NDK_VERSION }}
 
       - name: Install build dependencies
         run: |
