@@ -2,7 +2,7 @@
 
 状态：Linux 控制面与 Android APK 打包已落地（`Session` / `LiveJpeg` / `PcmIo` / look·drive·RGB·still）。hop 线规仍以 [`DESIGN.md`](DESIGN.md) 为准；本文只规定专用客户端。
 
-NSH 0.8.1（本机 CLI）。Linux（GTK 4）为日常目标；Android 走同一 nshm（cpal/Oboe），打包见 §10。
+NSH 0.9.0（本机 CLI）。Linux（GTK 4）为日常目标；Android 走同一 nshm（cpal/Oboe），打包见 §10。
 
 ---
 
@@ -142,7 +142,7 @@ app TSX           → stackchan-native（nshm specifier）
 
 `nsh init app --template mixed`（或手写同等骨架）。`nsh.json` `"dependencies"`：`{ "stackchan-native": { "path": "ext/stackchan-native" } }`。
 
-`nsh-core` 版本锁到本机 `nsh` 0.8.1 带的那套，不自行抬。
+`nsh-core` 版本锁到本机 `nsh` 0.9.0 带的那套，不自行抬。
 
 根节点是 `<Window>`，`nsh.json` `"capabilities"` 必须含 `"windows": true` 与 `"application": true`：首个窗口同样要授权；缺 `windows` 时启动即报 `windows of the app's own are not granted by capabilities.windows`，缺 `application` 时 GTK 主窗口/菜单/托盘/退出/重启均未授权。
 
@@ -209,7 +209,7 @@ Linux v1 与 Android：
 
 PTT：TSX 按住 → `session.ptt(true)` 且 `PcmIo` 开采集；松开两条都关。设备 PTT 期间本就静音上行，客户端不必 AEC。
 
-Android：cpal 的 Oboe 后端（`cfg(target_os = "android")`）。NSH 0.8.1 在首个 `NshView` 创建时已把 VM 与 `Application` 写进 `ndk_context`，nshm 不再自建；`android_audio.rs` 只负责 `RECORD_AUDIO`——PTT 时用 `NshView` 的 Activity 弹 `requestPermissions`。未授权时采集返回固定错误、只记一次日志；授权后 200 ms media watchdog 自动开流。
+Android：cpal 的 Oboe 后端（`cfg(target_os = "android")`）。NSH 0.9.0 在首个 `NshView` 创建时已把 VM 与 `Application` 写进 `ndk_context`，nshm 不再自建；`android_audio.rs` 只负责 `RECORD_AUDIO`——PTT 时用 `NshView` 的 Activity 弹 `requestPermissions`。未授权时采集返回固定错误、只记一次日志；授权后 200 ms media watchdog 自动开流。
 
 麦克风权限：Linux 走 PipeWire/Pulse；Android 的 `RECORD_AUDIO` 由 `nsh.json` `capabilities.webview.media: ["microphone"]` 让 `nsh package` 写进 manifest，首次 PTT 在 UI 线程 `requestPermissions`。授权前采集启动失败只记一次日志；授权后下一次 watchdog 自动开流。
 

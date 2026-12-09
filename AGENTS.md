@@ -103,7 +103,7 @@ nsh test app
 nsh run app --target linux
 ```
 
-Keep `nsh-core` / `nsh-base` at the CLI version (0.8.1). The nshm crate has its own empty `[workspace]` so it is not part of a root workspace. Hop I/O runs on nshm's tokio runtime; do not `block_on` on the engine thread.
+Keep `nsh-core` / `nsh-base` at the CLI version (0.9.0). The nshm crate has its own empty `[workspace]` so it is not part of a root workspace. Hop I/O runs on nshm's tokio runtime; do not `block_on` on the engine thread.
 
 No Makefile, justfile, Docker, or CI. `cargo fmt` / `clippy` / `check` per package. Firmware denies `clippy::mem_forget` and `clippy::large_stack_frames` (`stack-size-threshold = 1024`).
 
@@ -176,7 +176,7 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. The hop is binary (no serde
 
 ## Runtime/Tooling Preferences
 
-- **Cargo only** for hop/firmware. Host/link/proto: Rust 1.85, edition 2021. Firmware: edition 2024, Cargo `rust-version = "1.95"`, verified `esp` = 1.97.0-nightly (espup). NSH nshm: edition 2024, `nsh-core`/`nsh-base` 0.8.1.
+- **Cargo only** for hop/firmware. Host/link/proto: Rust 1.85, edition 2021. Firmware: edition 2024, Cargo `rust-version = "1.95"`, verified `esp` = 1.97.0-nightly (espup). NSH nshm: edition 2024, `nsh-core`/`nsh-base` 0.9.0.
 - Firmware target is `xtensa-esp32s3-none-elf`; do not `rustup target add` a stock target.
 - `esp-config.toml` is not in git. Recreate an empty `[env]` file if Cargo complains about the include.
 - Discovery uses the OS resolver (`stackchan.local`). Linux needs Avahi/`nss-mdns`; otherwise pass `--device <ip>`.

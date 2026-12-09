@@ -10,8 +10,8 @@ publish = false
 anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 log = "0.4"
-nsh-core = "0.8.1"
-nsh-base = "0.8.1"
+nsh-core = "0.9.0"
+nsh-base = "0.9.0"
 stackchan-link = { path = "../../../crates/stackchan-link" }
 stackchan-proto = { path = "../../../crates/stackchan-proto", features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }

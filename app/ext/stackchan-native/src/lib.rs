@@ -1,7 +1,7 @@
 //! App-owned nshm (`nsh.json` `"dependencies"`): TSX imports `stackchan-native`.
 //!
 //! Hop I/O is [`session::Session`] over `stackchan-link`. Do not depend on
-//! WebRTC. Keep `nsh-core` at the CLI's 0.8.1.
+//! WebRTC. Keep `nsh-core` at the CLI's 0.9.0.
 
 #[cfg(target_os = "android")]
 mod android_audio;
