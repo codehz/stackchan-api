@@ -149,6 +149,7 @@ let desiredPitch = 45;
 let sentYaw = 0;
 let sentPitch = 45;
 let lastDriveAt = 0;
+let pitchSynced = false;
 
 function setKnob(nx, ny) {
   const knob = $('knob');
@@ -317,6 +318,7 @@ pttButton.addEventListener('pointerup', stopPtt);
 pttButton.addEventListener('pointercancel', stopPtt);
 
 function showDisconnected(detail) {
+  pitchSynced = false;
   $('health').classList.add('down');
   $('health').textContent = 'link     down\n' + (detail || 'device unreachable');
 }
@@ -328,6 +330,18 @@ function showHealth(health) {
   }
   const wifi = health.wifi || {};
   const pose = health.pose || {};
+  // 每次连接成功后只把俯仰指示器对齐到设备当前姿态一次；拖动中不打断用户输入。
+  if (!pitchSynced && typeof pose.pitch_deg === 'number') {
+    pitchSynced = true;
+    if (!stickHeld) {
+      const current = Math.max(PITCH_MIN, Math.min(PITCH_MAX, Math.round(pose.pitch_deg)));
+      desiredPitch = current;
+      sentPitch = current;
+      $('pitch').value = String(current);
+      $('pitchv').textContent = String(current);
+      setKnob(0, pitchToNy(current));
+    }
+  }
   const audio = health.audio || {};
   const relay = health.relay || {};
   $('health').classList.remove('down');

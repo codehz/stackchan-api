@@ -419,6 +419,7 @@ function App() {
   const stickW = signal(0);
   const stickH = signal(0);
   const stickLast = { at: 0 };
+  let pitchSynced = false;
   const stillOpen = signal(false);
   const capturing = signal(false);
   const copying = signal(false);
@@ -444,7 +445,25 @@ function App() {
   const previewHeight = () =>
     Math.min((windowSize().width - 24) * 0.75, windowSize().height * 0.46);
 
-  session.onHealth((h) => health.set(h));
+  session.onHealth((h) => {
+    health.set(h);
+    if (!h) {
+      // Next connection gets its own one-time pitch sync.
+      pitchSynced = false;
+      return;
+    }
+    if (pitchSynced || !h.pose) {
+      return;
+    }
+    pitchSynced = true;
+    if (stickHeld()) {
+      return;
+    }
+    const current = Math.max(PITCH_MIN, Math.min(PITCH_MAX, Math.round(h.pose.pitch_deg)));
+    pitch.set(current);
+    knobX.set(0);
+    knobY.set(pitchToNy(current));
+  });
 
   effect(() => {
     void Storage.getItem(HOST_KEY).then((saved) => {
