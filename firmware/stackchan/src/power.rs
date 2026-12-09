@@ -1,7 +1,8 @@
 //! Media rails, backlight-adjacent flags, and session-down deep idle.
 //!
-//! Host `media` toggles camera/audio. Deep idle (no control session) also drops
-//! RGB, servo VM EN and allows Wi-Fi modem sleep. Peer replace is not deep idle.
+//! Host `media` toggles camera/audio. Deep idle (no control session) also cuts
+//! all three camera rails, RGB, servo VM EN and allows Wi-Fi modem sleep. Peer
+//! replace is not deep idle.
 
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +56,14 @@ pub async fn enter_deep_idle() {
     } else {
         hud::set_servos(false);
     }
+    // Cut the camera last: every earlier step needs I²C, and an unpowered
+    // GC0308 can clamp the shared SCCB bus.
+    println!("power: cutting camera rails");
+    if let Err(error) = bsp::i2c::set_camera_power(false).await {
+        println!("power: camera rails off failed: {error:?}");
+    } else {
+        println!("power: camera rails off");
+    }
     net::set_modem_sleep(true);
 }
 
@@ -63,6 +72,14 @@ pub async fn leave_deep_idle() {
         return;
     }
     println!("power: leave deep idle");
+    // Restore the camera rails before any other I²C: a clamped SCCB bus would
+    // make the AXP itself unreachable.
+    println!("power: restoring camera rails");
+    if let Err(error) = bsp::i2c::set_camera_power(true).await {
+        println!("power: camera rails on failed: {error:?}");
+    } else {
+        println!("power: camera rails on");
+    }
     net::set_modem_sleep(false);
     match bsp::i2c::ensure_servo_power().await {
         Ok(cycled) => {

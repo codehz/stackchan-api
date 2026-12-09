@@ -569,7 +569,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 | RGB | `PUT /v1/rgb` 灯变，不破坏运动 |
 | 回归 | `DEBUG.md` 的 USB 烧录路径仍可用 |
 | 省电 | `serve` 无浏览器时 health `power.camera=false`；打开查看器后出画；关标签约 10 s 后相机再睡 |
-| 快照唤醒 | park 后 `snapshot` 约 1 s 返回 **640×480 q95 4:2:0** JPEG。enable 先重写 AXP `LDO_ONOFF`（背光+ALDO3）；失败才 503。中继 `media` 单飞，不在 200 ms watchdog 里叠命令 |
+| 快照唤醒 | park 后 `snapshot` 约 1 s 返回 **640×480 q95 4:2:0** JPEG。enable 先重写 AXP `LDO_ONOFF` 恢复相机三路轨；失败才 503。中继 `media` 单飞，不在 200 ms watchdog 里叠命令 |
 | 灭屏 | 无相机：无 IP 时 5 min / 有 IP 后 30 s 不遥控则背光灭；`look` 或串口 `pose` 背光亮；打开 WebRTC 背光保持 |
 | 深空闲 | 停 `serve` 后 RGB 灭、舵机 VM EN 关；再 `serve` 后头回到断开前姿态（允许机械偏移） |
 
@@ -587,7 +587,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 - **官方 yaw 位置不是真 360°**：超过 ±128° 必须 `drive`，查看器不能把水平速度当成绝对角。
 - **无标定**：若机械零点偏了，`home` 不正对。接受。
 - **明文麦克风**：局域网内能打到中继的人可听。接受。
-- **GC0308 park 后 SCCB**：停 DMA 1–2 min 后从机 NACK，直到 AXP `LDO_ONOFF` 被重写（背光+ALDO3）。enable 自己做这次写入；hello **不开**相机。失败仍只脉冲一次 ALDO3。
+- **GC0308 park 后 SCCB**：停 DMA 1–2 min 后从机 NACK，直到 AXP `LDO_ONOFF` 被重写（相机三路轨）。enable 自己做这次写入；hello **不开**相机。失败仍只脉冲一次 ALDO3。
 - **编解码器睡眠**：对仍在跑的 I2S TX 写 ES7210 reset / AW88298 PWDN 会欠载循环。`audio=false` 先停 TX/RX DMA，再 AW88298 `0x04=0x4003`（PWDN=1，I²C 仍可读）+ ES7210 reset。`audio=true` 先恢复时钟再 init。
 - **舵机 VM EN**：机械上断电不垂头；重上电后 goal 丢失，hello 后 `look` 上次姿态，角度允许和断电前有偏移。
 - **Wi-Fi 省电 / AMPDU**：STA 必须在 `esp_wifi_start` 后再关 Power Save；与 GL-MT3000 组合时关闭 AMPDU RX/TX，否则大帧/突发仍会丢。这与传输层无关，link 替换后仍要保持。
@@ -646,7 +646,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 
 | 字段 | true | false |
 |---|---|---|
-| `camera` | 核 1 DMA+JPEG、UDP JPEG（ALDO3 保持） | 停 DMA/JPEG |
+| `camera` | 核 1 DMA+JPEG、UDP JPEG（轨保持） | 停 DMA/JPEG（轨保持，深空闲才断三路） |
 | `audio` | PCM UDP 上行；I2S 时钟 + 编解码器 | 停上行与 I2S DMA；ES7210 reset、AW88298 PWDN=1 |
 
 默认（`hello` 之后、尚未 `media`）：两轨都关。旧中继不发 `media` 则永远无画面——hop 私有，固件与 `host/` 必须一起更新。
@@ -665,7 +665,8 @@ PTT 在 `audio=false` 时失败 `"audio"`。中继先 `media audio=true` 再 `pt
 2. 记住当前姿态（读失败则跳过恢复）。
 3. RGB 全 0。
 4. PY32 VM EN 关。机械不垂头；下次 `hello` 后 `enable_servo_power`，等 SCS0009 应答（约 680 ms）后重建扭矩/位置模式并保持当前姿态，再 `look(上次 yaw, pitch)`。偏移与冷启动同类，接受。会话按需出现，这段唤醒延迟换常驻功耗。
-5. `WifiController::set_power_saving` 打开 modem sleep。`hello` 成功立刻再走现有 `disable_power_save`。有会话期间禁止 PS。
+5. 相机三路供电断：ALDO3 `VDDCAM_3V3`（I/O + 20 MHz 晶振）、BLDO1 `AVDD`（模拟）、BLDO2 `DVDD`（数字核 + SCCB I/O）。GC0308 的 PWDN 在板上 10 k 下拉、未接 GPIO，只能靠断电进入 10 µA 级待机。`leave_deep_idle` 第一件事恢复三路，且早于任何别的 I²C；实测唤醒后相机能重新 init 并出帧。
+6. `WifiController::set_power_saving` 打开 modem sleep。`hello` 成功立刻再走现有 `disable_power_save`。有会话期间禁止 PS。
 
 媒体空闲（会话还在）以及第二路 `serve` 踢第一路：**不**关 VM EN、**不**关 RGB、**不**开 Wi‑Fi PS。新会话仍须再发 `media`。
 
@@ -685,7 +686,7 @@ stateDiagram-v2
   ScreenOff --> ScreenOn: 串口命令或 look/drive/stop/home/rgb/ptt
 ```
 
-关屏：BLDO1 + DLDO1 掉电，HUD 任务跳过 SPI。不关 BLDO2、不 `ili9342` 全 sleep 重 init。AW9523 P1_7 背光 boost 可随 BLDO 一起关。关屏后 HUD 不再 2 Hz 轮询：等 `activity`/相机唤醒，每 30 s 读一次电池。
+关屏：DLDO1（`VCC_BL`）+ AW9523 P1_7 boost 掉电，HUD 任务跳过 SPI。相机 AVDD/DVDD 与面板逻辑不随屏幕关；不 `ili9342` 全 sleep 重 init。关屏后 HUD 不再 2 Hz 轮询：等 `activity`/相机唤醒，每 30 s 读一次电池。
 
 唤醒不接 FT6336U。
 
@@ -696,7 +697,7 @@ stateDiagram-v2
 | `stackchan-proto` | `Command::Media { camera, audio }` |
 | 固件 `camera` | 核 1 可暂停；enable 先 `reassert_power_rails`；SCCB 在独立任务；失败脉冲一次 ALDO3 |
 | 固件 `audio` | 停 TX/RX DMA 后 PWDN/reset；enable 先恢复时钟再 init |
-| 固件 `bsp` | 背光 BLDO1/DLDO1（缓存 0x90）、VM EN 关、RGB 0 |
+| 固件 `bsp` | 背光 DLDO1（缓存 0x90）、深空闲断相机三路 ALDO3/BLDO1/BLDO2、VM EN 关、RGB 0 |
 | 固件 `link` | `media` dispatch；session 结束走深空闲；`hello` 后恢复舵机姿态 |
 | 固件 `net` | 仅深空闲开 PS；`hello` 后必须再 `disable_power_save` |
 | 固件 `hud` | 背光状态；health `power.*` |

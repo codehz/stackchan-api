@@ -27,7 +27,15 @@ const AXP_REG_BAT_ADC_HI: u8 = 0x34;
 const AXP_REG_LDO_ONOFF: u8 = 0x90;
 const AXP_ALDO3: u8 = 1 << 2;
 const AXP_BLDO1: u8 = 1 << 4;
+const AXP_BLDO2: u8 = 1 << 5;
 const AXP_DLDO1: u8 = 1 << 7;
+/// Camera rails cut in deep idle: ALDO3 `VDDCAM_3V3` (I/O + oscillator),
+/// BLDO1 `AVDD` (analogue) and BLDO2 `DVDD` (digital core + SCCB I/O).
+///
+/// Verified on hardware: leaving deep idle restores all three before any other
+/// I²C access, and the GC0308 re-initialises normally. Keep that ordering —
+/// `leave_deep_idle` must write this register first.
+const AXP_CAMERA_RAILS: u8 = AXP_ALDO3 | AXP_BLDO1 | AXP_BLDO2;
 const AW_P1_BACKLIGHT_BOOST: u8 = 1 << 7;
 
 static LDO_ONOFF: AtomicU8 = AtomicU8::new(0xBF);
@@ -37,10 +45,10 @@ static LDO_ONOFF: AtomicU8 = AtomicU8::new(0xBF);
 const AXP_INIT: &[(u8, u8)] = &[
     (0x92, 13),   // ALDO1 = 1.8 V, AW88298
     (0x93, 28),   // ALDO2 = 3.3 V, ES7210
-    (0x94, 28),   // ALDO3 = 3.3 V, camera
+    (0x94, 28),   // ALDO3 = 3.3 V, camera VDDCAM_3V3
     (0x95, 28),   // ALDO4 = 3.3 V, TF card
-    (0x96, 28),   // BLDO1 = 3.3 V, LCD backlight
-    (0x97, 28),   // BLDO2 = 3.3 V, LCD logic
+    (0x96, 28),   // BLDO1 = 3.3 V, camera AVDD
+    (0x97, 28),   // BLDO2 = 3.3 V, camera DVDD
     (0x90, 0xBF), // enable ALDO1..4 + BLDO1..2
     (0x27, 0x00), // power-key hold timing
     (0x10, 0x30), // PMU common config, internal off-discharge
@@ -175,9 +183,10 @@ pub fn deassert_servo_power(i2c: &mut BoardI2c) -> Result<(), ServoPowerError> {
     Ok(())
 }
 
-/// LCD backlight (BLDO1 + DLDO1 + AW9523 boost). Leaves BLDO2 (panel logic) on.
+/// LCD backlight: DLDO1 → `VCC_BL` and the AW9523 boost. Camera rails are
+/// controlled by [`set_camera_power`], not by the screen.
 pub fn set_backlight(i2c: &mut BoardI2c, on: bool) -> Result<(), esp_hal::i2c::master::Error> {
-    set_ldo_bits(i2c, AXP_BLDO1 | AXP_DLDO1, on)?;
+    set_ldo_bits(i2c, AXP_DLDO1, on)?;
     rmw_bit(i2c, AW9523_ADDRESS, AW_OUTPUT_P1, AW_P1_BACKLIGHT_BOOST, on)
 }
 
@@ -193,11 +202,20 @@ fn set_ldo_bits(i2c: &mut BoardI2c, bits: u8, on: bool) -> Result<(), esp_hal::i
     Ok(())
 }
 
-/// ALDO3 (GC0308 analogue/digital). Off/on resets a sensor whose SCCB slave
-/// has stopped ACKing after a long DMA park. Callers must not hold this
-/// across a delay: pulse the rail with the I²C lock dropped between edges.
+/// ALDO3 only (`VDDCAM_3V3`). Off/on resets a sensor whose SCCB slave has
+/// stopped ACKing after a long DMA park. Callers must not hold this across a
+/// delay: pulse the rail with the I²C lock dropped between edges.
 pub fn set_camera_rail(i2c: &mut BoardI2c, on: bool) -> Result<(), esp_hal::i2c::master::Error> {
     set_ldo_bits(i2c, AXP_ALDO3, on)
+}
+
+/// Deep-idle camera rails: ALDO3 (`VDDCAM_3V3`), BLDO1 (`AVDD`) and
+/// BLDO2 (`DVDD`).
+///
+/// GC0308 has no usable software standby here (PWDN is tied low), so deep
+/// idle removes all of its rails. See [`AXP_CAMERA_RAILS`] for the wake order.
+pub fn set_camera_power(i2c: &mut BoardI2c, on: bool) -> Result<(), esp_hal::i2c::master::Error> {
+    set_ldo_bits(i2c, AXP_CAMERA_RAILS, on)
 }
 
 pub(crate) fn rmw_bit(

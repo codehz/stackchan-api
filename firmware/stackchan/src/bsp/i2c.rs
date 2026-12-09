@@ -9,7 +9,7 @@ use embassy_time::{Duration, Timer};
 use super::{
     BoardI2c, ServoPowerError, assert_servo_power, battery_mv, battery_percent,
     deassert_servo_power, rmw_bit, servo_power_latched, set_backlight as set_backlight_blocking,
-    set_camera_rail as set_camera_rail_blocking,
+    set_camera_power as set_camera_power_blocking,
 };
 use crate::exclusive::Exclusive;
 
@@ -79,15 +79,20 @@ pub async fn set_backlight(on: bool) -> Result<(), BusError> {
         .map_err(BusError::I2c)
 }
 
-/// Rewrite AXP `LDO_ONOFF` with backlight and ALDO3 on. A long GC0308 park
-/// leaves SCCB dead until this write; hop `media` must do it itself.
+/// Restores the three camera rails. Hop `media` and deep-idle wake must do this
+/// themselves: an unpowered GC0308 leaves SCCB dead until the AXP rails are
+/// rewritten.
 pub async fn reassert_power_rails() -> Result<(), BusError> {
-    with(|i2c| {
-        set_backlight_blocking(i2c, true)?;
-        set_camera_rail_blocking(i2c, true)
-    })
-    .await?
-    .map_err(BusError::I2c)
+    with(|i2c| set_camera_power_blocking(i2c, true))
+        .await?
+        .map_err(BusError::I2c)
+}
+
+/// Cuts or restores all camera-module rails (ALDO3 + BLDO1 + BLDO2).
+pub async fn set_camera_power(on: bool) -> Result<(), BusError> {
+    with(|i2c| set_camera_power_blocking(i2c, on))
+        .await?
+        .map_err(BusError::I2c)
 }
 
 pub async fn with_i2c<R>(operation: impl FnOnce(&mut BoardI2c) -> R) -> Result<R, BusError> {
