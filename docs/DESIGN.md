@@ -230,7 +230,7 @@ flowchart LR
 | `80` | ack | （无） |
 | `81` | pose | `yaw_deg:f32`, `pitch_deg:f32`, `spinning:bool` |
 | `82` | health | 见下 |
-| `83` | error | `code:u8`：1 cmd、2 servo、3 rgb、4 camera、5 audio |
+| `83` | error | `code:u8`：1 cmd、2 servo、3 rgb、4 camera、5 audio、6 rate_limited（新增值，旧中继把未知 code 整包丢弃并重试） |
 | `90` | health 事件 | 同 health，无 `id` |
 | `91` | pose 事件 | 同 `81`，无 `id` |
 
@@ -459,6 +459,8 @@ stateDiagram-v2
 - 堵转：不做官方那套电流检测；靠俯仰夹紧。文档警告手扳电机。
 
 `home`：`look(0, 45)`，不是重写零点。
+
+**舵机命令限流**：`look`、`drive`、`home` 共用一个令牌桶——每 40 ms 恢复 1 个令牌、最多积 2 个；超出的命令**不执行、不读总线**，直接回 `0x83` code 6 `rate_limited`。`stop` 永不限流，保证任何情况下都能停头。中继对 `rate_limited` 视为已合并，回 `202 {"ok":true,"throttled":true}` 而不是 5xx；浏览器摇杆本就丢弃响应。限流是加法式协议变更（同 `0x91` pose 事件），不抬 `CONTROL_VERSION`。
 
 ---
 

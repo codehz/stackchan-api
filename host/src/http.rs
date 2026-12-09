@@ -17,7 +17,7 @@ use stackchan_link::Device;
 use stackchan_proto::control::Reply;
 use stackchan_proto::PCM_BYTES;
 
-use crate::health_json::{device_error, health_json, pose_body, pose_value};
+use crate::health_json::{device_error, health_json, pose_body, pose_value, rate_limited};
 use crate::rtc::MediaHub;
 
 const VIEWER: &str = include_str!("viewer.html");
@@ -626,6 +626,17 @@ async fn offer(State(app): State<Arc<App>>, Json(body): Json<OfferBody>) -> Resp
 fn forward_pose(result: anyhow::Result<Reply>) -> Response {
     match result {
         Ok(reply) => {
+            // The device coalesced the command away; the next refresh carries
+            // the same intent, so this is not an HTTP failure.
+            if rate_limited(&reply) {
+                return no_store(
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({ "ok": true, "throttled": true })),
+                    )
+                        .into_response(),
+                );
+            }
             if let Some(code) = device_error(&reply) {
                 json_error(StatusCode::INTERNAL_SERVER_ERROR, &code)
             } else {

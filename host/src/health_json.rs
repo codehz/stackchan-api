@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 use stackchan_link::HealthView;
-use stackchan_proto::control::{Health, Pose, Reply};
+use stackchan_proto::control::{ErrorCode, Health, Pose, Reply};
 
 pub fn health_json(view: &HealthView) -> Value {
     let mut body = health_value(&view.health);
@@ -63,6 +63,11 @@ pub fn device_error(reply: &Reply) -> Option<String> {
         Reply::Error(code) => Some(code.as_str().to_string()),
         _ => None,
     }
+}
+
+/// The device coalesced the command away; callers may treat it as accepted.
+pub fn rate_limited(reply: &Reply) -> bool {
+    matches!(reply, Reply::Error(ErrorCode::RateLimited))
 }
 
 pub fn pose_body(reply: Reply) -> Value {
@@ -196,6 +201,12 @@ mod tests {
             device_error(&Reply::Error(ErrorCode::Audio)).as_deref(),
             Some("audio")
         );
+        assert_eq!(
+            device_error(&Reply::Error(ErrorCode::RateLimited)).as_deref(),
+            Some("rate_limited")
+        );
+        assert!(rate_limited(&Reply::Error(ErrorCode::RateLimited)));
+        assert!(!rate_limited(&Reply::Ack));
         assert_eq!(device_error(&Reply::Ack), None);
         assert_eq!(device_error(&Reply::Pose(empty_pose())), None);
     }

@@ -51,6 +51,11 @@ const DRIVE_PITCH_SPEED: u16 = 1000;
 /// A held velocity drive stops if no client refreshes it; a dropped viewer
 /// must not leave the head turning until someone sends `stop`.
 const DRIVE_TIMEOUT_MS: u64 = 10_000;
+/// Servo command admission: one token every 40 ms, at most two saved. The
+/// relay already spaces `drive` at 50 ms; the burst absorbs network jitter.
+/// `stop` is never limited.
+const ADMIT_INTERVAL_MS: u64 = 40;
+const ADMIT_BURST: u8 = 2;
 /// Budget for the SCS0009 boot after VM EN is asserted: measured ~680 ms past
 /// the PY32 latch before the first position read answers.
 const SERVO_BOOT_TIMEOUT: Duration = Duration::from_millis(2000);
@@ -64,6 +69,8 @@ pub enum MotionError {
     Checksum,
     /// The servo rail could not be restored after a bus fault.
     Power,
+    /// Too soon after the last admitted command; nothing was sent to the bus.
+    RateLimited,
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +93,48 @@ pub struct Motion {
     pitch_target: Option<f32>,
     /// Deadline for a held yaw drive; `None` when yaw is at rest.
     drive_deadline: Option<Instant>,
+    /// Shared token bucket for discrete servo commands.
+    admit: Admit,
+}
+
+/// Token bucket for `look`/`drive`/`home`. Rejected commands never touch the
+/// bus, so a flood costs one clock read and one UDP reply.
+struct Admit {
+    tokens: u8,
+    last: Instant,
+}
+
+impl Admit {
+    fn new() -> Self {
+        Self {
+            tokens: ADMIT_BURST,
+            last: Instant::now(),
+        }
+    }
+
+    /// Consume one token if the refill interval has elapsed. `now` is the
+    /// caller's `Instant::now()`, taken under the motion lock.
+    fn take(&mut self, now: Instant) -> bool {
+        if self.tokens < ADMIT_BURST {
+            let elapsed_ms = now.saturating_duration_since(self.last).as_millis();
+            let steps = elapsed_ms / ADMIT_INTERVAL_MS;
+            if steps > 0 {
+                let add = steps.min(u64::from(ADMIT_BURST - self.tokens)) as u8;
+                self.tokens += add;
+                self.last += Duration::from_millis(u64::from(add) * ADMIT_INTERVAL_MS);
+                if self.tokens == ADMIT_BURST {
+                    self.last = now;
+                }
+            }
+        } else {
+            self.last = now;
+        }
+        if self.tokens == 0 {
+            return false;
+        }
+        self.tokens -= 1;
+        true
+    }
 }
 
 static STORE: Exclusive<Motion> = Exclusive::new();
@@ -187,6 +236,16 @@ pub async fn drive_watchdog_task() -> ! {
 }
 
 impl Motion {
+    /// Admit one discrete servo command. `stop` bypasses this and can always
+    /// halt the head.
+    fn admit(&mut self) -> Result<(), MotionError> {
+        if self.admit.take(Instant::now()) {
+            Ok(())
+        } else {
+            Err(MotionError::RateLimited)
+        }
+    }
+
     fn new(uart: Uart<'static, Async>) -> Self {
         Self {
             bus: Bus::new(uart),
@@ -199,6 +258,7 @@ impl Motion {
             yaw_driving: false,
             pitch_target: None,
             drive_deadline: None,
+            admit: Admit::new(),
         }
     }
 
@@ -251,6 +311,7 @@ impl Motion {
         pitch_deg: f32,
         speed: u16,
     ) -> Result<Pose, MotionError> {
+        self.admit()?;
         let yaw = clamp_yaw(yaw_deg);
         let pitch = clamp_pitch(pitch_deg);
         let speed = speed.min(1000);
@@ -304,6 +365,7 @@ impl Motion {
     /// leaves pitch at its target; the pitch loop is only rewritten when the
     /// target changes.
     pub async fn drive(&mut self, yaw_vel: i16, pitch_deg: f32) -> Result<(), MotionError> {
+        self.admit()?;
         let yaw_vel = yaw_vel.clamp(-1000, 1000);
         let pitch = clamp_pitch(pitch_deg);
 

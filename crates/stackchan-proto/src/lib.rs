@@ -534,6 +534,7 @@ mod tests {
             ErrorCode::Rgb,
             ErrorCode::Camera,
             ErrorCode::Audio,
+            ErrorCode::RateLimited,
         ] {
             let packet = encode(&reply(13, Reply::Error(code)));
             assert_eq!(body(&packet), [0x83, 13, 0, 0, 0, code as u8]);
@@ -810,9 +811,9 @@ mod tests {
         *media.last_mut().unwrap() = 0x04;
         assert_eq!(decode(&media), None);
 
-        // Unknown error code.
+        // Unknown error code (first value past the defined ones).
         let mut error = encode(&reply(1, Reply::Error(ErrorCode::Cmd)));
-        *error.last_mut().unwrap() = 6;
+        *error.last_mut().unwrap() = 7;
         assert_eq!(decode(&error), None);
 
         // SSID length out of 1..=32.

@@ -124,6 +124,9 @@ pub enum ErrorCode {
     Rgb = 3,
     Camera = 4,
     Audio = 5,
+    /// A servo command arrived inside the device's admission window and was
+    /// not executed. Additive: older relays drop the unknown code and retry.
+    RateLimited = 6,
 }
 
 impl ErrorCode {
@@ -134,6 +137,7 @@ impl ErrorCode {
             3 => Some(Self::Rgb),
             4 => Some(Self::Camera),
             5 => Some(Self::Audio),
+            6 => Some(Self::RateLimited),
             _ => None,
         }
     }
@@ -145,6 +149,7 @@ impl ErrorCode {
             Self::Rgb => "rgb",
             Self::Camera => "camera",
             Self::Audio => "audio",
+            Self::RateLimited => "rate_limited",
         }
     }
 }
