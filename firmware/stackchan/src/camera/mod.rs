@@ -505,7 +505,9 @@ fn capture_thread(peripherals: CameraPeripherals) -> ! {
                 println!("camera: dma park seq={seq} dropped={dropped}");
             }
             CAPTURING.store(false, Ordering::Release);
-            CurrentThreadHandle::get().delay_until(Instant::now() + Duration::from_millis(50));
+            // Deep idle is the common state; 5 Hz is enough to notice a
+            // camera enable without keeping core 1 awake at 20 Hz.
+            CurrentThreadHandle::get().delay_until(Instant::now() + Duration::from_millis(200));
             continue;
         }
         if parked {

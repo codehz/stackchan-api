@@ -685,7 +685,7 @@ stateDiagram-v2
   ScreenOff --> ScreenOn: 串口命令或 look/drive/stop/home/rgb/ptt
 ```
 
-关屏：BLDO1 + DLDO1 掉电，HUD 任务跳过 SPI。不关 BLDO2、不 `ili9342` 全 sleep 重 init。AW9523 P1_7 背光 boost 可随 BLDO 一起关。
+关屏：BLDO1 + DLDO1 掉电，HUD 任务跳过 SPI。不关 BLDO2、不 `ili9342` 全 sleep 重 init。AW9523 P1_7 背光 boost 可随 BLDO 一起关。关屏后 HUD 不再 2 Hz 轮询：等 `activity`/相机唤醒，每 30 s 读一次电池。
 
 唤醒不接 FT6336U。
 
@@ -702,7 +702,7 @@ stateDiagram-v2
 | 固件 `hud` | 背光状态；health `power.*` |
 | `host` `rtc`/`http` + `stackchan-link` | 消费者计数、10 s 宽限、snapshot 一次性唤醒、`Device::media` |
 
-核 1 停车分支应等 `camera wanted` 信号，禁止 50 ms 轮询或 `spin_loop`。
+核 1 停车分支 200 ms 轮询 `camera wanted`（深度空闲常态），接相机最多晚 200 ms；后续可换信号等待。
 
 ### 19.6 不变量
 

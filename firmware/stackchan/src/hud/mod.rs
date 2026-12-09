@@ -12,6 +12,9 @@ use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use critical_section::Mutex;
+use embassy_futures::select::select;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::mono_font::ascii::FONT_6X10;
@@ -25,6 +28,8 @@ use crate::bsp::LcdDisplay;
 
 const REFRESH_MS: u64 = 500;
 const BATTERY_EVERY_FRAMES: u32 = 4;
+/// Screen-off idle: no render loop, one battery refresh per wait.
+const IDLE_WAIT_MS: u64 = 30_000;
 const SCREEN_IDLE_MS: u64 = 30_000;
 const SCREEN_NO_IP_IDLE_MS: u64 = 300_000;
 const LINE_X: i32 = 8;
@@ -105,6 +110,8 @@ impl Status {
 static STATUS: Mutex<RefCell<Status>> = Mutex::new(RefCell::new(Status::new()));
 
 static LAST_ACTIVITY_MS: AtomicU32 = AtomicU32::new(0);
+/// Wakes the HUD task out of its screen-off wait (activity or camera).
+static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 fn now_ms() -> u32 {
     Instant::now().as_millis() as u32
@@ -175,11 +182,13 @@ pub fn set_link(up: bool) {
 
 pub fn activity() {
     LAST_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
+    WAKE.signal(());
 }
 
 pub fn set_camera_power(on: bool) {
     if on {
         LAST_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
+        WAKE.signal(());
     }
     update(|status| status.camera_power = on);
 }
@@ -199,26 +208,49 @@ pub async fn hud_task(mut display: LcdDisplay) -> ! {
     let mut last = [LcdLine::new(); 5];
     let mut screen_cleared = false;
     loop {
-        if frame.is_multiple_of(BATTERY_EVERY_FRAMES) {
-            match crate::bsp::i2c::battery().await {
-                Ok((percent, millivolts)) => {
-                    if frame == 0 {
-                        println!("pmu: battery {percent}% {millivolts}mV");
-                    }
-                    set_battery(percent, millivolts);
-                }
-                Err(error) => println!("pmu: battery read failed: {error:?}"),
+        if snapshot().screen_on {
+            if frame.is_multiple_of(BATTERY_EVERY_FRAMES) {
+                refresh_battery(frame == 0).await;
             }
-        }
-        apply_backlight().await;
-        let status = snapshot();
-        if status.screen_on {
-            render(&mut display, &status, &mut last, &mut screen_cleared);
+            apply_backlight().await;
+            let status = snapshot();
+            if status.screen_on {
+                render(&mut display, &status, &mut last, &mut screen_cleared);
+            } else {
+                screen_cleared = false;
+            }
+            frame = frame.wrapping_add(1);
+            Timer::after(Duration::from_millis(REFRESH_MS)).await;
         } else {
-            screen_cleared = false;
+            // No SPI and no 2 Hz timer while dark. `hud::activity()` or the
+            // camera pokes `WAKE`; the timeout only refreshes the gauge.
+            let _ = select(
+                WAKE.wait(),
+                Timer::after(Duration::from_millis(IDLE_WAIT_MS)),
+            )
+            .await;
+            apply_backlight().await;
+            refresh_battery(false).await;
+            let status = snapshot();
+            if status.screen_on {
+                render(&mut display, &status, &mut last, &mut screen_cleared);
+            } else {
+                screen_cleared = false;
+            }
+            frame = 0;
         }
-        frame = frame.wrapping_add(1);
-        Timer::after(Duration::from_millis(REFRESH_MS)).await;
+    }
+}
+
+async fn refresh_battery(log: bool) {
+    match crate::bsp::i2c::battery().await {
+        Ok((percent, millivolts)) => {
+            if log {
+                println!("pmu: battery {percent}% {millivolts}mV");
+            }
+            set_battery(percent, millivolts);
+        }
+        Err(error) => println!("pmu: battery read failed: {error:?}"),
     }
 }
 
