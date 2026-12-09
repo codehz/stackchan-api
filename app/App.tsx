@@ -9,15 +9,35 @@ import {
   mount,
   signal,
   windowSize,
+  type Signal,
 } from "nsh";
-import { Input, Slider } from "nsh/base";
+import { Button, Input, Popover, Slider } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { Badge, LiveJpeg, PcmIo, Session, type Health } from "stackchan-native";
+import { LiveJpeg, PcmIo, Session, type Health } from "stackchan-native";
 
 const session = new Session();
 const HOST_KEY = "stackchan.host";
 const DEFAULT_HOST = "stackchan.local";
 const SPIN_VEL = 400;
+const WIDE_MIN = 860;
+
+type Tab = "pose" | "light" | "info";
+type Tone = "primary" | "ghost" | "quiet";
+
+const RGB_PRESETS: [number, number, number][] = [
+  [255, 255, 255],
+  [255, 148, 36],
+  [255, 48, 64],
+  [64, 220, 128],
+  [64, 128, 255],
+  [0, 0, 0],
+];
+
+const TONE: Record<Tone, string> = {
+  primary: "bg-primary text-primary-foreground border-transparent",
+  ghost: "bg-card text-foreground border-border",
+  quiet: "bg-transparent text-muted-foreground border-transparent",
+};
 
 function hopCode(error: unknown): string {
   if (error && typeof error === "object" && "code" in error) {
@@ -29,70 +49,352 @@ function hopCode(error: unknown): string {
   return "device";
 }
 
-function formatHealth(h: Health | null): string {
-  if (!h) {
-    return "down";
-  }
-  const ip = h.wifi.ip ?? "—";
-  const rssi = h.wifi.rssi ?? "—";
-  const yaw = h.pose?.yaw_deg ?? "—";
-  const pitch = h.pose?.pitch_deg ?? "—";
-  const mv = h.battery_mv ?? "—";
-  const spin = h.pose?.spinning ? "spin" : "hold";
-  return [
-    `up  ${ip}  rssi ${rssi}  ${mv} mV`,
-    `yaw ${yaw}  pitch ${pitch}  ${spin}`,
-    `udp ${h.udp_rx} rx  ${h.udp_drops} drop  cam ${h.camera}`,
-  ].join("\n");
+function numeric(value: number | [number, number]): number {
+  return typeof value === "number" ? value : value[0];
 }
 
-function AngleSlider(props: {
+function hex(r: number, g: number, b: number): string {
+  const part = (n: number) =>
+    Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+  return `#${part(r)}${part(g)}${part(b)}`;
+}
+
+function uptime(ms: number): string {
+  const minutes = Math.floor(ms / 60000);
+  if (minutes < 60) {
+    return `${minutes} min`;
+  }
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+function signalPercent(rssi: number | null | undefined): string {
+  if (rssi == null) {
+    return "—";
+  }
+  return `${rssi} dBm · ${Math.max(0, Math.min(100, 2 * (rssi + 100)))}%`;
+}
+
+function ActionButton(props: {
+  label: string;
+  onPress: () => void;
+  tone?: Tone;
+  disabled?: boolean;
+  busy?: boolean;
+  class?: string;
+}) {
+  return (
+    <Button
+      class={`flex-row items-center justify-center gap-2 rounded-xl border px-4 py-2.5 ${TONE[props.tone ?? "ghost"]} ${props.class ?? ""}`}
+      disabled={props.disabled}
+      busy={props.busy}
+      activeStyle={{ opacity: 0.75 }}
+      onPress={props.onPress}
+    >
+      <Text class="text-sm font-medium">{props.label}</Text>
+    </Button>
+  );
+}
+
+function HoldButton(props: {
+  label: string;
+  onDown: () => void;
+  onUp: () => void;
+  pressed: boolean;
+  class?: string;
+}) {
+  return (
+    <Button
+      class={`flex-row items-center justify-center rounded-xl border px-4 py-3 ${
+        props.pressed
+          ? "bg-primary text-primary-foreground border-transparent"
+          : "bg-card text-foreground border-border"
+      } ${props.class ?? ""}`}
+      activeStyle={{ opacity: 0.75 }}
+      onPressDown={props.onDown}
+      onPressUp={props.onUp}
+    >
+      <Text class="text-sm font-semibold">{props.label}</Text>
+    </Button>
+  );
+}
+
+function FieldSlider(props: {
   label: string;
   value: number;
   min: number;
   max: number;
+  unit: string;
+  accent: string;
   onChange: (value: number) => void;
 }) {
   return (
-    <View class="gap-1">
-      <Text class="text-sm text-muted-foreground">
-        {props.label} {props.value}
-      </Text>
+    <View class="gap-1.5">
+      <View class="flex-row items-baseline justify-between">
+        <Text class="text-sm font-medium text-foreground">{props.label}</Text>
+        <Text class="text-xs tabular-nums text-muted-foreground">
+          {props.value}
+          {props.unit}
+        </Text>
+      </View>
       <Slider
         value={props.value}
         min={props.min}
         max={props.max}
         step={1}
-        class="h-6"
-        trackClass="h-6 justify-center"
+        class="h-7"
+        trackClass="h-7 justify-center"
         indicatorClass="h-1.5 rounded-full bg-muted"
-        rangeClass="rounded-full bg-primary"
-        thumbClass="size-4 rounded-full border border-border bg-background"
-        onChange={(event) =>
-          props.onChange(typeof event.value === "number" ? event.value : event.value[0])
+        rangeClass={`rounded-full ${props.accent}`}
+        thumbClass="size-4 rounded-full border-2 border-background bg-foreground"
+        onChange={(event) => props.onChange(numeric(event.value))}
+      />
+      <View class="flex-row justify-between">
+        <Text class="text-[11px] text-muted-foreground">
+          {props.min}
+          {props.unit}
+        </Text>
+        <Text class="text-[11px] text-muted-foreground">
+          {props.max}
+          {props.unit}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+function Stat(props: { label: string; value: string }) {
+  return (
+    <View class="flex-row items-center justify-between gap-4 border-b border-border py-2.5">
+      <Text class="text-xs text-muted-foreground">{props.label}</Text>
+      <Text class="text-xs font-medium tabular-nums text-foreground">{props.value}</Text>
+    </View>
+  );
+}
+
+function Swatch(props: { color: string; onPress: () => void }) {
+  return (
+    <Button
+      class="size-9 items-center justify-center rounded-full border border-border"
+      accessibilityLabel={props.color}
+      style={{ backgroundColor: props.color }}
+      onPress={props.onPress}
+    />
+  );
+}
+
+function SectionLabel(props: { children: string }) {
+  return (
+    <Text class="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+      {props.children}
+    </Text>
+  );
+}
+
+function PosePanel(props: {
+  yaw: Signal<number>;
+  pitch: Signal<number>;
+  spinDir: Signal<number>;
+  onLook: () => void;
+  onHome: () => void;
+  onStop: () => void;
+  onSpinDown: (dir: number) => void;
+  onSpinUp: () => void;
+}) {
+  return (
+    <View class="gap-5">
+      <View class="gap-4">
+        <FieldSlider
+          label="Yaw"
+          value={props.yaw()}
+          min={-128}
+          max={128}
+          unit="°"
+          accent="bg-sky-500"
+          onChange={(value) => props.yaw.set(value)}
+        />
+        <FieldSlider
+          label="Pitch"
+          value={props.pitch()}
+          min={5}
+          max={85}
+          unit="°"
+          accent="bg-sky-500"
+          onChange={(value) => props.pitch.set(value)}
+        />
+      </View>
+      <View class="flex-row gap-2">
+        <ActionButton label="Look" tone="primary" class="flex-1" onPress={props.onLook} />
+        <ActionButton label="Home" class="flex-1" onPress={props.onHome} />
+        <ActionButton label="Stop" tone="quiet" onPress={props.onStop} />
+      </View>
+      <View class="gap-2">
+        <SectionLabel>Turn</SectionLabel>
+        <View class="flex-row gap-2">
+          <HoldButton
+            label="↺  Spin L"
+            pressed={props.spinDir() < 0}
+            class="flex-1"
+            onDown={() => props.onSpinDown(-1)}
+            onUp={props.onSpinUp}
+          />
+          <HoldButton
+            label="↻  Spin R"
+            pressed={props.spinDir() > 0}
+            class="flex-1"
+            onDown={() => props.onSpinDown(1)}
+            onUp={props.onSpinUp}
+          />
+        </View>
+        <Text class="text-[11px] text-muted-foreground">Hold to turn. Releasing stops the head.</Text>
+      </View>
+    </View>
+  );
+}
+
+function LightPanel(props: {
+  red: Signal<number>;
+  green: Signal<number>;
+  blue: Signal<number>;
+  onApply: () => void;
+  onPreset: (color: [number, number, number]) => void;
+}) {
+  const current = () => hex(props.red(), props.green(), props.blue());
+  return (
+    <View class="gap-5">
+      <View class="flex-row items-center gap-3 rounded-2xl border border-border bg-card p-3">
+        <View class="size-12 rounded-full border border-border" style={{ backgroundColor: current() }} />
+        <View class="flex-1 gap-0.5">
+          <Text class="text-sm font-semibold text-foreground">Face light</Text>
+          <Text class="text-xs tabular-nums text-muted-foreground">{current()}</Text>
+        </View>
+        <ActionButton label="Apply" tone="primary" onPress={props.onApply} />
+      </View>
+      <View class="gap-4">
+        <FieldSlider
+          label="Red"
+          value={props.red()}
+          min={0}
+          max={255}
+          unit=""
+          accent="bg-red-500"
+          onChange={(value) => props.red.set(value)}
+        />
+        <FieldSlider
+          label="Green"
+          value={props.green()}
+          min={0}
+          max={255}
+          unit=""
+          accent="bg-emerald-500"
+          onChange={(value) => props.green.set(value)}
+        />
+        <FieldSlider
+          label="Blue"
+          value={props.blue()}
+          min={0}
+          max={255}
+          unit=""
+          accent="bg-blue-500"
+          onChange={(value) => props.blue.set(value)}
+        />
+      </View>
+      <View class="gap-2">
+        <SectionLabel>Presets</SectionLabel>
+        <View class="flex-row gap-2">
+          {RGB_PRESETS.map((color) => (
+            <Swatch
+              color={hex(color[0], color[1], color[2])}
+              onPress={() => props.onPreset(color)}
+            />
+          ))}
+        </View>
+      </View>
+    </View>
+  );
+}
+
+function InfoPanel(props: {
+  health: Signal<Health | null>;
+  host: Signal<string>;
+  linked: () => boolean;
+  connecting: () => boolean;
+  target: () => string;
+}) {
+  const h = () => props.health();
+  return (
+    <View class="gap-1">
+      <Stat
+        label="Connection"
+        value={props.linked() ? "linked" : props.connecting() ? "connecting" : "offline"}
+      />
+      <Stat label="Host" value={h()?.wifi.ip ?? (props.target() || props.host())} />
+      <Stat label="Wi-Fi" value={h()?.wifi.ssid ?? "—"} />
+      <Stat label="Signal" value={signalPercent(h()?.wifi.rssi)} />
+      <Stat label="Battery" value={h()?.battery_mv != null ? `${h()?.battery_mv} mV` : "—"} />
+      <Stat
+        label="Pose"
+        value={
+          h()?.pose
+            ? `${h()?.pose?.yaw_deg}° / ${h()?.pose?.pitch_deg}°${h()?.pose?.spinning ? " · spinning" : ""}`
+            : "—"
         }
       />
+      <Stat label="Camera" value={h()?.camera ?? "—"} />
+      <Stat
+        label="Audio"
+        value={
+          h()
+            ? `${h()?.audio.uplink ? "uplink" : "silent"}${h()?.audio.ptt ? " · ptt" : ""}`
+            : "—"
+        }
+      />
+      <Stat
+        label="UDP"
+        value={h() ? `${h()?.udp_rx} rx · ${h()?.udp_drops} drop` : "—"}
+      />
+      <Stat label="Uptime" value={h() ? uptime(h()!.uptime_ms) : "—"} />
+      <Text class="pt-3 text-[11px] text-muted-foreground">
+        One hop peer per device. Another client's hello kicks this session.
+      </Text>
     </View>
   );
 }
 
 function App() {
   const host = signal(DEFAULT_HOST);
-  const status = signal("down");
+  const health = signal<Health | null>(null);
   const error = signal("");
   const muted = signal(false);
+  const connecting = signal(false);
+  const tab = signal<Tab>("pose");
   const yaw = signal(0);
   const pitch = signal(45);
   const red = signal(0);
   const green = signal(255);
   const blue = signal(0);
+  const pttOn = signal(false);
+  const spinDir = signal(0);
   const stillSrc = signal("");
   const stillMeta = signal("");
-  const wide = () => windowSize().width >= 720;
+  const capturing = signal(false);
 
-  session.onHealth((h) => {
-    status.set(formatHealth(h));
-  });
+  const wide = () => windowSize().width >= WIDE_MIN;
+  const linked = () => health() !== null;
+  const target = () => session.target;
+  const state = () => (linked() ? "Online" : connecting() ? "Connecting" : "Offline");
+  const dot = () =>
+    linked() ? "bg-emerald-500" : connecting() ? "bg-amber-500" : "bg-muted-foreground";
+  const ip = () => health()?.wifi.ip ?? target();
+  const subtitle = () =>
+    linked()
+      ? `${ip() || "hop"} · ${signalPercent(health()?.wifi.rssi)}`
+      : connecting()
+        ? `Dialing ${host()}…`
+        : "Not connected";
+  const previewHeight = () =>
+    Math.min((windowSize().width - 24) * 0.75, windowSize().height * 0.46);
+
+  session.onHealth((h) => health.set(h));
 
   effect(() => {
     void Storage.getItem(HOST_KEY).then((saved) => {
@@ -114,8 +416,18 @@ function App() {
     error.set(hopCode(e));
   }
 
+  function clearStill() {
+    const src = stillSrc();
+    stillSrc.set("");
+    stillMeta.set("");
+    if (src.startsWith("blob:")) {
+      URL.revokeObjectURL(src);
+    }
+  }
+
   async function connect() {
     error.set("");
+    connecting.set(true);
     try {
       const next = host().trim() || DEFAULT_HOST;
       host.set(next);
@@ -123,7 +435,17 @@ function App() {
       await session.connect(next);
     } catch (e) {
       fail(e);
+    } finally {
+      connecting.set(false);
     }
+  }
+
+  function disconnect() {
+    error.set("");
+    spinDir.set(0);
+    pttOn.set(false);
+    session.disconnect();
+    health.set(null);
   }
 
   async function lookNow() {
@@ -145,6 +467,7 @@ function App() {
   }
 
   async function stop() {
+    spinDir.set(0);
     error.set("");
     try {
       await session.stop();
@@ -154,26 +477,40 @@ function App() {
   }
 
   async function spin(vel: number) {
+    spinDir.set(Math.sign(vel));
     error.set("");
     try {
       await session.spin(vel);
     } catch (e) {
+      spinDir.set(0);
       fail(e);
     }
   }
 
-  async function rgbApply() {
+  async function sendRgb(r: number, g: number, b: number) {
     error.set("");
     try {
-      await session.rgb(red(), green(), blue());
+      await session.rgb(r, g, b);
     } catch (e) {
       fail(e);
     }
   }
 
-  async function still() {
+  function applyRgb() {
+    void sendRgb(red(), green(), blue());
+  }
+
+  function pickPreset(color: [number, number, number]) {
+    red.set(color[0]);
+    green.set(color[1]);
+    blue.set(color[2]);
+    void sendRgb(color[0], color[1], color[2]);
+  }
+
+  async function snapshot() {
     error.set("");
-    stillMeta.set("capturing…");
+    capturing.set(true);
+    stillMeta.set("Capturing…");
     try {
       const jpeg = await session.still();
       const prev = stillSrc();
@@ -181,146 +518,334 @@ function App() {
       if (prev.startsWith("blob:")) {
         URL.revokeObjectURL(prev);
       }
-      stillMeta.set(`${jpeg.byteLength} B VGA`);
+      stillMeta.set(`VGA · ${Math.round(jpeg.byteLength / 1024)} KB`);
     } catch (e) {
       stillMeta.set("");
       fail(e);
+    } finally {
+      capturing.set(false);
     }
   }
 
   async function ptt(on: boolean) {
+    pttOn.set(on);
     error.set("");
     try {
       await session.ptt(on);
     } catch (e) {
+      pttOn.set(false);
       fail(e);
     }
   }
 
-  function disconnect() {
-    error.set("");
-    session.disconnect();
-    status.set("down");
+  function onSpinDown(dir: number) {
+    void spin(dir * SPIN_VEL);
   }
 
-  return (
-    <View class="flex-1 bg-background pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
-      <PcmIo muted={muted()} />
-      <View
-        class="flex-1 gap-4 p-6"
-        style={{ flexDirection: wide() ? "row" : "column" }}
-      >
-        <View class="min-w-[320px] flex-1 gap-2">
-          <Text class="text-2xl font-semibold text-foreground">Stack-chan</Text>
-          <Text class="text-sm text-muted-foreground">{status()}</Text>
-          {error() ? <Text class="text-red-500">{error()}</Text> : null}
-          <LiveJpeg />
-          {stillSrc() ? (
-            <Image
-              src={stillSrc()}
-              class="w-full rounded-lg bg-muted"
-              style={{ aspectRatio: 4 / 3, objectFit: "contain" }}
-            />
-          ) : null}
-          {stillMeta() ? (
-            <Text class="text-sm text-muted-foreground">{stillMeta()}</Text>
-          ) : null}
-        </View>
-        <Scroll
-          class="gap-3"
-          style={{ width: wide() ? 320 : undefined, flexShrink: 0 }}
+  function onSpinUp() {
+    if (spinDir() !== 0) {
+      void stop();
+    }
+  }
+
+  const settings = (
+    <Popover
+      placement="bottom"
+      align="end"
+      trigger={
+        <Button
+          class="size-9 items-center justify-center rounded-full border border-border bg-card"
+          accessibilityLabel="Settings"
+          activeStyle={{ opacity: 0.7 }}
         >
-          <Input
-            class="rounded-md border border-border bg-background px-3 py-2 text-foreground"
-            value={host()}
-            placeholder={DEFAULT_HOST}
-            onChange={(event) => host.set(event.value)}
-          />
+          <Text class="text-base text-foreground">⚙</Text>
+        </Button>
+      }
+      popupClass="rounded-2xl border border-border bg-popover p-4 shadow-xl"
+      popupStyle={{ width: 300 }}
+    >
+      <View class="gap-3">
+        <View class="gap-1">
+          <Text class="text-sm font-semibold text-foreground">Device</Text>
           <Text class="text-xs text-muted-foreground">
-            Direct hop. Stop stackchan-host serve on this device first.
+            Direct hop. Stop stackchan-host serve before connecting.
           </Text>
-          <View class="flex-row flex-wrap gap-2">
-            <Badge label="Connect" onPress={() => void connect()} />
-            <Badge label="Disconnect" onPress={disconnect} />
-          </View>
-          <AngleSlider
-            label="Yaw"
-            value={yaw()}
-            min={-128}
-            max={128}
-            onChange={(value) => yaw.set(value)}
+        </View>
+        <Input
+          class="rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground"
+          value={host()}
+          placeholder={DEFAULT_HOST}
+          onChange={(event) => host.set(String(event.value))}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              void connect();
+            }
+          }}
+        />
+        <View class="flex-row gap-2">
+          <ActionButton
+            label={connecting() ? "Connecting…" : "Connect"}
+            tone="primary"
+            disabled={connecting()}
+            busy={connecting()}
+            class="flex-1"
+            onPress={() => void connect()}
           />
-          <AngleSlider
-            label="Pitch"
-            value={pitch()}
-            min={5}
-            max={85}
-            onChange={(value) => pitch.set(value)}
+          <ActionButton
+            label="Disconnect"
+            disabled={!linked() && !connecting()}
+            class="flex-1"
+            onPress={disconnect}
           />
-          <View class="flex-row flex-wrap gap-2">
-            <Badge label="Look" onPress={() => void lookNow()} />
-            <Badge label="Home" onPress={() => void home()} />
-            <Badge label="Stop" onPress={() => void stop()} />
+        </View>
+        <View class="flex-row items-center gap-2">
+          <View class={`size-2 rounded-full ${dot()}`} />
+          <Text class="text-xs text-muted-foreground">
+            {linked() ? `Linked to ${target()}` : state()}
+          </Text>
+        </View>
+      </View>
+    </Popover>
+  );
+
+  const preview = (
+    <View
+      testID="preview"
+      class="relative flex-1 min-w-0 min-h-0 overflow-hidden bg-black"
+      style={{ borderRadius: 16 }}
+    >
+      <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}>
+        <LiveJpeg class="w-full h-full" style={{ backgroundColor: "#000000" }} />
+      </View>
+
+      {!linked() && !connecting() ? (
+        <View
+          class="items-center justify-center gap-3 px-8"
+          style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}
+        >
+          <View class="rounded-full bg-black/45 px-3 py-1.5">
+            <Text class="text-sm text-white/80">No camera feed</Text>
           </View>
-          <View class="flex-row flex-wrap gap-2">
-            <View
-              class="rounded-full bg-primary px-4 py-2"
-              onPressDown={() => void spin(-SPIN_VEL)}
-              onPressUp={() => void stop()}
+          <ActionButton label="Connect" tone="primary" onPress={() => void connect()} />
+        </View>
+      ) : null}
+
+      {connecting() ? (
+        <View
+          class="items-center justify-center"
+          style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}
+        >
+          <View class="rounded-full bg-black/45 px-3 py-1.5">
+            <Text class="text-sm text-white/80">Connecting…</Text>
+          </View>
+        </View>
+      ) : null}
+
+      <View
+        class="flex-row items-center gap-1.5 rounded-full border border-white/10 bg-black/45 px-2.5 py-1"
+        style={{ position: "absolute", top: 12, left: 12 }}
+      >
+        <View class={`size-1.5 rounded-full ${dot()}`} />
+        <Text class="text-[11px] font-medium text-white/90">{state()}</Text>
+      </View>
+
+      {pttOn() ? (
+        <View
+          class="flex-row items-center gap-1.5 rounded-full bg-destructive px-2.5 py-1"
+          style={{ position: "absolute", top: 12, right: 12 }}
+        >
+          <Text class="text-[11px] font-semibold text-white">Talking</Text>
+        </View>
+      ) : null}
+
+      <View
+        class="flex-row items-center gap-2.5 px-3 pb-3 pt-10"
+        style={{
+          position: "absolute",
+          right: 0,
+          bottom: 0,
+          left: 0,
+          backgroundImage: "linear-gradient(to top, rgba(0,0,0,0.72), rgba(0,0,0,0))",
+        }}
+      >
+        <ActionButton
+          label={capturing() ? "Capturing…" : "Snapshot"}
+          tone="ghost"
+          busy={capturing()}
+          onPress={() => void snapshot()}
+        />
+        <Button
+          class="flex-1 flex-row items-center justify-center rounded-full border border-transparent bg-destructive px-4 py-3"
+          activeStyle={{ opacity: 0.75 }}
+          onPressDown={() => void ptt(true)}
+          onPressUp={() => void ptt(false)}
+        >
+          <Text class="text-sm font-semibold text-white">
+            {pttOn() ? "Release to stop" : "Hold to talk"}
+          </Text>
+        </Button>
+        <ActionButton
+          label={muted() ? "Unmute" : "Mute"}
+          tone="ghost"
+          onPress={() => muted.set(!muted())}
+        />
+      </View>
+
+      {stillSrc() ? (
+        <View
+          class="bg-black/90 p-3"
+          style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, zIndex: 20 }}
+        >
+          <Image
+            src={stillSrc()}
+            class="w-full flex-1"
+            style={{ objectFit: "contain", borderRadius: 8 }}
+          />
+          <View class="flex-row items-center justify-between gap-3 pt-3">
+            <Text class="text-xs text-white/70">{stillMeta()}</Text>
+            <Button
+              class="rounded-full border border-white/20 bg-white/10 px-4 py-2"
+              activeStyle={{ opacity: 0.7 }}
+              onPress={clearStill}
             >
-              <Text class="text-primary-foreground">Spin L</Text>
-            </View>
-            <View
-              class="rounded-full bg-primary px-4 py-2"
-              onPressDown={() => void spin(SPIN_VEL)}
-              onPressUp={() => void stop()}
-            >
-              <Text class="text-primary-foreground">Spin R</Text>
-            </View>
+              <Text class="text-xs font-medium text-white">Close</Text>
+            </Button>
           </View>
-          <AngleSlider
-            label="R"
-            value={red()}
-            min={0}
-            max={255}
-            onChange={(value) => red.set(value)}
-          />
-          <AngleSlider
-            label="G"
-            value={green()}
-            min={0}
-            max={255}
-            onChange={(value) => green.set(value)}
-          />
-          <AngleSlider
-            label="B"
-            value={blue()}
-            min={0}
-            max={255}
-            onChange={(value) => blue.set(value)}
-          />
-          <View
-            class="h-8 rounded-md border border-border"
-            style={{
-              backgroundColor: `rgb(${red()}, ${green()}, ${blue()})`,
-            }}
-          />
-          <Badge label="RGB" onPress={() => void rgbApply()} />
-          <View class="flex-row flex-wrap gap-2">
-            <Badge
-              label={muted() ? "Unmute" : "Mute"}
-              onPress={() => muted.set(!muted())}
-            />
-            <View
-              class="rounded-full bg-primary px-4 py-2"
-              onPressDown={() => void ptt(true)}
-              onPressUp={() => void ptt(false)}
+        </View>
+      ) : null}
+    </View>
+  );
+
+  const tabs: { value: Tab; label: string }[] = [
+    { value: "pose", label: "Pose" },
+    { value: "light", label: "Light" },
+    { value: "info", label: "Info" },
+  ];
+
+  const controls = (
+    <View class="flex-1 min-h-0">
+      <View class="p-4 pb-2">
+        <View class="flex-row rounded-xl bg-muted p-1">
+          {tabs.map((entry) => (
+            <Button
+              class={`flex-1 items-center justify-center rounded-lg py-2 ${
+                tab() === entry.value ? "bg-background shadow-sm" : ""
+              }`}
+              selected={tab() === entry.value}
+              activeStyle={{ opacity: 0.8 }}
+              onPress={() => tab.set(entry.value)}
             >
-              <Text class="text-primary-foreground">PTT</Text>
-            </View>
-            <Badge label="Still" onPress={() => void still()} />
+              <Text
+                class={`text-xs font-semibold ${
+                  tab() === entry.value ? "text-foreground" : "text-muted-foreground"
+                }`}
+              >
+                {entry.label}
+              </Text>
+            </Button>
+          ))}
+        </View>
+      </View>
+      <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4 pt-2 pb-6">
+        {tab() === "pose" ? (
+          <PosePanel
+            yaw={yaw}
+            pitch={pitch}
+            spinDir={spinDir}
+            onLook={() => void lookNow()}
+            onHome={() => void home()}
+            onStop={() => void stop()}
+            onSpinDown={onSpinDown}
+            onSpinUp={onSpinUp}
+          />
+        ) : tab() === "light" ? (
+          <LightPanel
+            red={red}
+            green={green}
+            blue={blue}
+            onApply={applyRgb}
+            onPreset={pickPreset}
+          />
+        ) : (
+          <InfoPanel
+            health={health}
+            host={host}
+            linked={linked}
+            connecting={connecting}
+            target={target}
+          />
+        )}
+      </Scroll>
+    </View>
+  );
+
+  return (
+    <View class="flex-1 min-h-0 bg-background pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+      <PcmIo muted={muted()} />
+
+      <View class="flex-row items-center gap-3 border-b border-border px-4 py-3">
+        <View class="size-9 items-center justify-center rounded-xl bg-primary">
+          <Text class="text-base font-bold text-primary-foreground">S</Text>
+        </View>
+        <View class="flex-1 gap-0.5">
+          <Text class="text-base font-semibold text-foreground">Stack-chan</Text>
+          <View class="flex-row items-center gap-1.5">
+            <View class={`size-1.5 rounded-full ${dot()}`} />
+            <Text class="text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
+              {subtitle()}
+            </Text>
           </View>
-        </Scroll>
+        </View>
+        {settings}
+      </View>
+
+      {error() ? (
+        <View class="flex-row items-center gap-2 border-b border-border bg-destructive/10 px-4 py-2">
+          <Text class="flex-1 text-xs font-medium text-destructive">{error()}</Text>
+          <Button
+            class="rounded-full px-2 py-1"
+            activeStyle={{ opacity: 0.6 }}
+            onPress={() => error.set("")}
+          >
+            <Text class="text-xs text-muted-foreground">Dismiss</Text>
+          </Button>
+        </View>
+      ) : null}
+
+      <View
+        class="flex-1 min-h-0"
+        style={{
+          flexDirection: wide() ? "row" : "column",
+          gap: wide() ? 0 : 12,
+          padding: wide() ? 0 : 12,
+        }}
+      >
+        <View
+          class="min-h-0 min-w-0"
+          style={{
+            flexGrow: wide() ? 1 : 0,
+            flexShrink: 0,
+            height: wide() ? undefined : previewHeight(),
+            padding: wide() ? 12 : 0,
+            paddingBottom: wide() ? 12 : 0,
+          }}
+        >
+          {preview}
+        </View>
+        <View
+          testID="controls"
+          class="border-border"
+          style={{
+            width: wide() ? 380 : undefined,
+            flexGrow: wide() ? 0 : 1,
+            flexShrink: 1,
+            minHeight: 0,
+            borderLeftWidth: wide() ? 1 : 0,
+            borderTopWidth: wide() ? 0 : 1,
+          }}
+        >
+          {controls}
+        </View>
       </View>
     </View>
   );

@@ -11,6 +11,10 @@ function hopCode(error: unknown): string {
   return "";
 }
 
+function has(texts: string[], needle: string): boolean {
+  return texts.some((text) => text.includes(needle));
+}
+
 test("look without connect is device", async () => {
   const session = new Session();
   let code = "";
@@ -47,19 +51,59 @@ test("ptt without connect is device", async () => {
   session.disconnect();
 });
 
-test("shows connect", async () => {
-  const app = await open("./App.tsx");
-  expect(app.texts()).toContain("Stack-chan");
-  expect(app.texts()).toContain("down");
-  expect(app.texts()).toContain("Look");
-  expect(app.texts()).toContain("Spin L");
-  expect(app.texts()).toContain("RGB");
-  expect(app.texts()).toContain("Still");
-  expect(app.texts()).toContain("PTT");
+test("shows controls on a narrow screen", async () => {
+  const app = await open("./App.tsx", { width: 390, height: 844 });
+  const texts = app.texts();
+  expect(texts).toContain("Stack-chan");
+  expect(texts).toContain("Offline");
+  expect(texts).toContain("Pose");
+  expect(texts).toContain("Light");
+  expect(texts).toContain("Info");
+  expect(texts).toContain("Look");
+  expect(has(texts, "Spin L")).toBe(true);
+  expect(texts).toContain("Snapshot");
+  expect(texts).toContain("Hold to talk");
+});
+
+test("shows controls on a wide screen", async () => {
+  const app = await open("./App.tsx", { width: 1280, height: 800 });
+  const texts = app.texts();
+  expect(texts).toContain("Stack-chan");
+  expect(texts).toContain("Pose");
+  expect(texts).toContain("Snapshot");
+  expect(texts).toContain("Hold to talk");
+});
+
+test("tabs switch panels", async () => {
+  const app = await open("./App.tsx", { width: 390, height: 844 });
+  await app.press("Info");
+  expect(has(app.texts(), "Connection")).toBe(true);
+  await app.press("Light");
+  expect(has(app.texts(), "Face light")).toBe(true);
+  await app.press("Pose");
+  expect(has(app.texts(), "Spin R")).toBe(true);
 });
 
 test("look control without connect shows device", async () => {
   const app = await open("./App.tsx");
   await app.press("Look");
   expect(app.texts()).toContain("device");
+});
+
+test("narrow layout keeps controls below the preview", async () => {
+  const app = await open("./App.tsx", { width: 390, height: 844 });
+  const preview = app.layout("id:preview");
+  const controls = app.layout("id:controls");
+  expect(preview).not.toBeNull();
+  expect(controls).not.toBeNull();
+  expect(preview!.y + preview!.height).toBeLessThanOrEqual(controls!.y);
+});
+
+test("wide layout keeps controls beside the preview", async () => {
+  const app = await open("./App.tsx", { width: 1280, height: 800 });
+  const preview = app.layout("id:preview");
+  const controls = app.layout("id:controls");
+  expect(preview).not.toBeNull();
+  expect(controls).not.toBeNull();
+  expect(preview!.x + preview!.width).toBeLessThanOrEqual(controls!.x);
 });

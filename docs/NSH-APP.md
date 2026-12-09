@@ -233,11 +233,17 @@ nsh 进程是 **唯一** hop 对端，没有 WebRTC peer 计数。nshm 维护与
 
 ## 8. UI（Linux v1）
 
-桌面宽窗：左预览（`LiveJpeg` 4:3），右控制。窄宽/`md:` 以下改一列（为以后手机铺路）。
+窗口是相机 App 的骨架，不是调试面板的移植：
+
+- 顶栏：设备名、连接点（`Online` / `Connecting` / `Offline`）、host/IP/RSSI 摘要、设置弹层（host 输入与连接/断开）。
+- 预览是主内容：`LiveJpeg` 占满预览区，底部半透明操作条（Snapshot / 按住 PTT / Mute），状态角标浮在画面上。
+- 宽屏（≥ 860 pt）：左预览、右 380 pt 控制栏。窄屏：4:3 预览在上，控制栏在下并自行滚动。两者互不覆盖，预览不会被控制 UI 盖住。
+- 控制栏分段：`Pose`（偏航/俯仰滑条、Look/Home/Stop、按住 Spin L/R）、`Light`（RGB 滑条、色块预设、Apply）、`Info`（Wi-Fi、信号、电量、姿态、相机/音频、UDP、uptime）。
+- 快照 VGA 结果作为预览区内的覆盖层打开（带大小说明与 Close），不再挤到预览下方。
 
 必须有：
 
-- 连接状态：`link up/down`、设备 IP、RSSI、电量、姿态、`udp_rx` / drops
+- 连接状态：`link up/down`、设备 IP、RSSI、电量、姿态、`udp_rx` / drops（`Info`）
 - host 输入（默认 `stackchan.local`）+ 连接/断开
 - 俯仰滑条 5–85°；偏航滑条 −128–128°（**不是** 360° 圆周，见 `DESIGN.md` §17）。滑条是草稿，点 Look 才发 `look`；health 姿态只读显示，不写回滑条
 - 按住偏航连续转，松开 `stop`
