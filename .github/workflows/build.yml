@@ -146,12 +146,12 @@ jobs:
         run: |
           NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
           BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export ANDROID_NDK_HOME="$NDK"
-          export "CC_armv7-linux-androideabi=$BIN/armv7a-linux-androideabi26-clang"
-          export "CXX_armv7-linux-androideabi=$BIN/armv7a-linux-androideabi26-clang++"
-          export "CC_aarch64-linux-android=$BIN/aarch64-linux-android26-clang"
-          export "CXX_aarch64-linux-android=$BIN/aarch64-linux-android26-clang++"
-          nsh package --target android
+          env "ANDROID_NDK_HOME=$NDK" \
+            "CC_armv7-linux-androideabi=$BIN/armv7a-linux-androideabi26-clang" \
+            "CXX_armv7-linux-androideabi=$BIN/armv7a-linux-androideabi26-clang++" \
+            "CC_aarch64-linux-android=$BIN/aarch64-linux-android26-clang" \
+            "CXX_aarch64-linux-android=$BIN/aarch64-linux-android26-clang++" \
+            nsh package --target android
 
       - uses: actions/upload-artifact@v4
         with:
