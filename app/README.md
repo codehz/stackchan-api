@@ -4,10 +4,21 @@ Mixed TSX + nshm client. Hop is `crates/stackchan-link` via `Session` in `ext/st
 
 ```
 app/
-  App.tsx                 connect / home smoke
+  App.tsx                 state, handlers, layout composition
+  chrome/                 header, settings, tabs, toasts
+  panels/                 pose, light, info panels
+  preview/                live/still stage and actions
+  ui/                     shared buttons, sliders, stats, swatches
+  constants.ts            tunables and shared types
+  format.ts               display helpers
+  session.ts              hop session singleton
+  still.ts                still file name
   nsh.json
   ext/stackchan-native/   Session class
 ```
+
+Tests are split by concern: `session.test.ts`, `still.test.ts`, `layout.test.tsx`,
+`panels.test.tsx`, `preview.test.tsx`.
 
 ```sh
 nsh check app
