@@ -170,7 +170,12 @@ function Joystick(props: {
         onLayout={(e) => props.onSize(e.bounds.size.width, e.bounds.size.height)}
         onStartShouldSetResponder={() => true}
         onMoveShouldSetResponder={() => true}
-        onResponderGrant={(e) => props.onDown(e.locationX, e.locationY)}
+        onResponderGrant={(e) => {
+          props.onDown(e.locationX, e.locationY);
+          // Claim the touch from the native Scroll on Android (and iOS), so a
+          // vertical drag turns into pitch instead of scrolling the panel.
+          return true;
+        }}
         onResponderMove={(e) => props.onMove(e.locationX, e.locationY)}
         onResponderRelease={() => props.onUp()}
         onResponderTerminate={() => props.onUp()}
