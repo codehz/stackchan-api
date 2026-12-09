@@ -521,6 +521,10 @@ pub(crate) fn decode_live_jpeg(jpeg: &[u8]) -> Option<RgbaFrame> {
     if still_frame(jpeg) {
         return None;
     }
+    decode_jpeg(jpeg)
+}
+
+pub(crate) fn decode_jpeg(jpeg: &[u8]) -> Option<RgbaFrame> {
     let img = image::load_from_memory(jpeg).ok()?.to_rgba8();
     let (width, height) = img.dimensions();
     if width == 0 || height == 0 {

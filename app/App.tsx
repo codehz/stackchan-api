@@ -1,5 +1,4 @@
 import {
-  Image,
   Scroll,
   Storage,
   Text,
@@ -13,13 +12,15 @@ import {
 } from "nsh";
 import { Button, Input, Popover, Slider } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { LiveJpeg, PcmIo, Session, type Health } from "stackchan-native";
+import { LiveJpeg, PcmIo, Session, Still, StillJpeg, type Health } from "stackchan-native";
+import { stillFileName } from "./still";
 
 const session = new Session();
 const HOST_KEY = "stackchan.host";
 const DEFAULT_HOST = "stackchan.local";
 const SPIN_VEL = 400;
 const WIDE_MIN = 860;
+const FLASH_MS = 1500;
 
 type Tab = "pose" | "light" | "info";
 type Tone = "primary" | "ghost" | "quiet";
@@ -374,9 +375,14 @@ function App() {
   const blue = signal(0);
   const pttOn = signal(false);
   const spinDir = signal(0);
-  const stillSrc = signal("");
-  const stillMeta = signal("");
+  const stillOpen = signal(false);
   const capturing = signal(false);
+  const copying = signal(false);
+  const saving = signal(false);
+  const copyDone = signal(false);
+  const saveDone = signal(false);
+  let copyTimer = 0;
+  let saveTimer = 0;
 
   const wide = () => windowSize().width >= WIDE_MIN;
   const linked = () => health() !== null;
@@ -405,10 +411,9 @@ function App() {
   });
 
   cleanup(() => {
-    const src = stillSrc();
-    if (src.startsWith("blob:")) {
-      URL.revokeObjectURL(src);
-    }
+    clearTimeout(copyTimer);
+    clearTimeout(saveTimer);
+    Still.clear();
     session.disconnect();
   });
 
@@ -417,12 +422,16 @@ function App() {
   }
 
   function clearStill() {
-    const src = stillSrc();
-    stillSrc.set("");
-    stillMeta.set("");
-    if (src.startsWith("blob:")) {
-      URL.revokeObjectURL(src);
-    }
+    clearTimeout(copyTimer);
+    clearTimeout(saveTimer);
+    copyTimer = 0;
+    saveTimer = 0;
+    Still.clear();
+    stillOpen.set(false);
+    copying.set(false);
+    saving.set(false);
+    copyDone.set(false);
+    saveDone.set(false);
   }
 
   async function connect() {
@@ -510,20 +519,53 @@ function App() {
   async function snapshot() {
     error.set("");
     capturing.set(true);
-    stillMeta.set("Capturing…");
     try {
-      const jpeg = await session.still();
-      const prev = stillSrc();
-      stillSrc.set(URL.createObjectURL(new Blob([jpeg], { type: "image/jpeg" })));
-      if (prev.startsWith("blob:")) {
-        URL.revokeObjectURL(prev);
-      }
-      stillMeta.set(`VGA · ${Math.round(jpeg.byteLength / 1024)} KB`);
+      await session.still();
+      stillOpen.set(true);
     } catch (e) {
-      stillMeta.set("");
       fail(e);
     } finally {
       capturing.set(false);
+    }
+  }
+
+  async function copyStill() {
+    if (!stillOpen()) {
+      return;
+    }
+    error.set("");
+    copying.set(true);
+    copyDone.set(false);
+    try {
+      await Still.copy();
+      copyDone.set(true);
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => copyDone.set(false), FLASH_MS);
+    } catch (e) {
+      fail(e);
+    } finally {
+      copying.set(false);
+    }
+  }
+
+  async function saveStill() {
+    if (!stillOpen()) {
+      return;
+    }
+    error.set("");
+    saving.set(true);
+    saveDone.set(false);
+    try {
+      const saved = await Still.save(stillFileName());
+      if (saved) {
+        saveDone.set(true);
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(() => saveDone.set(false), FLASH_MS);
+      }
+    } catch (e) {
+      fail(e);
+    } finally {
+      saving.set(false);
     }
   }
 
@@ -658,16 +700,29 @@ function App() {
         </View>
       ) : null}
 
-      {stillSrc() ? (
+      {capturing() && !stillOpen() ? (
+        <View
+          class="items-center justify-center"
+          style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}
+        >
+          <View class="rounded-full bg-black/45 px-3 py-1.5">
+            <Text class="text-sm text-white/80">Capturing…</Text>
+          </View>
+        </View>
+      ) : null}
+
+      {stillOpen() ? (
         <View
           class="bg-black"
           style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}
         >
-          <Image
-            src={stillSrc()}
-            class="w-full h-full"
-            style={{ objectFit: "contain" }}
-          />
+          <StillJpeg class="w-full h-full" />
+          <View
+            class="rounded-full border border-white/10 bg-black/45 px-2.5 py-1"
+            style={{ position: "absolute", top: 12, right: 12 }}
+          >
+            <Text class="text-[11px] font-medium text-white/90">Still</Text>
+          </View>
         </View>
       ) : null}
     </View>
@@ -680,18 +735,38 @@ function App() {
       style={wide() ? { flex: 1 } : undefined}
     >
       {stage}
-      <View testID="preview-actions" class="flex-row items-center gap-2 border-t border-border p-2.5">
-        {stillSrc() ? (
-          <>
-            <Text class="flex-1 text-xs text-muted-foreground">{stillMeta()}</Text>
-            <ActionButton label="Close" onPress={clearStill} />
-          </>
+      <View testID="preview-actions" class="gap-2 border-t border-border p-2.5">
+        {stillOpen() ? (
+          <View class="flex-row items-center gap-2">
+            <ActionButton
+              label={copying() ? "Copying…" : copyDone() ? "Copied" : "Copy"}
+              busy={copying()}
+              disabled={copying() || saving()}
+              class="flex-1"
+              onPress={() => void copyStill()}
+            />
+            <ActionButton
+              label={saving() ? "Saving…" : saveDone() ? "Saved" : "Save"}
+              tone="primary"
+              busy={saving()}
+              disabled={copying() || saving()}
+              class="flex-1"
+              onPress={() => void saveStill()}
+            />
+            <ActionButton label="Close" class="flex-1" onPress={clearStill} />
+          </View>
         ) : (
-          <>
+          <View class="flex-row items-center gap-2">
+            <ActionButton
+              label={muted() ? "Unmute" : "Mute"}
+              tone="ghost"
+              onPress={() => muted.set(!muted())}
+            />
             <ActionButton
               label={capturing() ? "Capturing…" : "Snapshot"}
-              tone="ghost"
+              tone="primary"
               busy={capturing()}
+              class="flex-1"
               onPress={() => void snapshot()}
             />
             <Button
@@ -704,12 +779,7 @@ function App() {
                 {pttOn() ? "Release to stop" : "Hold to talk"}
               </Text>
             </Button>
-            <ActionButton
-              label={muted() ? "Unmute" : "Mute"}
-              tone="ghost"
-              onPress={() => muted.set(!muted())}
-            />
-          </>
+          </View>
         )}
       </View>
     </View>

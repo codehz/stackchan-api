@@ -175,10 +175,11 @@ impl Session {
         on_link(async move { ack_reply(device.ptt(on).await) }).await
     }
 
-    /// VGA JPEG. Camera on for the shot; off immediately if nothing else is watching.
-    pub async fn still(this: Instance<Self>) -> Result<Vec<u8>, JsError> {
+    /// VGA still. JPEG stays in nshm; preview/copy/save never enter JS.
+    pub async fn still(this: Instance<Self>) -> Result<(), JsError> {
         let media = this.with(|session| Arc::clone(&session.media));
-        on_link(async move { media.capture_still().await }).await
+        let jpeg = on_link(async move { media.capture_still().await }).await?;
+        crate::still::hold(jpeg)
     }
 }
 

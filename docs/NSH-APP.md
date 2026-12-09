@@ -168,7 +168,7 @@ await session.stop();
 await session.home();
 await session.rgb(255, 0, 128);
 await session.ptt(true);
-const jpeg: Uint8Array = await session.still(); // VGA；失败抛短码
+await session.still(); // VGA JPEG 留在 nshm；失败抛短码
 session.disconnect();
 ```
 
@@ -187,9 +187,9 @@ Rust `#[component]`，不是 TSX `<Image src={blob}>`。
 3. 两层稳定 `image(ImageSrc::rgba)`：新帧写到下层，`on_load` 后再抬升。`object-fit: contain`，槽位与帧比例不一致时留边，不裁切。Linux 每次 rgba 都是新 URI，换 `src` 会先清纹理；`dynamic()` 换图会拆装 widget。不用 GPU view（Linux 兼容差），不用 canvas（`draw_image` 只有 URI，带不走 RGBA）。
 4. 无帧：两层都清空，占位底，不留上一张过期图（`set_jpeg_live(false)` 时清空）。
 
-快照不进 `LiveJpeg`：`still()` 的 VGA 字节给 TSX 另开预览（一次性，可用临时 `ImageSrc` 或写 cache 文件）。直播 DMA 在 `still` 期间会停，组件应显示「拍照中」。
+快照不进 `LiveJpeg`：`session.still()` 把 VGA JPEG 留在 nshm（`StillJpeg` 用 `ImageSrc::rgba` 预览）。直播 DMA 在 `still` 期间会停，组件应显示「拍照中」。
 
-禁止：每帧 `Uint8Array` 进 QuickJS；禁止 data URL。
+禁止：JPEG/`Uint8Array` 进 QuickJS；禁止 data URL 进 JS。Copy 在 nshm 组 `data:image/jpeg` 再 `set_clipboard_image`（Linux `writeImage` 只认这条，`blob:` 会静默丢掉）。
 
 Android 注意（推迟）：`ImageSrc::rgba` 在 Android 上会先做成未压缩 PNG。到时再评估是否改平台 `Bitmap` native component。v1 Linux 不受影响。
 
@@ -236,10 +236,10 @@ nsh 进程是 **唯一** hop 对端，没有 WebRTC peer 计数。nshm 维护与
 窗口是相机 App 的骨架，不是调试面板的移植：
 
 - 顶栏：设备名、连接点（`Online` / `Connecting` / `Offline`）、host/IP/RSSI 摘要、设置弹层（host 输入与连接/断开）。
-- 预览是主内容，和操作条共用一张卡片：`LiveJpeg` 占满卡片上半，Snapshot / 按住 PTT / Mute 排在画面下方，不盖住画面。状态角标仍浮在画面上。
+- 预览是主内容，和操作条共用一张卡片：`LiveJpeg` 占满卡片上半。直播操作条：Mute / Snapshot（主按钮）/ 按住 PTT，不盖住画面。状态角标仍浮在画面上。拍照中在画面上显示「Capturing…」，直播 DMA 停。
 - 宽屏（≥ 860 pt）：左预览卡片、右 380 pt 控制栏。窄屏：画面在卡片上半（高度不超过屏高 46%），操作条贴在画面下沿，控制栏在卡片下方并自行滚动。控制栏与预览互不覆盖。直播和快照都 `contain`：比例不一致时留黑边，不裁画面。
 - 控制栏分段：`Pose`（偏航/俯仰滑条、Look/Home/Stop、按住 Spin L/R）、`Light`（RGB 滑条、色块预设、Apply）、`Info`（Wi-Fi、信号、电量、姿态、相机/音频、UDP、uptime）。
-- 快照 VGA 结果替换卡片上半的画面（同样 `contain`），大小说明与 Close 放在下方操作条，不在画面上再盖一层。
+- 快照 VGA 结果替换卡片上半的画面（`StillJpeg`，同样 `contain`，角标 `Still`）。下方操作条：Copy / Save / Close，不再盖一层。Copy 走 nshm `Still.copy`（系统剪贴板图像，GDK texture）。Save 走 nshm `Still.save`：系统保存对话框，用户选路径后 Rust 写原始 JPEG；取消为 `null`，不写盘。建议文件名 `stackchan-YYYYMMDD-HHMMSS.jpg`。不显示文件大小。
 
 必须有：
 
@@ -251,7 +251,7 @@ nsh 进程是 **唯一** hop 对端，没有 WebRTC peer 计数。nshm 维护与
 - RGB
 - PTT 按钮（按住）
 - 静音听筒
-- 快照按钮与 VGA 预览
+- 快照按钮、VGA 回看、复制到剪贴板、原生对话框保存 JPEG
 
 不移植 `viewer.html` 的 WebRTC 信令。不在 v1 做虚拟摇杆美化以外的动画。
 

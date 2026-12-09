@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { Session } from "stackchan-native";
+import { stillFileName } from "./still";
 
 function hopCode(error: unknown): string {
   if (error && typeof error === "object" && "code" in error) {
@@ -122,4 +123,29 @@ test("preview actions sit below the picture", async () => {
     expect(actions!.x).toBeGreaterThanOrEqual(stage!.x);
     expect(actions!.x + actions!.width).toBeLessThanOrEqual(stage!.x + stage!.width + 1);
   }
+});
+
+test("live bar has snapshot, not save or copy", async () => {
+  const app = await open("./App.tsx", { width: 390, height: 844 });
+  const texts = app.texts();
+  expect(texts).toContain("Snapshot");
+  expect(texts).not.toContain("Copy");
+  expect(texts).not.toContain("Save");
+  expect(texts).not.toContain("Close");
+});
+
+test("failed snapshot stays on the live bar", async () => {
+  const app = await open("./App.tsx");
+  await app.press("Snapshot");
+  const texts = app.texts();
+  expect(texts).toContain("device");
+  expect(texts).toContain("Snapshot");
+  expect(texts).not.toContain("Copy");
+  expect(texts).not.toContain("Save");
+});
+
+test("still file name is a local timestamp jpeg", () => {
+  expect(stillFileName(new Date(2026, 11, 9, 15, 4, 5))).toBe(
+    "stackchan-20261209-150405.jpg",
+  );
 });

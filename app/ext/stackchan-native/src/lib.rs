@@ -10,6 +10,7 @@ mod pcm;
 mod pcm_io;
 mod runtime;
 mod session;
+mod still;
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -18,6 +19,7 @@ pub use health::{Audio, Health, Pose, Power, Wifi};
 pub use live_jpeg::LiveJpeg;
 pub use pcm_io::PcmIo;
 pub use session::Session;
+pub use still::StillJpeg;
 
 /// What the nshm exports to TSX, imported from `stackchan-native`.
 #[native_module("stackchan-native")]
@@ -26,7 +28,9 @@ fn native(registry: &mut Registry) {
         .register::<Badge>()
         .register::<LiveJpeg>()
         .register::<PcmIo>()
-        .class::<Session>();
+        .register::<StillJpeg>()
+        .class::<Session>()
+        .module::<still::Still>();
 }
 
 /// The props of [`Badge`].
