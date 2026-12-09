@@ -129,6 +129,11 @@ jobs:
         with:
           packages: platform-tools
 
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
+
       - name: Install Android SDK packages
         run: sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.1" "ndk;$NDK_VERSION"
 
