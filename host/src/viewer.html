@@ -171,7 +171,8 @@ function stickVel(e) {
   nx = nx / mag * scale;
   ny = ny / mag * scale;
   setKnob(nx, ny);
-  return [Math.round(nx * STICK_MAX), Math.round(-ny * STICK_MAX)];
+  // yaw + is the robot's left (M5 convention): pushing left sends +yaw.
+  return [Math.round(-nx * STICK_MAX), Math.round(-ny * STICK_MAX)];
 }
 
 function sendDrive(yaw, pitch) {

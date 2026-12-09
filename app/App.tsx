@@ -243,17 +243,17 @@ function PosePanel(props: {
           />
           <View class="flex-row gap-2">
             <HoldButton
-              label="◀  Yaw −"
-              pressed={props.spinYaw() < 0}
-              class="w-36"
-              onDown={() => props.onYawDown(-1)}
-              onUp={props.onYawUp}
-            />
-            <HoldButton
-              label="Yaw +  ▶"
+              label="◀  Yaw +"
               pressed={props.spinYaw() > 0}
               class="w-36"
               onDown={() => props.onYawDown(1)}
+              onUp={props.onYawUp}
+            />
+            <HoldButton
+              label="Yaw −  ▶"
+              pressed={props.spinYaw() < 0}
+              class="w-36"
+              onDown={() => props.onYawDown(-1)}
               onUp={props.onYawUp}
             />
           </View>
