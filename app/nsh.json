@@ -7,5 +7,12 @@
     "stackchan-native": {
       "path": "ext/stackchan-native"
     }
+  },
+  "capabilities": {
+    "webview": {
+      "media": ["microphone"]
+    },
+    "clipboard": true,
+    "picker": true
   }
 }

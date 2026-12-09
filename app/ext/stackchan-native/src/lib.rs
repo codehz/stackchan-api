@@ -3,6 +3,8 @@
 //! Hop I/O is [`session::Session`] over `stackchan-link`. Do not depend on
 //! WebRTC. Keep `nsh-core` at the CLI's 0.8.1.
 
+#[cfg(target_os = "android")]
+mod android_audio;
 mod health;
 mod live_jpeg;
 mod media;

@@ -73,6 +73,7 @@ impl Session {
             }
         };
         let device = on_link(async move { wait_for_hello(host).await }).await?;
+        crate::pcm::warm_audio();
 
         this.with_mut(|session| {
             session.pumps_stop.store(false, Ordering::Release);
@@ -190,6 +191,9 @@ impl Session {
     /// Speaker downlink gate. Also holds the hop audio `media` track.
     pub async fn ptt(this: Instance<Self>, on: bool) -> Result<(), JsError> {
         let device = require_device(&this)?;
+        if on {
+            crate::pcm::ensure_microphone();
+        }
         this.with(|session| session.media.set_ptt(on));
         on_link(async move { ack_reply(device.ptt(on).await) }).await
     }

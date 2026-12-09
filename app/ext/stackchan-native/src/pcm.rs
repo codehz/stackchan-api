@@ -1,4 +1,5 @@
-//! 16 kHz hop PCM: cpal on Linux, stub elsewhere. NSH `Sound` is not a 20 ms ring.
+//! 16 kHz hop PCM: cpal on Linux and Android (Oboe), stub elsewhere. NSH
+//! `Sound` is not a 20 ms ring.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,19 @@ pub const FRAME_SAMPLES: usize = PCM_BYTES / 2;
 /// Four 20 ms frames: do not queue more hop PCM than this.
 pub const MAX_PLAY_FRAMES: usize = 4;
 pub const MAX_PLAY_SAMPLES: usize = FRAME_SAMPLES * MAX_PLAY_FRAMES;
+
+/// Initializes the Android audio context (`ndk-context` for cpal/Oboe).
+/// No-op elsewhere.
+pub(crate) fn warm_audio() {
+    #[cfg(target_os = "android")]
+    crate::android_audio::warm();
+}
+
+/// Asks for `RECORD_AUDIO` when PTT starts. No-op off Android.
+pub(crate) fn ensure_microphone() {
+    #[cfg(target_os = "android")]
+    crate::android_audio::ensure_microphone();
+}
 
 /// Local play/capture. cpal `Stream` is not `Send` on ALSA, so it lives on
 /// one worker thread; hop I/O stays on tokio.
@@ -75,10 +89,14 @@ fn pcm_thread(
     play: Arc<Mutex<VecDeque<i16>>>,
     capturing: Arc<AtomicBool>,
 ) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut output = None;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut input = None;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let mut last_output_error: Option<String> = None;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let mut last_input_error: Option<String> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             PcmCmd::Sync {
@@ -86,38 +104,56 @@ fn pcm_thread(
                 ptt,
                 device,
             } => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
                     if listen {
                         if output.is_none() {
                             match start_output(Arc::clone(&play)) {
-                                Ok(stream) => output = Some(stream),
-                                Err(error) => eprintln!("pcm: output: {error}"),
+                                Ok(stream) => {
+                                    output = Some(stream);
+                                    last_output_error = None;
+                                }
+                                Err(error) => {
+                                    if last_output_error.as_deref() != Some(error.as_str()) {
+                                        eprintln!("pcm: output: {error}");
+                                        last_output_error = Some(error);
+                                    }
+                                }
                             }
                         }
                     } else {
                         output = None;
+                        last_output_error = None;
                     }
                     if ptt {
                         if input.is_none() {
                             if let Some(device) = device {
                                 match start_input(device, Arc::clone(&capturing)) {
-                                    Ok(stream) => input = Some(stream),
-                                    Err(error) => eprintln!("pcm: input: {error}"),
+                                    Ok(stream) => {
+                                        input = Some(stream);
+                                        last_input_error = None;
+                                    }
+                                    Err(error) => {
+                                        if last_input_error.as_deref() != Some(error.as_str()) {
+                                            eprintln!("pcm: input: {error}");
+                                            last_input_error = Some(error);
+                                        }
+                                    }
                                 }
                             }
                         }
                     } else {
                         input = None;
+                        last_input_error = None;
                     }
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 {
                     let _ = (listen, ptt, device, &play, &capturing);
                 }
             }
             PcmCmd::Stop => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
                     output = None;
                     input = None;
@@ -236,8 +272,10 @@ pub fn pack_frame(samples: &[i16]) -> [u8; PCM_BYTES] {
     pcm
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn start_output(play: Arc<Mutex<VecDeque<i16>>>) -> Result<cpal::Stream, String> {
+    #[cfg(target_os = "android")]
+    crate::android_audio::context_ready()?;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     let host = cpal::default_host();
@@ -286,7 +324,7 @@ fn start_output(play: Arc<Mutex<VecDeque<i16>>>) -> Result<cpal::Stream, String>
     Ok(stream)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn fill_output<T: Copy>(
     data: &mut [T],
     channels: usize,
@@ -304,11 +342,13 @@ fn fill_output<T: Copy>(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn start_input(
     hop: stackchan_link::Device,
     capturing: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, String> {
+    #[cfg(target_os = "android")]
+    crate::android_audio::context_ready()?;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     let host = cpal::default_host();
@@ -367,7 +407,7 @@ fn start_input(
     Ok(stream)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn ingest_f32(
     data: &[f32],
     channels: usize,
@@ -389,7 +429,7 @@ fn ingest_f32(
     drain_capture(resample, mono, pending, hop);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn ingest_i16(
     data: &[i16],
     channels: usize,
@@ -406,7 +446,7 @@ fn ingest_i16(
     drain_capture(resample, mono, pending, hop);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn drain_capture(
     resample: &mut CaptureResampler,
     mono: &[i16],

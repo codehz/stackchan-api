@@ -15,5 +15,10 @@ stackchan-link = { path = "../../../crates/stackchan-link" }
 stackchan-proto = { path = "../../../crates/stackchan-proto", features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 cpal = "0.15"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+libc = "0.2"
+ndk-context = "0.1"

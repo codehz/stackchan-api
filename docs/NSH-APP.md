@@ -1,8 +1,8 @@
 # Stack-chan NSH 客户端
 
-状态：Linux 控制面已落地（`Session` / `LiveJpeg` / `PcmIo` / look·drive·RGB·still）。hop 线规仍以 [`DESIGN.md`](DESIGN.md) 为准；本文只规定专用客户端。
+状态：Linux 控制面与 Android APK 打包已落地（`Session` / `LiveJpeg` / `PcmIo` / look·drive·RGB·still）。hop 线规仍以 [`DESIGN.md`](DESIGN.md) 为准；本文只规定专用客户端。
 
-NSH 0.8.1（本机 CLI）。当前交付 **Linux（GTK 4）**；Android 预留模块边界，不进 v1。
+NSH 0.8.1（本机 CLI）。Linux（GTK 4）为日常目标；Android 走同一 nshm（cpal/Oboe），打包见 §10。
 
 ---
 
@@ -198,7 +198,7 @@ Android 注意（推迟）：`ImageSrc::rgba` 在 Android 上会先做成未压�
 
 NSH `Sound` / `AudioPlayer` 面向文件与 GTK 媒体，不吃 20 ms PCM 环。
 
-Linux v1：
+Linux v1 与 Android：
 
 | 方向 | 实现 |
 |---|---|
@@ -207,9 +207,9 @@ Linux v1：
 
 PTT：TSX 按住 → `session.ptt(true)` 且 `PcmIo` 开采集；松开两条都关。设备 PTT 期间本就静音上行，客户端不必 AEC。
 
-Android：`#[cfg(target_os = "android")]` 换成 `AudioTrack` / `AudioRecord`（或 ndk Audio）。v1 不实现，但 `PcmIo` 的 TSX API 保持相同。
+Android：cpal 的 Oboe 后端（`cfg(target_os = "android")`）。NSH 不初始化 `ndk_context`，nshm 在 UI 线程用 `JNI_GetCreatedJavaVMs` + `NshView$Lifecycles` 取到 Activity 后初始化（`android_audio.rs`）；音频线程只检查 `context_ready()`，未就绪时由 200 ms media watchdog 重试。
 
-麦克风权限：Linux 走 PipeWire/Pulse；Android 在 nshm `[package.metadata.nsh.android.permissions]` 预留 `RECORD_AUDIO`，v1 包不打 Android。
+麦克风权限：Linux 走 PipeWire/Pulse；Android 的 `RECORD_AUDIO` 由 `nsh.json` `capabilities.webview.media: ["microphone"]` 让 `nsh package` 写进 manifest，首次 PTT 在 UI 线程 `requestPermissions`。授权前采集启动失败只记一次日志；授权后下一次 watchdog 自动开流。
 
 ---
 
@@ -275,13 +275,26 @@ CLI 不改成直连 hop。
 
 ---
 
-## 10. Android（非 v1，边界先锁）
+## 10. Android
 
-同一 `app/` + 同一 nshm：
+同一 `app/` + 同一 nshm；`nsh package --target android` 出 `.apk`（debug key，arm64-v8a + armeabi-v7a）。
 
-- `nsh run --target android` 在 hop/Session/`LiveJpeg` 上应能编译；PcmIo 可 `unimplemented` 直到 AudioTrack。
+```sh
+# SDK: platforms;android-35、build-tools;35.0.1、platform-tools、ndk;27.2.12479018
+# cpal 的 Oboe 后端用 cc-rs 编 C++；cc-rs 找不到 NDK 的带版本 clang，需显式给 CC/CXX。
+NDK=$ANDROID_HOME/ndk/27.2.12479018
+BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+env "CC_armv7-linux-androideabi=$BIN/armv7a-linux-androideabi26-clang" \
+    "CXX_armv7-linux-androideabi=$BIN/armv7a-linux-androideabi26-clang++" \
+    "CC_aarch64-linux-android=$BIN/aarch64-linux-android26-clang" \
+    "CXX_aarch64-linux-android=$BIN/aarch64-linux-android26-clang++" \
+    nsh package --target android
+```
+
+- hop/Session/`LiveJpeg`/`PcmIo` 全部编进 `libnsh.so`；PCM 用 cpal/Oboe，不是 `AudioTrack` 手写 JNI。
 - 发现：不要假设 mDNS；设置里的 IP 是主路径。
-- 权限：`INTERNET`、`RECORD_AUDIO`、`ACCESS_NETWORK_STATE`。
+- 权限：`INTERNET`、`ACCESS_NETWORK_STATE`（runtime 自带）、`RECORD_AUDIO`（nsh.json `capabilities.webview.media`）；首次 PTT 弹系统授权。
+- `nsh package` 不收 `[package.metadata.nsh.android.permissions]`；`RECORD_AUDIO` 只能借 `webview.media` 声明。
 - 生命周期：Activity 停 → 先 `media` 关再考虑是否 `disconnect`（以后拍板；默认倾向拆会话以免占 hop）。
 - `ImageSrc::rgba` 的 PNG 绕路若掉帧，再加 Android `Bitmap` native view。
 
