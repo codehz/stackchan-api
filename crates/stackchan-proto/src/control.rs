@@ -7,7 +7,7 @@
 //! to a tag, field encoding or meaning bumps [`CONTROL_VERSION`] — there is no
 //! negotiation and no second parser.
 //!
-//! A version-1 body starts with a tag byte, then (except for the health event) a
+//! A current-version body starts with a tag byte, then (except for the health event) a
 //! `u32` little-endian id, then exactly the fields of that tag. Integers are
 //! little-endian, `f32` is IEEE-754 little-endian and must be finite, `bool` is
 //! 0/1, reserved bits are zero, and a packet must be consumed whole. The UDP
@@ -161,6 +161,7 @@ pub enum Command {
     },
     Spin {
         yaw_vel: i16,
+        pitch_vel: i16,
     },
     Stop,
     Home,
@@ -279,7 +280,7 @@ pub fn parse_packet(packet: &[u8]) -> Option<ControlMessage> {
         return None;
     }
     match raw.version {
-        CONTROL_VERSION => decode_v1(body),
+        CONTROL_VERSION => decode_body(body),
         0 => None,
         version => decode_handshake(version, body),
     }
@@ -304,7 +305,7 @@ fn decode_handshake(version: u8, body: &[u8]) -> Option<ControlMessage> {
     }
 }
 
-fn decode_v1(body: &[u8]) -> Option<ControlMessage> {
+fn decode_body(body: &[u8]) -> Option<ControlMessage> {
     let (&tag, rest) = body.split_first()?;
     match tag {
         TAG_HELLO => request_without_args(rest, Command::Hello),
@@ -318,7 +319,12 @@ fn decode_v1(body: &[u8]) -> Option<ControlMessage> {
                 speed: r.u16()?,
             })
         }),
-        TAG_SPIN => request_with(rest, |r| Ok(Command::Spin { yaw_vel: r.i16()? })),
+        TAG_SPIN => request_with(rest, |r| {
+            Ok(Command::Spin {
+                yaw_vel: r.i16()?,
+                pitch_vel: r.i16()?,
+            })
+        }),
         TAG_RGB => request_with(rest, |r| {
             Ok(Command::Rgb {
                 r: r.u8()?,
@@ -524,7 +530,10 @@ fn encode_command_fields(command: Command, out: &mut Writer<'_>) -> Option<()> {
             out.f32(pitch_deg)?;
             out.u16(speed)
         }
-        Command::Spin { yaw_vel } => out.i16(yaw_vel),
+        Command::Spin { yaw_vel, pitch_vel } => {
+            out.i16(yaw_vel)?;
+            out.i16(pitch_vel)
+        }
         Command::Rgb { r, g, b } => {
             out.u8(r)?;
             out.u8(g)?;

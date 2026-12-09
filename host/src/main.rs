@@ -45,6 +45,7 @@ enum Command {
     },
     Spin {
         yaw_vel: i16,
+        pitch_vel: Option<i16>,
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         url: String,
     },
@@ -144,10 +145,17 @@ fn cli_run(command: Command) -> Result<()> {
                 "speed": speed.unwrap_or(500)
             })),
         ),
-        Command::Spin { yaw_vel, url } => print_json(
+        Command::Spin {
+            yaw_vel,
+            pitch_vel,
+            url,
+        } => print_json(
             &format!("{url}/v1/motion/spin"),
             "POST",
-            Some(serde_json::json!({ "yaw_vel": yaw_vel })),
+            Some(serde_json::json!({
+                "yaw_vel": yaw_vel,
+                "pitch_vel": pitch_vel.unwrap_or(0)
+            })),
         ),
         Command::Stop { url } => print_json(&format!("{url}/v1/motion/stop"), "POST", None),
         Command::Home { url } => print_json(&format!("{url}/v1/motion/home"), "POST", None),

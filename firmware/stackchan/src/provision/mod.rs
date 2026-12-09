@@ -24,7 +24,7 @@ const LINE_MAX: usize = 96;
 #[embassy_executor::task]
 pub async fn cli_task(mut usb: UsbSerialJtag<'static, Blocking>, mut store: Option<Store>) -> ! {
     println!(
-        "serial: wifi show|set|clear, camera sleep|size qvga|vga|test [qvga|vga]|still, servo read|cycle [ms], look <yaw> <pitch> [speed], spin <vel>, stop, home, pose, reboot"
+        "serial: wifi show|set|clear, camera sleep|size qvga|vga|test [qvga|vga]|still, servo read|cycle [ms], look <yaw> <pitch> [speed], spin <yaw_vel> [pitch_vel], stop, home, pose, reboot"
     );
 
     let mut line = [0u8; LINE_MAX];
@@ -214,17 +214,18 @@ async fn handle_look(args: &str) {
 }
 
 async fn handle_spin(args: &str) {
-    let Some(velocity) = args
-        .split_ascii_whitespace()
-        .next()
-        .and_then(|value| value.parse::<i16>().ok())
-    else {
-        println!("err: usage: spin <yaw_vel -1000..1000>");
+    let mut args = args.split_ascii_whitespace();
+    let Some(yaw_vel) = args.next().and_then(|value| value.parse::<i16>().ok()) else {
+        println!("err: usage: spin <yaw_vel -1000..1000> [pitch_vel -1000..1000]");
         return;
     };
+    let pitch_vel = args
+        .next()
+        .and_then(|value| value.parse::<i16>().ok())
+        .unwrap_or(0);
 
-    match motion::spin(velocity).await {
-        Ok(()) => println!("spinning {velocity}"),
+    match motion::spin(yaw_vel, pitch_vel).await {
+        Ok(()) => println!("spinning yaw={yaw_vel} pitch={pitch_vel}"),
         Err(error) => println!("err: motion {error:?}"),
     }
 }

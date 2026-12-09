@@ -184,8 +184,8 @@ impl Device {
         .await
     }
 
-    pub async fn spin(&self, yaw_vel: i16) -> Result<Reply> {
-        self.command(Command::Spin { yaw_vel }).await
+    pub async fn spin(&self, yaw_vel: i16, pitch_vel: i16) -> Result<Reply> {
+        self.command(Command::Spin { yaw_vel, pitch_vel }).await
     }
 
     pub async fn stop(&self) -> Result<Reply> {
@@ -628,8 +628,8 @@ mod tests {
                 &mut reply,
             )
             .unwrap();
-            // Pretend the device speaks version 2.
-            reply[5] = 2;
+            // Pretend the device speaks a different control version.
+            reply[5] = CONTROL_VERSION.wrapping_add(1);
             device.send_to(&reply[..len], from).await.unwrap();
         });
 
@@ -637,7 +637,10 @@ mod tests {
         let error = hello(&relay, addr, &mut buf).await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "control version mismatch: relay=1, device=2"
+            format!(
+                "control version mismatch: relay={CONTROL_VERSION}, device={}",
+                CONTROL_VERSION.wrapping_add(1)
+            )
         );
         peer.await.unwrap();
     }
@@ -754,7 +757,7 @@ mod tests {
         )
         .unwrap();
         let mut foreign = reply;
-        foreign[5] = 2;
+        foreign[5] = CONTROL_VERSION.wrapping_add(1);
         device.send_to(&foreign[..len], from).await.unwrap();
 
         // So is the wrong success type for an RGB command.

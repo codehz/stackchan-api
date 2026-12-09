@@ -14,7 +14,7 @@ NSH 0.8.1（本机 CLI）。当前交付 **Linux（GTK 4）**；Android 预留�
 
 - `nsh run` / 打包后的 Linux 应用能解析 `stackchan.local`（或设置里的 host），维持一个 hop 会话。
 - 窗口里看到约 320×240 持续画面；能拍 **VGA 640×480 q95** 快照（固件 `still`，直播暂停）。
-- 能 `look` / 按住 `spin` / 松手 `stop` / `home` / RGB。
+- 能 `look` / 按住两轴 `spin`（可同时偏航+俯仰）/ 松手 `stop` / `home` / RGB。
 - 能听现场 PCM；按住 PTT 从喇叭出声。不依赖浏览器 secure context。
 - 关窗口或进程退出 → hop 会话结束 → 设备按 `DESIGN.md` §19 深空闲。
 - 与 `stackchan-host serve` 互斥：后发的 `hello` 踢掉先到的会话。
@@ -163,7 +163,8 @@ const session = new Session();
 await session.connect("stackchan.local"); // 默认；可 IP
 session.onHealth((h: Health | null) => { /* null = 过期/无会话 */ });
 await session.look(0, 45, 500);
-await session.spin(400);
+await session.spin(400);        // yaw PWM; pitch 0
+await session.spin(400, -300);  // both axes
 await session.stop();
 await session.home();
 await session.rgb(255, 0, 128);
@@ -225,7 +226,7 @@ nsh 进程是 **唯一** hop 对端，没有 WebRTC peer 计数。nshm 维护与
 | `still` 结束且没有其它相机消费者 | **立刻** `camera=false`，不走 10 s |
 | 仅 health / look / spin / rgb | 不点亮相机或麦 |
 
-`look`/`spin` 的 2 s 中继看门狗：nshm 在非零 `spin` 期间自己按 ≤2 s 续期；松手或窗口失焦发 `stop`。固件 10 s 仍是底线。
+`look`/`spin` 的 2 s 中继看门狗：nshm 在任一轴非零 `spin` 期间自己按 ≤2 s 续期；松手或窗口失焦发 `stop`。固件 10 s 仍是底线。
 
 后台：Linux v1 不考虑最小化保活。窗口关闭 = `disconnect`。
 
@@ -238,7 +239,7 @@ nsh 进程是 **唯一** hop 对端，没有 WebRTC peer 计数。nshm 维护与
 - 顶栏：设备名、连接点（`Online` / `Connecting` / `Offline`）、host/IP/RSSI 摘要、设置弹层（host 输入与连接/断开）。
 - 预览是主内容，和操作条共用一张卡片：`LiveJpeg` 占满卡片上半。直播操作条：Mute / Snapshot（主按钮）/ 按住 PTT，不盖住画面。状态角标仍浮在画面上。拍照中在画面上显示「Capturing…」，直播 DMA 停。
 - 宽屏（≥ 860 pt）：左预览卡片、右 380 pt 控制栏。窄屏：画面在卡片上半（高度不超过屏高 46%），操作条贴在画面下沿，控制栏在卡片下方并自行滚动。控制栏与预览互不覆盖。直播和快照都 `contain`：比例不一致时留黑边，不裁画面。
-- 控制栏分段：`Pose`（偏航/俯仰滑条、Look/Home/Stop、按住 Spin L/R）、`Light`（RGB 滑条、色块预设、Apply）、`Info`（Wi-Fi、信号、电量、姿态、相机/音频、UDP、uptime）。
+- 控制栏分段：`Pose`（偏航/俯仰滑条、Look/Home/Stop、按住 D-pad 驱动两轴）、`Light`（RGB 滑条、色块预设、Apply）、`Info`（Wi-Fi、信号、电量、姿态、相机/音频、UDP、uptime）。
 - 快照 VGA 结果替换卡片上半的画面（`StillJpeg`，同样 `contain`，角标 `Still`）。下方操作条：Copy / Save / Close，不再盖一层。Copy 走 nshm `Still.copy`（系统剪贴板图像，GDK texture）。Save 走 nshm `Still.save`：系统保存对话框，用户选路径后 Rust 写原始 JPEG；取消为 `null`，不写盘。建议文件名 `stackchan-YYYYMMDD-HHMMSS.jpg`。不显示文件大小。
 
 必须有：
@@ -246,7 +247,7 @@ nsh 进程是 **唯一** hop 对端，没有 WebRTC peer 计数。nshm 维护与
 - 连接状态：`link up/down`、设备 IP、RSSI、电量、姿态、`udp_rx` / drops（`Info`）
 - host 输入（默认 `stackchan.local`）+ 连接/断开
 - 俯仰滑条 5–85°；偏航滑条 −128–128°（**不是** 360° 圆周，见 `DESIGN.md` §17）。滑条是草稿，点 Look 才发 `look`；health 姿态只读显示，不写回滑条
-- 按住偏航连续转，松开 `stop`
+- 按住偏航/俯仰连续转（可同时），松开对应轴即停该轴，双轴都松则 `stop`
 - `home`
 - RGB
 - PTT 按钮（按住）

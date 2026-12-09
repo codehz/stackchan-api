@@ -21,6 +21,8 @@
   button.ptt { background: #6d1f1f; }
   button.ptt.on { background: #a52626; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .stick { position: relative; width: 140px; height: 140px; border-radius: 50%; border: 1px solid #3a3a44; background: #1a1a22; touch-action: none; margin: 8px auto 0; }
+  .knob { position: absolute; width: 48px; height: 48px; border-radius: 50%; background: #3a3a48; left: 46px; top: 46px; pointer-events: none; }
   #health { margin: 0; white-space: pre-wrap; color: #aab; font-size: 12px; }
   #health.down { color: #c88; }
   .muted { color: #778; }
@@ -41,10 +43,8 @@
         <button id="home">回中</button>
         <button id="stop">停止</button>
       </div>
-      <div class="row">
-        <button id="spinL">◀ 持续左转</button>
-        <button id="spinR">持续右转 ▶</button>
-      </div>
+      <div id="stick" class="stick" title="拖动摇杆"><div id="knob" class="knob"></div></div>
+      <div class="muted">拖动摇杆连续转头（偏航可转圈，俯仰停在 5°–85°）。松开停止。</div>
     </fieldset>
     <fieldset><legend>对讲</legend>
       <div class="row">
@@ -132,20 +132,88 @@ $('shot').onclick = async () => {
   }
 };
 
-async function spin(velocity) {
+async function spin(yaw, pitch) {
   await api('/v1/motion/spin', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ yaw_vel: velocity })
+    body: JSON.stringify({ yaw_vel: yaw, pitch_vel: pitch })
   });
 }
 async function stopSpin() {
   await api('/v1/motion/stop', { method: 'POST' });
 }
-for (const [id, velocity] of [['spinL', -700], ['spinR', 700]]) {
-  const button = $(id);
-  button.addEventListener('pointerdown', (e) => { e.preventDefault(); button.setPointerCapture(e.pointerId); spin(velocity); });
-  button.addEventListener('pointerup', stopSpin);
-  button.addEventListener('pointercancel', stopSpin);
+
+const STICK_DEAD = 0.12;
+const STICK_MAX = 1000;
+let stickHeld = false;
+let stickTimer = null;
+let lastYaw = 0;
+let lastPitch = 0;
+
+function setKnob(nx, ny) {
+  const knob = $('knob');
+  knob.style.left = (46 + nx * 46) + 'px';
+  knob.style.top = (46 + ny * 46) + 'px';
+}
+
+function stickVel(e) {
+  const rect = $('stick').getBoundingClientRect();
+  const x = (e.clientX - (rect.left + rect.width / 2)) / (rect.width / 2);
+  const y = (e.clientY - (rect.top + rect.height / 2)) / (rect.height / 2);
+  let nx = Math.max(-1, Math.min(1, x));
+  let ny = Math.max(-1, Math.min(1, y));
+  const mag = Math.hypot(nx, ny);
+  if (mag > 1) { nx /= mag; ny /= mag; }
+  if (mag < STICK_DEAD) {
+    setKnob(0, 0);
+    return [0, 0];
+  }
+  const scale = (mag - STICK_DEAD) / (1 - STICK_DEAD);
+  nx = nx / mag * scale;
+  ny = ny / mag * scale;
+  setKnob(nx, ny);
+  return [Math.round(nx * STICK_MAX), Math.round(-ny * STICK_MAX)];
+}
+
+function sendDrive(yaw, pitch) {
+  lastYaw = yaw;
+  lastPitch = pitch;
+  if (yaw === 0 && pitch === 0) return stopSpin();
+  return spin(yaw, pitch);
+}
+
+function armStickRefresh() {
+  if (stickTimer) return;
+  stickTimer = setInterval(() => {
+    if (stickHeld && (lastYaw || lastPitch)) spin(lastYaw, lastPitch);
+  }, 800);
+}
+
+function releaseStick() {
+  stickHeld = false;
+  if (stickTimer) { clearInterval(stickTimer); stickTimer = null; }
+  setKnob(0, 0);
+  lastYaw = 0;
+  lastPitch = 0;
+  stopSpin();
+}
+
+{
+  const stick = $('stick');
+  stick.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    stick.setPointerCapture(e.pointerId);
+    stickHeld = true;
+    const [yaw, pitch] = stickVel(e);
+    sendDrive(yaw, pitch);
+    armStickRefresh();
+  });
+  stick.addEventListener('pointermove', (e) => {
+    if (!stickHeld) return;
+    const [yaw, pitch] = stickVel(e);
+    if (yaw !== lastYaw || pitch !== lastPitch) sendDrive(yaw, pitch);
+  });
+  stick.addEventListener('pointerup', releaseStick);
+  stick.addEventListener('pointercancel', releaseStick);
 }
 
 $('rgbApply').onclick = async () => {

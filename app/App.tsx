@@ -194,12 +194,15 @@ function SectionLabel(props: { children: string }) {
 function PosePanel(props: {
   yaw: Signal<number>;
   pitch: Signal<number>;
-  spinDir: Signal<number>;
+  spinYaw: Signal<number>;
+  spinPitch: Signal<number>;
   onLook: () => void;
   onHome: () => void;
   onStop: () => void;
-  onSpinDown: (dir: number) => void;
-  onSpinUp: () => void;
+  onYawDown: (dir: number) => void;
+  onYawUp: () => void;
+  onPitchDown: (dir: number) => void;
+  onPitchUp: () => void;
 }) {
   return (
     <View class="gap-5">
@@ -229,24 +232,42 @@ function PosePanel(props: {
         <ActionButton label="Stop" tone="quiet" onPress={props.onStop} />
       </View>
       <View class="gap-2">
-        <SectionLabel>Turn</SectionLabel>
-        <View class="flex-row gap-2">
+        <SectionLabel>Drive</SectionLabel>
+        <View class="items-center gap-2">
           <HoldButton
-            label="↺  Spin L"
-            pressed={props.spinDir() < 0}
-            class="flex-1"
-            onDown={() => props.onSpinDown(-1)}
-            onUp={props.onSpinUp}
+            label="▲  Pitch +"
+            pressed={props.spinPitch() > 0}
+            class="w-40"
+            onDown={() => props.onPitchDown(1)}
+            onUp={props.onPitchUp}
           />
+          <View class="flex-row gap-2">
+            <HoldButton
+              label="◀  Yaw −"
+              pressed={props.spinYaw() < 0}
+              class="w-36"
+              onDown={() => props.onYawDown(-1)}
+              onUp={props.onYawUp}
+            />
+            <HoldButton
+              label="Yaw +  ▶"
+              pressed={props.spinYaw() > 0}
+              class="w-36"
+              onDown={() => props.onYawDown(1)}
+              onUp={props.onYawUp}
+            />
+          </View>
           <HoldButton
-            label="↻  Spin R"
-            pressed={props.spinDir() > 0}
-            class="flex-1"
-            onDown={() => props.onSpinDown(1)}
-            onUp={props.onSpinUp}
+            label="▼  Pitch −"
+            pressed={props.spinPitch() < 0}
+            class="w-40"
+            onDown={() => props.onPitchDown(-1)}
+            onUp={props.onPitchUp}
           />
         </View>
-        <Text class="text-[11px] text-muted-foreground">Hold to turn. Releasing stops the head.</Text>
+        <Text class="text-[11px] text-muted-foreground">
+          Hold to drive. Diagonals combine both axes. Releasing an axis stops that axis.
+        </Text>
       </View>
     </View>
   );
@@ -374,7 +395,8 @@ function App() {
   const green = signal(255);
   const blue = signal(0);
   const pttOn = signal(false);
-  const spinDir = signal(0);
+  const spinYaw = signal(0);
+  const spinPitch = signal(0);
   const stillOpen = signal(false);
   const capturing = signal(false);
   const copying = signal(false);
@@ -451,13 +473,16 @@ function App() {
 
   function disconnect() {
     error.set("");
-    spinDir.set(0);
+    spinYaw.set(0);
+    spinPitch.set(0);
     pttOn.set(false);
     session.disconnect();
     health.set(null);
   }
 
   async function lookNow() {
+    spinYaw.set(0);
+    spinPitch.set(0);
     error.set("");
     try {
       await session.look(yaw(), pitch());
@@ -467,6 +492,8 @@ function App() {
   }
 
   async function home() {
+    spinYaw.set(0);
+    spinPitch.set(0);
     error.set("");
     try {
       await session.home();
@@ -476,7 +503,8 @@ function App() {
   }
 
   async function stop() {
-    spinDir.set(0);
+    spinYaw.set(0);
+    spinPitch.set(0);
     error.set("");
     try {
       await session.stop();
@@ -485,13 +513,23 @@ function App() {
     }
   }
 
-  async function spin(vel: number) {
-    spinDir.set(Math.sign(vel));
+  async function drive(nextYaw: number, nextPitch: number) {
+    spinYaw.set(nextYaw);
+    spinPitch.set(nextPitch);
     error.set("");
+    if (nextYaw === 0 && nextPitch === 0) {
+      try {
+        await session.stop();
+      } catch (e) {
+        fail(e);
+      }
+      return;
+    }
     try {
-      await session.spin(vel);
+      await session.spin(nextYaw * SPIN_VEL, nextPitch * SPIN_VEL);
     } catch (e) {
-      spinDir.set(0);
+      spinYaw.set(0);
+      spinPitch.set(0);
       fail(e);
     }
   }
@@ -580,14 +618,17 @@ function App() {
     }
   }
 
-  function onSpinDown(dir: number) {
-    void spin(dir * SPIN_VEL);
+  function onYawDown(dir: number) {
+    void drive(dir, spinPitch());
   }
-
-  function onSpinUp() {
-    if (spinDir() !== 0) {
-      void stop();
-    }
+  function onYawUp() {
+    void drive(0, spinPitch());
+  }
+  function onPitchDown(dir: number) {
+    void drive(spinYaw(), dir);
+  }
+  function onPitchUp() {
+    void drive(spinYaw(), 0);
   }
 
   const settings = (
@@ -820,12 +861,15 @@ function App() {
           <PosePanel
             yaw={yaw}
             pitch={pitch}
-            spinDir={spinDir}
+            spinYaw={spinYaw}
+            spinPitch={spinPitch}
             onLook={() => void lookNow()}
             onHome={() => void home()}
             onStop={() => void stop()}
-            onSpinDown={onSpinDown}
-            onSpinUp={onSpinUp}
+            onYawDown={onYawDown}
+            onYawUp={onYawUp}
+            onPitchDown={onPitchDown}
+            onPitchUp={onPitchUp}
           />
         ) : tab() === "light" ? (
           <LightPanel

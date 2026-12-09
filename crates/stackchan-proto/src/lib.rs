@@ -21,7 +21,7 @@ pub const CONTROL_PORT: u16 = 3232;
 pub const MEDIA_PORT: u16 = 3232;
 /// The only control protocol version either side speaks. Bump on any
 /// incompatible change; never negotiate, never parse a second version.
-pub const CONTROL_VERSION: u8 = 1;
+pub const CONTROL_VERSION: u8 = 2;
 /// Largest control body (tag + id + fields): a fully populated health reply.
 pub const CONTROL_MAX_PAYLOAD: usize = 65;
 pub const UDP_HEADER_LEN: usize = 12;
@@ -380,8 +380,23 @@ mod tests {
         assert_eq!(
             packet,
             vec![
-                0x53, 0x43, 0x4e, 0x31, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x01,
-                0x00, 0x00, 0x00
+                0x53,
+                0x43,
+                0x4e,
+                0x31,
+                0x04,
+                CONTROL_VERSION,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x01,
+                0x00,
+                0x01,
+                0x01,
+                0x00,
+                0x00,
+                0x00,
             ]
         );
         assert_eq!(packet.len(), UDP_HEADER_LEN + 5);
@@ -416,9 +431,35 @@ mod tests {
             )
         );
 
-        let spin = encode(&request(7, Command::Spin { yaw_vel: -300 }));
-        assert_eq!(body(&spin), [0x04, 7, 0, 0, 0, 0xD4, 0xFE]);
-        assert_eq!(message(&spin), request(7, Command::Spin { yaw_vel: -300 }));
+        let spin = encode(&request(
+            7,
+            Command::Spin {
+                yaw_vel: -300,
+                pitch_vel: 200,
+            },
+        ));
+        assert_eq!(body(&spin), [0x04, 7, 0, 0, 0, 0xD4, 0xFE, 0xC8, 0x00]);
+        assert_eq!(
+            message(&spin),
+            request(
+                7,
+                Command::Spin {
+                    yaw_vel: -300,
+                    pitch_vel: 200
+                }
+            )
+        );
+        let yaw_only = encode(&request(
+            7,
+            Command::Spin {
+                yaw_vel: -300,
+                pitch_vel: 0,
+            },
+        ));
+        assert_eq!(
+            decode(&yaw_only[..yaw_only.len() - 2]),
+            Some(ControlMessage::MissingArgs { id: 7 })
+        );
 
         assert_eq!(
             message(&encode(&request(9, Command::Health))),
@@ -572,7 +613,7 @@ mod tests {
             ControlMessage::MissingArgs { id: 1 },
             ControlMessage::VersionMismatch {
                 id: 1,
-                supported: 2,
+                supported: CONTROL_VERSION.wrapping_add(1),
             },
         ] {
             assert_eq!(control::write_packet(&message, &mut packet), None);
@@ -590,11 +631,11 @@ mod tests {
     #[test]
     fn handshake_envelopes() {
         let hello = vec![
-            b'S', b'C', b'N', b'1', 0x04, 0x02, 0, 0, 0, 0, 1, 0, 0x01, 1, 0, 0, 0,
+            b'S', b'C', b'N', b'1', 0x04, 0x03, 0, 0, 0, 0, 1, 0, 0x01, 1, 0, 0, 0,
         ];
         assert_eq!(
             decode(&hello),
-            Some(ControlMessage::IncompatibleHello { id: 1, received: 2 })
+            Some(ControlMessage::IncompatibleHello { id: 1, received: 3 })
         );
         let mut mismatch = hello.clone();
         mismatch[12] = 0xFE;
@@ -602,7 +643,7 @@ mod tests {
             decode(&mismatch),
             Some(ControlMessage::VersionMismatch {
                 id: 1,
-                supported: 2
+                supported: 3
             })
         );
         // Version 0 is the retired JSON protocol in both directions.
@@ -642,10 +683,10 @@ mod tests {
                 speed: 500,
             },
         ));
-        packet[5] = 2;
+        packet[5] = CONTROL_VERSION.wrapping_add(1);
         assert_eq!(decode(&packet), None);
         let mut packet = encode(&reply(1, Reply::Health(full_health())));
-        packet[5] = 2;
+        packet[5] = CONTROL_VERSION.wrapping_add(1);
         assert_eq!(decode(&packet), None);
     }
 

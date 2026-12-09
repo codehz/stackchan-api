@@ -357,6 +357,7 @@ struct LookBody {
 }
 
 async fn look(State(app): State<Arc<App>>, Json(body): Json<LookBody>) -> Response {
+    *app.last_spin.lock().await = None;
     forward_pose(
         app.device
             .look(body.yaw_deg, body.pitch_deg, body.speed)
@@ -367,11 +368,17 @@ async fn look(State(app): State<Arc<App>>, Json(body): Json<LookBody>) -> Respon
 #[derive(Deserialize)]
 struct SpinBody {
     yaw_vel: i16,
+    #[serde(default)]
+    pitch_vel: i16,
 }
 
 async fn spin(State(app): State<Arc<App>>, Json(body): Json<SpinBody>) -> Response {
-    *app.last_spin.lock().await = Some(Instant::now());
-    forward_pose(app.device.spin(body.yaw_vel).await)
+    if body.yaw_vel == 0 && body.pitch_vel == 0 {
+        *app.last_spin.lock().await = None;
+    } else {
+        *app.last_spin.lock().await = Some(Instant::now());
+    }
+    forward_pose(app.device.spin(body.yaw_vel, body.pitch_vel).await)
 }
 
 async fn stop(State(app): State<Arc<App>>) -> Response {

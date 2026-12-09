@@ -37,8 +37,8 @@ NSH app        --nshm stackchan-native-->         stackchan-link UDP :3232-->  f
 **Invariants to keep:**
 
 - Angles at the API edge are degrees; firmware converts to servo raw (`raw = zero + deg * 3.2`). Clamp yaw `[−128, 128]`, pitch `[5, 85]`. Out-of-range `look` still `ok: true` with clamped `pose`.
-- `home` is `look(0, 45)`, not a zero-point rewrite. Pitch never PWM-spins.
-- Non-zero `spin` needs a refresh within 10 s (firmware watchdog) and 2 s (host watchdog). 10 s without control UDP, or Wi-Fi drop → `stop` + PTT off.
+- `home` is `look(0, 45)`, not a zero-point rewrite. Pitch never PWM-spins; continuous pitch is position-mode slew toward 5°/85°.
+- `spin` is two-axis velocity (`yaw_vel`, `pitch_vel`, each −1000…1000). Non-zero on either axis needs a refresh within 10 s (firmware watchdog) and 2 s (host watchdog). 10 s without control UDP, or Wi-Fi drop → `stop` + PTT off.
 - Last writer wins; no control lock.
 - `bsp` must not import protocol types. Host depends on `stackchan-link` + `stackchan-proto`, never the firmware crate. In-firmware callers of motion/camera/audio must use the same functions as `link`, not loop through the hop.
 
@@ -163,7 +163,7 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. The hop is binary (no serde
 | `docs/DESIGN.md` | Topology, hop, HTTP, motion, failure table |
 | `docs/NSH-APP.md` | NSH mixed client |
 | `DEBUG.md` | espup, udev, flash, `RUSTUP_TOOLCHAIN` pitfalls |
-| `crates/stackchan-proto/src/lib.rs` | Ports 3232, `CONTROL_VERSION=1`, `CONTROL_MAX_PAYLOAD=65`, `UDP_MAX_PAYLOAD=1200`, `PCM_BYTES=640`, `MAGIC=SCN1` |
+| `crates/stackchan-proto/src/lib.rs` | Ports 3232, `CONTROL_VERSION=2`, `CONTROL_MAX_PAYLOAD=65`, `UDP_MAX_PAYLOAD=1200`, `PCM_BYTES=640`, `MAGIC=SCN1` |
 | `crates/stackchan-link/src/lib.rs` | `Device` hop client |
 | `host/src/main.rs` | clap: `serve`, `health`, `look`, `spin`, `stop`, `home`, `rgb`, `snapshot` |
 | `host/src/http.rs` | `/`, `/v1/health`, `/v1/camera/snapshot`, `/v1/motion/*`, `/v1/rgb`, `/v1/audio/ptt`, `/v1/webrtc/offer` |

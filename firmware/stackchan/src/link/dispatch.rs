@@ -28,9 +28,9 @@ pub(super) async fn dispatch(command: Command, ptt: &mut bool) -> Reply {
                 Err(error) => motion_fail(error),
             }
         }
-        Command::Spin { yaw_vel } => {
+        Command::Spin { yaw_vel, pitch_vel } => {
             hud::activity();
-            match motion::spin(yaw_vel).await {
+            match motion::spin(yaw_vel, pitch_vel).await {
                 Ok(()) => match motion::refresh_pose().await {
                     Ok(pose) => Reply::Pose(wire_pose(pose)),
                     Err(error) => motion_fail(error),

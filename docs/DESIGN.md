@@ -16,7 +16,7 @@
 
 - 串口配好 Wi-Fi 后，hop 对端能解析 `stackchan.local`（或 host/`--device`）并维持一个会话。
 - 产品路径：Linux NSH 窗口看到约 320×240 持续画面，并能拉一张 **VGA 640×480 q95** JPEG 快照（拍照时暂停直播，拍完恢复 QVGA 直播）。调试路径：电脑打开中继页，走 WebRTC VP8。
-- 能绝对转头（偏航约 ±128°、俯仰 5°–85°），能按住让偏航连续转，松手或断线后头停。
+- 能绝对转头（偏航约 ±128°、俯仰 5°–85°），能按住用速度同时转偏航和俯仰（摇杆），松手或断线后头停。俯仰到限位即停，不 PWM 连转。
 - 产品路径：NSH 里能听现场 PCM，按住 PTT 从喇叭出声。调试路径：在 **localhost 或 HTTPS** 下浏览器对讲；纯 HTTP 局域网页可以看/转头，对讲会被浏览器拒绝（见 §13）。
 - 本机屏显示 IP / 姿态 / 电量，串口也能看到同一信息。相机热路径开启时背光常亮；无 DHCP IP 时 5 min 后关背光，拿到 IP 后改为 30 s 无本机串口/远程运动/RGB/PTT 则关背光。
 - hop 对端无相机/音频消费者时，设备停 JPEG 采集与 PCM 上行；hop 会话结束时再关 RGB、舵机 VM EN，并允许 Wi‑Fi modem sleep。
@@ -53,7 +53,7 @@
 |---|---|
 | 拓扑 | 设备 STA；**hop 对端主动连设备**（NSH app 或 `host serve`）；设备不对外提供浏览器协议 |
 | 设备媒体 | UDP JPEG 分片 + UDP PCM16；发送阻塞或缺片 → 丢 |
-| 设备控制 | UDP 3232，`SCN1` kind 4，单包二进制控制；协议只有版本 1，不协商、不回退 |
+| 设备控制 | UDP 3232，`SCN1` kind 4，单包二进制控制；协议只有版本 2，不协商、不回退 |
 | 设备媒体口 | 同一个 UDP 3232 套接字（控制与媒体共口） |
 | 对端 | 同时只一个会话（= 最近 `hello` 的源地址）；新 `hello` 踢旧；10 s 无控制或断开则 `stop` + 关 PTT + 深空闲（§19） |
 | 产品壳 | NSH mixed app（Linux v1，Android 后做）：TSX + nshm，直连 hop。见 [`NSH-APP.md`](NSH-APP.md) |
@@ -66,7 +66,7 @@
 | ICE | host only，一次 SDP，不 trickle，无 STUN/TURN（仅调试 WebRTC） |
 | 发现 | 默认 `stackchan.local`；NSH 设置与 `--device` 可改；走 OS 解析器 |
 | CLI | `stackchan-host` 子命令打中继 HTTP，不直连设备 |
-| 运动 | `look` 为姿态权威；另有偏航 `spin`；俯仰只走姿态并夹紧 |
+| 运动 | `look` 为姿态权威；`spin` 为两轴速度（偏航 PWM + 俯仰位置扫角）；可同时；俯仰夹紧 5°–85° |
 | 配网 | USB 串口 → NVS，无 AP |
 | 鉴权 | 无。威胁模型 = 受信局域网 |
 | 并发 | 调试中继侧多路可看可转；后写覆盖，无控制锁。NSH 一进程一台设备 |
@@ -202,7 +202,7 @@ flowchart LR
 4. 10 s 收不到会话的控制数据报、或 Wi-Fi 掉线：`stop`、关 PTT、停媒体、进入深空闲（§19）。
 5. 未 `hello` 成功前不发媒体。`hello` 本身**不**打开相机/音频；由中继随后发 `media`。
 
-控制帧：一个 `SCN1` 数据报（kind 4），负载是**二进制**控制体，**没有**长度前缀。协议只有一个版本：包头 byte 5 = `1`（`CONTROL_VERSION`），`0` 是已删除的 JSON 旧版，永不接受；不协商、不回退。单包负载 ≤ **65** 字节（tag + `id` + 字段），整包 ≤ 77 字节。请求必须有 tag 和 `id`（u32 LE）；回复回同一 `id`。整数小端，`f32` 为 IEEE‑754 小端且必须有限，`bool` 只允许 0/1，保留位必须 0，整包必须正好用完。字段编码以 `crates/stackchan-proto/src/control.rs` 为准。
+控制帧：一个 `SCN1` 数据报（kind 4），负载是**二进制**控制体，**没有**长度前缀。协议只有一个版本：包头 byte 5 = `2`（`CONTROL_VERSION`），`0` 是已删除的 JSON 旧版，永不接受；不协商、不回退。单包负载 ≤ **65** 字节（tag + `id` + 字段），整包 ≤ 77 字节。请求必须有 tag 和 `id`（u32 LE）；回复回同一 `id`。整数小端，`f32` 为 IEEE‑754 小端且必须有限，`bool` 只允许 0/1，保留位必须 0，整包必须正好用完。字段编码以 `crates/stackchan-proto/src/control.rs` 为准。
 
 版本不匹配只认两种固定握手信封（body 恰好 `tag + id`，5 字节）：`0x01` hello 与 `0xFE` 版本不匹配。收到异版本 hello 回一个 17 字节 `0xFE`（包头 byte 5 是设备自己的版本），不唤醒、不抢占会话、不改任何会话状态；中继收到 `0xFE` 本轮握手立即失败，日志记 `control version mismatch: relay=<local>, device=<remote>`。任何不兼容改动都抬 `CONTROL_VERSION`，不存在两个版本并存。
 
@@ -215,7 +215,7 @@ flowchart LR
 | `01` | hello | （无） | 建立/替换会话（源地址即媒体回程）；回复 health 体 |
 | `02` | health | （无） | 回复 health 体 |
 | `03` | look | `yaw_deg:f32`, `pitch_deg:f32`, `speed:u16` | 绝对姿态 |
-| `04` | spin | `yaw_vel:i16` | 偏航连续转 |
+| `04` | spin | `yaw_vel:i16`, `pitch_vel:i16` | 两轴速度；偏航 PWM 连转，俯仰位置扫向限位 |
 | `05` | stop | （无） | 停转 |
 | `06` | home | （无） | `look(0, 45)` |
 | `07` | rgb | `r:u8`, `g:u8`, `b:u8` | 12 灯同色；通道为 sRGB 8-bit，固件 EOTF 成线性后再写入 PY32 RGB565 |
@@ -235,7 +235,7 @@ flowchart LR
 
 `look` 的 `speed` 在线上必填：中继缺省补 500（`DEFAULT_LOOK_SPEED`），固件不猜。`yaw_deg` 夹到 [−128, 128]，`pitch_deg` 夹到 [5, 85]。超出仍成功，响应带夹紧后的 pose。
 
-`yaw_vel == 0` 等价 `stop` 的偏航部分。非零 `spin` 须在 10 s 内再次 `spin` 续期，否则固件看门狗 `stop`。
+两轴速度各 −1000…1000，与摇杆同尺度。`yaw_vel` 走偏航 PWM（可转圈）；`pitch_vel` 只改俯仰，固件在位置模式把目标写成 5° 或 85°、速度为 `|pitch_vel|`，到限位即停。某一轴为 0 只停该轴；两轴都 0 等价 `stop`。`spinning` 在任一轴仍在驱动时为 true。非零 `spin` 须在 10 s 内再次 `spin` 续期，否则固件看门狗 `stop`。`look` / `home` 取消两轴速度。
 
 `rgb` 的 r/g/b 与 HTML color picker 同空间（sRGB 编码）。WS2812 PWM 是线性光；固件按 IEC 61966-2-1 EOTF 转线性，再量化到 RGB565。中继原样转发，不改字节。
 
@@ -308,7 +308,7 @@ JPEG：一帧一个 `seq`，按 1200 字节切开。中继按 `seq` 拼；缺任
 `GET /` → `text/html` 单页。页内：
 
 - `<video>` 走 WebRTC（见 §7.3）
-- 虚拟摇杆 / 滑条：`look` 或按住偏航 `spin`，松开 `stop`
+- 虚拟摇杆 / 滑条：`look` 或按住 `spin`（偏航+俯仰速度），松开 `stop`
 - PTT：`getUserMedia` 接到 PeerConnection 音频发送；非 secure context 时按钮禁用并提示
 - RGB 色块
 - 显示 health：姿态、电量、设备 IP、中继统计
@@ -389,7 +389,7 @@ Web 与 CLI 是调试入口。专用客户端是 NSH，打 hop，不经浏览器
 stackchan-host serve [--device stackchan.local] [--bind 0.0.0.0:8080]
 stackchan-host health [--url http://127.0.0.1:8080]
 stackchan-host look <yaw> <pitch> [speed]
-stackchan-host spin <yaw_vel>
+stackchan-host spin <yaw_vel> [pitch_vel]
 stackchan-host stop
 stackchan-host home
 stackchan-host rgb <r> <g> <b>
@@ -435,18 +435,18 @@ reboot
 stateDiagram-v2
   [*] --> Position
   Position --> Position: look / home
-  Position --> Spin: spin vel≠0
-  Spin --> Spin: spin vel≠0（10 s 内续期）
-  Spin --> Position: stop / look / home / 会话结束 / Wi-Fi 断开 / 续期超时
+  Position --> Drive: spin 任一轴 vel≠0
+  Drive --> Drive: spin 续期（10 s 内）
+  Drive --> Position: stop / look / home / 会话结束 / Wi-Fi 断开 / 续期超时
 ```
 
 不变量：
 
-- 俯仰永远位置模式，永远夹在 5°–85°。
-- `spin` 只改偏航。
-- 非零 `spin` 10 s 无续期：看门狗 `stop`。
+- 俯仰永远位置模式，永远夹在 5°–85°，禁止 PWM 连转。
+- `spin` 可同时改偏航 PWM 与俯仰扫角；单轴 0 不影响另一轴。
+- 非零 `spin`（任一轴）10 s 无续期：看门狗 `stop`。
 - Wi-Fi 断开或 hop 会话结束：走 `stop`。
-- `stop`：偏航 PWM=0 并切回位置，目标角 = 当前读数；读失败先重新使能 PY32 VM EN 重试一次，仍失败返回错误（不再静默保持旧角）。
+- `stop`：偏航 PWM=0 并切回位置，目标角 = 当前读数；俯仰若在扫角则读回并保持；读失败先重新使能 PY32 VM EN 重试一次，仍失败返回错误（不再静默保持旧角）。
 - 舵机总线 Uart/Timeout：重新断言 PY32 VM EN；若舵机确实掉电，先轮询到 SCS0009 真正应答（上电后约 680 ms，不能只看 PY32 锁存），再重建 response level、位置模式与扭矩，然后重试原命令一次。
 - 每次 `look`/`spin`/`stop` 都读回一次确认总线存活；总线已死则 `ok: false`，而不是假成功。
 - 堵转：不做官方那套电流检测；靠俯仰夹紧。文档警告手扳电机。
@@ -553,7 +553,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 | 流 | 浏览器打开中继 `/` 画面动；第二标签也能看；故意限速中继时画面卡顿但不把控制 POST 打爆 |
 | 丢帧 | 中继侧统计可见缺片/丢帧；设备核 0 不因媒体阻塞 `look` |
 | 姿态 | `look` yaw ±90、pitch 5 与 85；请求 pitch 0 或 90 时实际停在 5/85 |
-| 连续转 | `spin` 2 s 后 `stop`，头停；杀中继后头停；`spin` 后不再续期，10 s 内自动停 |
+| 连续转 | `spin` 可同时偏航+俯仰；2 s 后 `stop`，头停；杀中继后头停；`spin` 后不再续期，10 s 内自动停；俯仰顶到 5°/85° 后不再堵转 |
 | 抢连 | 第二个 `serve` 踢掉第一个；设备只向新对端发 UDP |
 | 设备重启 | 运行中复位设备：查看器 3 s 内变 `link down`，health 变 503；设备重新入网后中继自动重连，不需重启 `serve` |
 | 掉电恢复 | 运行中重新上电舵机（或 PY32 复位）后，下一次 `look`/`stop` 自动恢复，不需要重启固件 |

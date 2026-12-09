@@ -37,7 +37,8 @@ pub struct Session {
     on_health: Option<Callback<Option<Health>>>,
     last_health: Option<Health>,
     pumping: bool,
-    spin_vel: Arc<AtomicI16>,
+    spin_yaw: Arc<AtomicI16>,
+    spin_pitch: Arc<AtomicI16>,
     pumps_stop: Arc<AtomicBool>,
     media: Arc<MediaCtl>,
 }
@@ -53,7 +54,8 @@ impl Session {
             on_health: None,
             last_health: None,
             pumping: false,
-            spin_vel: Arc::new(AtomicI16::new(0)),
+            spin_yaw: Arc::new(AtomicI16::new(0)),
+            spin_pitch: Arc::new(AtomicI16::new(0)),
             pumps_stop: Arc::new(AtomicBool::new(true)),
             media,
         }
@@ -74,8 +76,10 @@ impl Session {
 
         this.with_mut(|session| {
             session.pumps_stop.store(false, Ordering::Release);
-            session.spin_vel.store(0, Ordering::Release);
-            let spin_vel = Arc::clone(&session.spin_vel);
+            session.spin_yaw.store(0, Ordering::Release);
+            session.spin_pitch.store(0, Ordering::Release);
+            let spin_yaw = Arc::clone(&session.spin_yaw);
+            let spin_pitch = Arc::clone(&session.spin_pitch);
             let pumps_stop = Arc::clone(&session.pumps_stop);
             let watchdog = device.clone();
             runtime().spawn(async move {
@@ -84,9 +88,10 @@ impl Session {
                     if pumps_stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let vel = spin_vel.load(Ordering::Relaxed);
-                    if vel != 0 {
-                        let _ = watchdog.spin(vel).await;
+                    let yaw = spin_yaw.load(Ordering::Relaxed);
+                    let pitch = spin_pitch.load(Ordering::Relaxed);
+                    if yaw != 0 || pitch != 0 {
+                        let _ = watchdog.spin(yaw, pitch).await;
                     }
                 }
             });
@@ -135,27 +140,46 @@ impl Session {
         speed: Option<u16>,
     ) -> Result<Pose, JsError> {
         let device = require_device(&this)?;
+        this.with(|session| {
+            session.spin_yaw.store(0, Ordering::Release);
+            session.spin_pitch.store(0, Ordering::Release);
+        });
         on_link(async move { pose_reply(device.look(yaw_deg, pitch_deg, speed).await) }).await
     }
 
-    /// Yaw PWM. Non-zero is refreshed every 800 ms until `stop` / `home` / disconnect.
-    pub async fn spin(this: Instance<Self>, yaw_vel: i16) -> Result<Pose, JsError> {
+    /// Velocity drive. Each axis `-1000..=1000`; omitted pitch is 0.
+    /// Non-zero is refreshed every 800 ms until `stop` / `home` / `look` / disconnect.
+    pub async fn spin(
+        this: Instance<Self>,
+        yaw_vel: i16,
+        pitch_vel: Option<i16>,
+    ) -> Result<Pose, JsError> {
         let device = require_device(&this)?;
-        this.with(|session| session.spin_vel.store(yaw_vel, Ordering::Release));
-        on_link(async move { pose_reply(device.spin(yaw_vel).await) }).await
+        let pitch_vel = pitch_vel.unwrap_or(0);
+        this.with(|session| {
+            session.spin_yaw.store(yaw_vel, Ordering::Release);
+            session.spin_pitch.store(pitch_vel, Ordering::Release);
+        });
+        on_link(async move { pose_reply(device.spin(yaw_vel, pitch_vel).await) }).await
     }
 
-    /// Stop yaw PWM.
+    /// Stop yaw PWM and pitch slew.
     pub async fn stop(this: Instance<Self>) -> Result<Pose, JsError> {
         let device = require_device(&this)?;
-        this.with(|session| session.spin_vel.store(0, Ordering::Release));
+        this.with(|session| {
+            session.spin_yaw.store(0, Ordering::Release);
+            session.spin_pitch.store(0, Ordering::Release);
+        });
         on_link(async move { pose_reply(device.stop().await) }).await
     }
 
     /// `look(0, 45)`.
     pub async fn home(this: Instance<Self>) -> Result<Pose, JsError> {
         let device = require_device(&this)?;
-        this.with(|session| session.spin_vel.store(0, Ordering::Release));
+        this.with(|session| {
+            session.spin_yaw.store(0, Ordering::Release);
+            session.spin_pitch.store(0, Ordering::Release);
+        });
         on_link(async move { pose_reply(device.home().await) }).await
     }
 
@@ -185,7 +209,8 @@ impl Session {
 
 impl Session {
     fn disconnect_inner(&mut self) {
-        self.spin_vel.store(0, Ordering::Release);
+        self.spin_yaw.store(0, Ordering::Release);
+        self.spin_pitch.store(0, Ordering::Release);
         self.pumps_stop.store(true, Ordering::Release);
         self.media.detach();
         self.last_health = None;
