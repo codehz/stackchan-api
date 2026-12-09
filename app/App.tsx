@@ -1,4 +1,5 @@
 import {
+  Overlay,
   Scroll,
   Storage,
   Text,
@@ -10,7 +11,15 @@ import {
   windowSize,
   type Signal,
 } from "nsh";
-import { Button, Input, Popover, Slider } from "nsh/base";
+import {
+  Button,
+  Input,
+  Popover,
+  Slider,
+  Toast,
+  ToastManager,
+  ToastStack,
+} from "nsh/base";
 import { Window } from "nsh/desktop";
 import { LiveJpeg, PcmIo, Session, Still, StillJpeg, type Health } from "stackchan-native";
 import { stillFileName } from "./still";
@@ -25,6 +34,8 @@ const PITCH_MAX = 85;
 const DRIVE_INTERVAL = 50;
 const WIDE_MIN = 860;
 const FLASH_MS = 1500;
+const TOAST_TIMEOUT = 4000;
+const TOAST_POLL = 100;
 
 type Tab = "pose" | "light" | "info";
 type Tone = "primary" | "ghost" | "quiet";
@@ -408,7 +419,8 @@ function InfoPanel(props: {
 function App() {
   const host = signal(DEFAULT_HOST);
   const health = signal<Health | null>(null);
-  const error = signal("");
+  const toasts = new ToastManager();
+  const toastTick = signal(0);
   const muted = signal(false);
   const connecting = signal(false);
   const tab = signal<Tab>("pose");
@@ -433,6 +445,8 @@ function App() {
   const saveDone = signal(false);
   let copyTimer = 0;
   let saveTimer = 0;
+  let toastTimer = 0;
+  let toastExpanded = false;
 
   const wide = () => windowSize().width >= WIDE_MIN;
   const linked = () => health() !== null;
@@ -481,12 +495,43 @@ function App() {
   cleanup(() => {
     clearTimeout(copyTimer);
     clearTimeout(saveTimer);
+    clearTimeout(toastTimer);
+    toasts.dispose();
     Still.clear();
     session.disconnect();
   });
 
+  function pumpToasts() {
+    clearTimeout(toastTimer);
+    toastTimer = 0;
+    toastTick.update((n) => n + 1);
+    if (toasts.isEmpty()) {
+      return;
+    }
+    toastTimer = setTimeout(() => {
+      toasts.advance(toastExpanded);
+      pumpToasts();
+    }, TOAST_POLL);
+  }
+
+  function visibleToasts() {
+    toastTick();
+    return toasts.visible(3);
+  }
+
+  function dismissToast(id: string) {
+    if (toasts.dismiss(id)) {
+      pumpToasts();
+    }
+  }
+
   function fail(e: unknown) {
-    error.set(hopCode(e));
+    const code = hopCode(e);
+    if (toasts.get("error") === code) {
+      return;
+    }
+    toasts.push("error", code, { timeout: TOAST_TIMEOUT });
+    pumpToasts();
   }
 
   function resetStick() {
@@ -496,7 +541,6 @@ function App() {
   }
 
   function stickSend(yaw: number, deg: number) {
-    error.set("");
     void session.drive(yaw, deg).catch(fail);
   }
 
@@ -559,7 +603,6 @@ function App() {
   }
 
   async function connect() {
-    error.set("");
     connecting.set(true);
     try {
       const next = host().trim() || DEFAULT_HOST;
@@ -574,7 +617,6 @@ function App() {
   }
 
   function disconnect() {
-    error.set("");
     resetStick();
     pttOn.set(false);
     session.disconnect();
@@ -583,7 +625,6 @@ function App() {
 
   async function lookNow() {
     resetStick();
-    error.set("");
     try {
       await session.look(yaw(), pitch());
     } catch (e) {
@@ -593,7 +634,6 @@ function App() {
 
   async function home() {
     resetStick();
-    error.set("");
     try {
       await session.home();
     } catch (e) {
@@ -603,7 +643,6 @@ function App() {
 
   async function stop() {
     resetStick();
-    error.set("");
     try {
       await session.stop();
     } catch (e) {
@@ -612,7 +651,6 @@ function App() {
   }
 
   async function sendRgb(r: number, g: number, b: number) {
-    error.set("");
     try {
       await session.rgb(r, g, b);
     } catch (e) {
@@ -632,7 +670,6 @@ function App() {
   }
 
   async function snapshot() {
-    error.set("");
     capturing.set(true);
     try {
       await session.still();
@@ -648,7 +685,6 @@ function App() {
     if (!stillOpen()) {
       return;
     }
-    error.set("");
     copying.set(true);
     copyDone.set(false);
     try {
@@ -667,7 +703,6 @@ function App() {
     if (!stillOpen()) {
       return;
     }
-    error.set("");
     saving.set(true);
     saveDone.set(false);
     try {
@@ -686,7 +721,6 @@ function App() {
 
   async function ptt(on: boolean) {
     pttOn.set(on);
-    error.set("");
     try {
       await session.ptt(on);
     } catch (e) {
@@ -964,6 +998,68 @@ function App() {
     <View class="flex-1 min-h-0 bg-background pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
       <PcmIo muted={muted()} />
 
+      <Overlay
+        style={{
+          position: "absolute",
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+          pointerEvents: "box-none",
+        }}
+      >
+        <View
+          class="items-center px-4"
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            paddingTop: "calc(env(safe-area-inset-top) + 12px)",
+            pointerEvents: "box-none",
+          }}
+        >
+          <ToastStack
+            class="w-full max-w-md"
+            placement="topCenter"
+            onExpandedChange={(event) => {
+              toastExpanded = event.expanded;
+            }}
+            onCancel={() => {
+              toasts.dismissAll();
+              pumpToasts();
+            }}
+          >
+            <Each of={visibleToasts()} key={(entry) => entry.id}>
+              {(entry) => (
+                <Toast
+                  class="w-full transition duration-150"
+                  transitionStatus={entry().status}
+                  endingClass="opacity-0"
+                  swipeDirection="up"
+                  accessibilityLabel={`Error: ${String(entry().value)}`}
+                  onDismissRequest={() => dismissToast(entry().id)}
+                >
+                  <View class="flex-row items-center gap-2 rounded-xl border border-border bg-card px-4 py-2.5 shadow-lg">
+                    <View class="size-2 rounded-full bg-destructive" />
+                    <Text class="flex-1 text-xs font-medium text-destructive">
+                      {String(entry().value)}
+                    </Text>
+                    <Button
+                      class="rounded-full px-2 py-1"
+                      activeStyle={{ opacity: 0.6 }}
+                      onPress={() => dismissToast(entry().id)}
+                    >
+                      <Text class="text-xs text-muted-foreground">Dismiss</Text>
+                    </Button>
+                  </View>
+                </Toast>
+              )}
+            </Each>
+          </ToastStack>
+        </View>
+      </Overlay>
+
       <View class="flex-row items-center gap-3 border-b border-border px-4 py-3">
         <View class="size-9 items-center justify-center rounded-xl bg-primary">
           <Text class="text-base font-bold text-primary-foreground">S</Text>
@@ -979,19 +1075,6 @@ function App() {
         </View>
         {settings}
       </View>
-
-      {error() ? (
-        <View class="flex-row items-center gap-2 border-b border-border bg-destructive/10 px-4 py-2">
-          <Text class="flex-1 text-xs font-medium text-destructive">{error()}</Text>
-          <Button
-            class="rounded-full px-2 py-1"
-            activeStyle={{ opacity: 0.6 }}
-            onPress={() => error.set("")}
-          >
-            <Text class="text-xs text-muted-foreground">Dismiss</Text>
-          </Button>
-        </View>
-      ) : null}
 
       <View
         class="flex-1 min-h-0"

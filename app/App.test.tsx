@@ -92,6 +92,24 @@ test("look control without connect shows device", async () => {
   expect(app.texts()).toContain("device");
 });
 
+test("error toast floats without shifting layout", async () => {
+  const app = await open("./App.tsx", { width: 390, height: 844 });
+  const previewBefore = app.layout("id:preview");
+  const controlsBefore = app.layout("id:controls");
+  await app.press("Look");
+  expect(app.texts()).toContain("device");
+  const previewAfter = app.layout("id:preview");
+  const controlsAfter = app.layout("id:controls");
+  expect(previewBefore).not.toBeNull();
+  expect(controlsBefore).not.toBeNull();
+  expect(previewAfter).not.toBeNull();
+  expect(controlsAfter).not.toBeNull();
+  expect(Math.abs(previewAfter!.y - previewBefore!.y)).toBeLessThan(0.5);
+  expect(Math.abs(previewAfter!.height - previewBefore!.height)).toBeLessThan(0.5);
+  expect(Math.abs(controlsAfter!.y - controlsBefore!.y)).toBeLessThan(0.5);
+  expect(Math.abs(controlsAfter!.height - controlsBefore!.height)).toBeLessThan(0.5);
+});
+
 test("joystick drag without connect shows device", async () => {
   const app = await open("./App.tsx", { width: 390, height: 844 });
   const stick = app.layout("id:stick");
@@ -104,8 +122,8 @@ test("joystick drag without connect shows device", async () => {
   expect(knob).not.toBeNull();
   expect(stickAfter).not.toBeNull();
   expect(moved).not.toBeNull();
-  // Dragging up moves the knob above the stick's middle; the error bar may
-  // shift the whole panel, so compare offsets inside the stick.
+  // Dragging up moves the knob above the stick's middle while the toast
+  // floats over the layout, so compare offsets inside the stick.
   expect(moved!.y - stickAfter!.y).toBeLessThan(knob!.y - stick!.y);
 });
 
