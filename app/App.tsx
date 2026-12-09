@@ -998,7 +998,6 @@ function App() {
         style={{
           flexDirection: wide() ? "row" : "column",
           gap: wide() ? 0 : 12,
-          padding: wide() ? 0 : 12,
         }}
       >
         <View
@@ -1006,7 +1005,8 @@ function App() {
           style={{
             flexGrow: wide() ? 1 : 0,
             flexShrink: wide() ? 1 : 0,
-            padding: wide() ? 12 : 0,
+            padding: 12,
+            paddingBottom: wide() ? 12 : 0,
           }}
         >
           {preview}
