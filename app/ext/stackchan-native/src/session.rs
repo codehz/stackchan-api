@@ -224,7 +224,11 @@ impl Session {
         let device = self.device.as_ref()?;
         let view = device.health()?;
         let (udp_rx, udp_drops) = device.udp_stats();
-        Some(map_health(view, udp_rx, udp_drops))
+        let mut health = map_health(view, udp_rx, udp_drops);
+        if let Some(pose) = device.pose() {
+            health.pose = Some(map_pose(pose));
+        }
+        Some(health)
     }
 
     fn emit_health(&mut self) {

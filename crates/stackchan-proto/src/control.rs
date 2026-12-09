@@ -7,8 +7,8 @@
 //! to a tag, field encoding or meaning bumps [`CONTROL_VERSION`] — there is no
 //! negotiation and no second parser.
 //!
-//! A current-version body starts with a tag byte, then (except for the health event) a
-//! `u32` little-endian id, then exactly the fields of that tag. Integers are
+//! A current-version body starts with a tag byte, then (except for unsolicited
+//! events) a `u32` little-endian id, then exactly the fields of that tag. Integers are
 //! little-endian, `f32` is IEEE-754 little-endian and must be finite, `bool` is
 //! 0/1, reserved bits are zero, and a packet must be consumed whole. The UDP
 //! datagram length is the only length prefix.
@@ -36,6 +36,7 @@ const TAG_POSE: u8 = 0x81;
 const TAG_HEALTH_REPLY: u8 = 0x82;
 const TAG_ERROR: u8 = 0x83;
 const TAG_HEALTH_EVENT: u8 = 0x90;
+const TAG_POSE_EVENT: u8 = 0x91;
 const TAG_VERSION_MISMATCH: u8 = 0xFE;
 
 const PRESENT_SSID: u8 = 1 << 0;
@@ -224,6 +225,8 @@ pub enum ControlMessage {
     },
     /// Periodic 1 Hz health push; it carries no id.
     HealthEvent(Health),
+    /// Pose push when the measured angle or `spinning` flag changes; no id.
+    PoseEvent(Pose),
     /// A Hello (or the answer to one) from a peer speaking another version.
     VersionMismatch {
         id: u32,
@@ -345,13 +348,7 @@ fn decode_body(body: &[u8]) -> Option<ControlMessage> {
         }),
         TAG_STILL => request_without_args(rest, Command::Still),
         TAG_ACK => reply_without_args(rest, Reply::Ack),
-        TAG_POSE => reply_with(rest, |r| {
-            Ok(Reply::Pose(Pose {
-                yaw_deg: r.f32()?,
-                pitch_deg: r.f32()?,
-                spinning: r.bool()?,
-            }))
-        }),
+        TAG_POSE => reply_with(rest, |r| Ok(Reply::Pose(decode_pose(r)?))),
         TAG_HEALTH_REPLY => reply_with(rest, |r| Ok(Reply::Health(decode_health(r)?))),
         TAG_ERROR => reply_with(rest, |r| {
             let code = ErrorCode::from_u8(r.u8()?).ok_or(ReadError::Bad)?;
@@ -361,6 +358,11 @@ fn decode_body(body: &[u8]) -> Option<ControlMessage> {
             let mut reader = Reader::new(rest);
             let health = decode_health(&mut reader).ok()?;
             reader.done().then_some(ControlMessage::HealthEvent(health))
+        }
+        TAG_POSE_EVENT => {
+            let mut reader = Reader::new(rest);
+            let pose = decode_pose(&mut reader).ok()?;
+            reader.done().then_some(ControlMessage::PoseEvent(pose))
         }
         _ => None,
     }
@@ -447,11 +449,7 @@ fn decode_health(reader: &mut Reader<'_>) -> Result<Health, ReadError> {
         None
     };
     let pose = if present & PRESENT_POSE != 0 {
-        Some(Pose {
-            yaw_deg: reader.f32()?,
-            pitch_deg: reader.f32()?,
-            spinning: reader.bool()?,
-        })
+        Some(decode_pose(reader)?)
     } else {
         None
     };
@@ -487,6 +485,10 @@ fn encode(message: &ControlMessage, out: &mut Writer<'_>) -> Option<()> {
         ControlMessage::HealthEvent(health) => {
             out.u8(TAG_HEALTH_EVENT)?;
             encode_health(health, out)
+        }
+        ControlMessage::PoseEvent(pose) => {
+            out.u8(TAG_POSE_EVENT)?;
+            encode_pose(*pose, out)
         }
         ControlMessage::VersionMismatch { id, supported } => {
             // Byte 5 is always this side's version, so an advert for any other
@@ -547,14 +549,24 @@ fn encode_command_fields(command: Command, out: &mut Writer<'_>) -> Option<()> {
 fn encode_reply_fields(reply: Reply, out: &mut Writer<'_>) -> Option<()> {
     match reply {
         Reply::Ack => Some(()),
-        Reply::Pose(pose) => {
-            out.f32(pose.yaw_deg)?;
-            out.f32(pose.pitch_deg)?;
-            out.u8(u8::from(pose.spinning))
-        }
+        Reply::Pose(pose) => encode_pose(pose, out),
         Reply::Health(health) => encode_health(&health, out),
         Reply::Error(code) => out.u8(code as u8),
     }
+}
+
+fn decode_pose(reader: &mut Reader<'_>) -> Result<Pose, ReadError> {
+    Ok(Pose {
+        yaw_deg: reader.f32()?,
+        pitch_deg: reader.f32()?,
+        spinning: reader.bool()?,
+    })
+}
+
+fn encode_pose(pose: Pose, out: &mut Writer<'_>) -> Option<()> {
+    out.f32(pose.yaw_deg)?;
+    out.f32(pose.pitch_deg)?;
+    out.u8(u8::from(pose.spinning))
 }
 
 fn encode_health(health: &Health, out: &mut Writer<'_>) -> Option<()> {

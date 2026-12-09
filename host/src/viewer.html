@@ -347,10 +347,18 @@ pttButton.addEventListener('pointerdown', (event) => { event.preventDefault(); p
 pttButton.addEventListener('pointerup', stopPtt);
 pttButton.addEventListener('pointercancel', stopPtt);
 
+let lastPose = null;
+
 function showDisconnected(detail) {
+  lastPose = null;
   updateRefs(NaN);
   $('health').classList.add('down');
   $('health').textContent = 'link     down\n' + (detail || 'device unreachable');
+}
+
+
+function poseText(pose) {
+  return (pose.yaw_deg ?? '-') + ' / ' + (pose.pitch_deg ?? '-') + (pose.spinning ? ' SPIN' : '');
 }
 
 function showHealth(health) {
@@ -359,7 +367,7 @@ function showHealth(health) {
     return;
   }
   const wifi = health.wifi || {};
-  const pose = health.pose || {};
+  const pose = lastPose || health.pose || {};
   const audio = health.audio || {};
   const relay = health.relay || {};
   updateRefs(pose.yaw_deg);
@@ -369,7 +377,7 @@ function showHealth(health) {
     'ip       ' + (wifi.ip || 'none') + '\n' +
     'ssid     ' + (wifi.ssid || '-') + '  ' + (wifi.rssi ?? '-') + ' dBm\n' +
     'battery  ' + (health.battery_mv ?? '-') + ' mV\n' +
-    'yaw/pitch ' + (pose.yaw_deg ?? '-') + ' / ' + (pose.pitch_deg ?? '-') + (pose.spinning ? ' SPIN' : '') + '\n' +
+    'yaw/pitch ' + poseText(pose) + '\n' +
     'camera   ' + health.camera + '\n' +
     'audio    uplink=' + audio.uplink + ' ptt=' + audio.ptt + '\n' +
     'relay    ' + (relay.device || '-') + ' peers=' + (relay.webrtc_peers ?? '-');
@@ -389,8 +397,29 @@ async function pollHealth() {
   }
 }
 
+async function pollPose() {
+  try {
+    const response = await fetch('/v1/pose', { cache: 'no-store' });
+    if (!response.ok) {
+      lastPose = null;
+      updateRefs(NaN);
+      return;
+    }
+    lastPose = await response.json();
+    updateRefs(lastPose.yaw_deg);
+    const pre = $('health');
+    if (!pre.classList.contains('down')) {
+      pre.textContent = pre.textContent.replace(/yaw\/pitch .*/, 'yaw/pitch ' + poseText(lastPose));
+    }
+  } catch (error) {
+    lastPose = null;
+  }
+}
+
 pollHealth();
 setInterval(pollHealth, 1000);
+pollPose();
+setInterval(pollPose, 100);
 
 startRtc();
 document.addEventListener('pointerdown', playRemote);

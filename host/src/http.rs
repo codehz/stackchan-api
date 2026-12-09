@@ -17,7 +17,7 @@ use stackchan_link::Device;
 use stackchan_proto::control::Reply;
 use stackchan_proto::PCM_BYTES;
 
-use crate::health_json::{device_error, health_json, pose_body};
+use crate::health_json::{device_error, health_json, pose_body, pose_value};
 use crate::rtc::MediaHub;
 
 const VIEWER: &str = include_str!("viewer.html");
@@ -182,6 +182,7 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/v1/health", get(health))
+        .route("/v1/pose", get(pose))
         .route("/v1/camera/snapshot", get(snapshot))
         .route("/v1/motion/look", post(look))
         .route("/v1/motion/drive", post(drive))
@@ -251,6 +252,13 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         "webrtc_peers": app.media.peer_count(),
     });
     no_store(Json(body).into_response())
+}
+
+async fn pose(State(app): State<Arc<App>>) -> Response {
+    let Some(pose) = app.device.pose() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "device");
+    };
+    no_store(Json(pose_value(pose)).into_response())
 }
 
 async fn snapshot(State(app): State<Arc<App>>) -> Response {
