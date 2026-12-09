@@ -1,0 +1,154 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NSH_VERSION: v0.8.1
+  NDK_VERSION: 27.2.12479018
+
+jobs:
+  firmware:
+    name: firmware (ESP32-S3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Xtensa toolchain
+        uses: esp-rs/xtensa-toolchain@v1.7
+        with:
+          default: true
+          buildtargets: esp32s3
+          ldproxy: false
+
+      - name: Install espflash
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/esp-rs/espflash/releases/download/v4.7.0/espflash-x86_64-unknown-linux-gnu.zip" -o /tmp/espflash.zip
+          unzip -o -q /tmp/espflash.zip -d "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build firmware
+        working-directory: firmware/stackchan
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          source "$HOME/export-esp.sh"
+          # .cargo/config.toml includes this machine-local file.
+          printf '[env]\n' > .cargo/esp-config.toml
+          cargo build --release
+          mkdir -p dist
+          cp target/xtensa-esp32s3-none-elf/release/stackchan dist/stackchan.elf
+          espflash save-image --chip esp32s3 --flash-size 16mb --merge --skip-padding \
+            target/xtensa-esp32s3-none-elf/release/stackchan dist/stackchan.bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stackchan-firmware
+          path: firmware/stackchan/dist/
+          if-no-files-found: error
+
+  host:
+    name: host (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build host
+        run: cargo build --release --manifest-path host/Cargo.toml
+
+      - name: Package host
+        run: |
+          mkdir -p dist
+          cp host/target/release/stackchan-host dist/
+          tar -czf "dist/stackchan-host-x86_64-unknown-linux-gnu.tar.gz" -C dist stackchan-host
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stackchan-host-linux-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  nsh-linux:
+    name: nsh app (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Package app
+        working-directory: app
+        run: nsh package --target linux
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stackchan-nsh-linux-x86_64
+          path: app/.nsh/out/*.tar.gz
+          if-no-files-found: error
+
+  nsh-android:
+    name: nsh app (Android)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.1" "ndk;$NDK_VERSION"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Package app
+        working-directory: app
+        run: |
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export ANDROID_NDK_HOME="$NDK"
+          export "CC_armv7-linux-androideabi=$BIN/armv7a-linux-androideabi26-clang"
+          export "CXX_armv7-linux-androideabi=$BIN/armv7a-linux-androideabi26-clang++"
+          export "CC_aarch64-linux-android=$BIN/aarch64-linux-android26-clang"
+          export "CXX_aarch64-linux-android=$BIN/aarch64-linux-android26-clang++"
+          nsh package --target android
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stackchan-nsh-android
+          path: app/.nsh/out/*.apk
+          if-no-files-found: error
