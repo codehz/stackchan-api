@@ -61,7 +61,8 @@ test("shows controls on a narrow screen", async () => {
   expect(texts).toContain("Light");
   expect(texts).toContain("Info");
   expect(texts).toContain("Look");
-  expect(has(texts, "Yaw +")).toBe(true);
+  expect(has(texts, "Drag left/right")).toBe(true);
+  expect(app.layout("id:stick")).not.toBeNull();
   expect(texts).toContain("Snapshot");
   expect(texts).toContain("Hold to talk");
 });
@@ -82,13 +83,30 @@ test("tabs switch panels", async () => {
   await app.press("Light");
   expect(has(app.texts(), "Face light")).toBe(true);
   await app.press("Pose");
-  expect(has(app.texts(), "Yaw −")).toBe(true);
+  expect(has(app.texts(), "Drag left/right")).toBe(true);
 });
 
 test("look control without connect shows device", async () => {
   const app = await open("./App.tsx");
   await app.press("Look");
   expect(app.texts()).toContain("device");
+});
+
+test("joystick drag without connect shows device", async () => {
+  const app = await open("./App.tsx", { width: 390, height: 844 });
+  const stick = app.layout("id:stick");
+  const knob = app.layout("id:stick-knob");
+  await app.drag("id:stick", { x: 60, y: -40 });
+  expect(app.texts()).toContain("device");
+  const moved = app.layout("id:stick-knob");
+  const stickAfter = app.layout("id:stick");
+  expect(stick).not.toBeNull();
+  expect(knob).not.toBeNull();
+  expect(stickAfter).not.toBeNull();
+  expect(moved).not.toBeNull();
+  // Dragging up moves the knob above the stick's middle; the error bar may
+  // shift the whole panel, so compare offsets inside the stick.
+  expect(moved!.y - stickAfter!.y).toBeLessThan(knob!.y - stick!.y);
 });
 
 test("narrow layout keeps controls below the preview", async () => {

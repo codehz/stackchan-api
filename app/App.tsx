@@ -18,7 +18,12 @@ import { stillFileName } from "./still";
 const session = new Session();
 const HOST_KEY = "stackchan.host";
 const DEFAULT_HOST = "stackchan.local";
-const DRIVE_VEL = 400;
+const STICK_DEAD = 0.08;
+const YAW_MAX = 1000;
+const PITCH_MIN = 5;
+const PITCH_MAX = 85;
+const DRIVE_INTERVAL = 50;
+const STICK_REFS = [0, 90, 180, 270];
 const WIDE_MIN = 860;
 const FLASH_MS = 1500;
 
@@ -52,6 +57,16 @@ function hopCode(error: unknown): string {
 
 function numeric(value: number | [number, number]): number {
   return typeof value === "number" ? value : value[0];
+}
+
+/** Knob height for a pitch: −1 at the top (85°), 1 at the bottom (5°). */
+function pitchToNy(pitch: number): number {
+  return ((pitch - PITCH_MAX) / (PITCH_MIN - PITCH_MAX)) * 2 - 1;
+}
+
+function wrap180(deg: number): number {
+  const d = ((deg % 360) + 360) % 360;
+  return d > 180 ? d - 360 : d;
 }
 
 function hex(r: number, g: number, b: number): string {
@@ -92,29 +107,6 @@ function ActionButton(props: {
       onPress={props.onPress}
     >
       <Text class="text-sm font-medium">{props.label}</Text>
-    </Button>
-  );
-}
-
-function HoldButton(props: {
-  label: string;
-  onDown: () => void;
-  onUp: () => void;
-  pressed: boolean;
-  class?: string;
-}) {
-  return (
-    <Button
-      class={`flex-row items-center justify-center rounded-xl border px-4 py-3 ${
-        props.pressed
-          ? "bg-primary text-primary-foreground border-transparent"
-          : "bg-card text-foreground border-border"
-      } ${props.class ?? ""}`}
-      activeStyle={{ opacity: 0.75 }}
-      onPressDown={props.onDown}
-      onPressUp={props.onUp}
-    >
-      <Text class="text-sm font-semibold">{props.label}</Text>
     </Button>
   );
 }
@@ -163,6 +155,92 @@ function FieldSlider(props: {
   );
 }
 
+function Joystick(props: {
+  nx: Signal<number>;
+  ny: Signal<number>;
+  pitch: Signal<number>;
+  held: Signal<boolean>;
+  heading: () => number;
+  onSize: (width: number, height: number) => void;
+  onDown: (x: number, y: number) => void;
+  onMove: (x: number, y: number) => void;
+  onUp: () => void;
+}) {
+  // Down the stick sets an absolute pitch target; up maps to 85°, down to 5°.
+  const knobNy = () => (props.held() ? props.ny() : pitchToNy(props.pitch()));
+  return (
+    <View class="gap-2">
+      <View
+        testID="stick"
+        class="relative h-40 w-full overflow-hidden rounded-xl border border-border bg-muted"
+        style={{ cursor: "crosshair" }}
+        onLayout={(e) => props.onSize(e.bounds.size.width, e.bounds.size.height)}
+        onStartShouldSetResponder={() => true}
+        onMoveShouldSetResponder={() => true}
+        onResponderGrant={(e) => props.onDown(e.locationX, e.locationY)}
+        onResponderMove={(e) => props.onMove(e.locationX, e.locationY)}
+        onResponderRelease={() => props.onUp()}
+        onResponderTerminate={() => props.onUp()}
+        onResponderTerminationRequest={() => false}
+      >
+        {[25, 50, 75].map((at) => (
+          <View
+            class="absolute left-0 right-0 h-px bg-border"
+            style={{ top: `${at}%`, pointerEvents: "none" }}
+          />
+        ))}
+        <View
+          class="absolute top-0 bottom-0 w-px bg-border"
+          style={{ left: "50%", pointerEvents: "none" }}
+        />
+        {STICK_REFS.map((deg) => {
+          const delta = wrap180(props.heading() - deg);
+          if (!Number.isFinite(delta) || Math.abs(delta) >= 90) {
+            return null;
+          }
+          return (
+            <View
+              class="absolute top-0 bottom-0 w-0.5 bg-red-400/80"
+              style={{
+                left: `${50 - delta / 1.8}%`,
+                marginLeft: -1,
+                pointerEvents: "none",
+              }}
+            >
+              <Text
+                class="rounded-sm bg-muted px-1 text-[10px] text-red-400"
+                style={{
+                  position: "absolute",
+                  bottom: 2,
+                  left: -18,
+                  width: 36,
+                  textAlign: "center",
+                }}
+              >
+                {deg}°
+              </Text>
+            </View>
+          );
+        })}
+        <View
+          testID="stick-knob"
+          class="absolute size-9 rounded-full border border-border bg-foreground/20"
+          style={{
+            left: `${(props.nx() + 1) * 50}%`,
+            top: `${(knobNy() + 1) * 50}%`,
+            translate: "-50% -50%",
+            pointerEvents: "none",
+          }}
+        />
+      </View>
+      <Text class="text-[11px] text-muted-foreground">
+        Drag left/right to turn, up/down to set pitch ({PITCH_MIN}°–{PITCH_MAX}°). Release
+        stops yaw; pitch holds.
+      </Text>
+    </View>
+  );
+}
+
 function Stat(props: { label: string; value: string }) {
   return (
     <View class="flex-row items-center justify-between gap-4 border-b border-border py-2.5">
@@ -194,13 +272,17 @@ function SectionLabel(props: { children: string }) {
 function PosePanel(props: {
   yaw: Signal<number>;
   pitch: Signal<number>;
-  driveYaw: Signal<number>;
+  knobX: Signal<number>;
+  knobY: Signal<number>;
+  stickHeld: Signal<boolean>;
+  heading: () => number;
   onLook: () => void;
   onHome: () => void;
   onStop: () => void;
-  onYawDown: (dir: number) => void;
-  onYawUp: () => void;
-  onPitchStep: (delta: number) => void;
+  onStickSize: (width: number, height: number) => void;
+  onStickDown: (x: number, y: number) => void;
+  onStickMove: (x: number, y: number) => void;
+  onStickUp: () => void;
 }) {
   return (
     <View class="gap-5">
@@ -217,8 +299,8 @@ function PosePanel(props: {
         <FieldSlider
           label="Pitch"
           value={props.pitch()}
-          min={5}
-          max={85}
+          min={PITCH_MIN}
+          max={PITCH_MAX}
           unit="°"
           accent="bg-sky-500"
           onChange={(value) => props.pitch.set(value)}
@@ -231,29 +313,17 @@ function PosePanel(props: {
       </View>
       <View class="gap-2">
         <SectionLabel>Drive</SectionLabel>
-        <View class="items-center gap-2">
-          <ActionButton label="▲  Pitch +" class="w-40" onPress={() => props.onPitchStep(5)} />
-          <View class="flex-row gap-2">
-            <HoldButton
-              label="◀  Yaw +"
-              pressed={props.driveYaw() > 0}
-              class="w-36"
-              onDown={() => props.onYawDown(1)}
-              onUp={props.onYawUp}
-            />
-            <HoldButton
-              label="Yaw −  ▶"
-              pressed={props.driveYaw() < 0}
-              class="w-36"
-              onDown={() => props.onYawDown(-1)}
-              onUp={props.onYawUp}
-            />
-          </View>
-          <ActionButton label="▼  Pitch −" class="w-40" onPress={() => props.onPitchStep(-5)} />
-        </View>
-        <Text class="text-[11px] text-muted-foreground">
-          Hold ◀ ▶ to turn; release stops yaw. ▲ ▼ step the absolute pitch target.
-        </Text>
+        <Joystick
+          nx={props.knobX}
+          ny={props.knobY}
+          pitch={props.pitch}
+          held={props.stickHeld}
+          heading={props.heading}
+          onSize={props.onStickSize}
+          onDown={props.onStickDown}
+          onMove={props.onStickMove}
+          onUp={props.onStickUp}
+        />
       </View>
     </View>
   );
@@ -381,7 +451,12 @@ function App() {
   const green = signal(255);
   const blue = signal(0);
   const pttOn = signal(false);
-  const driveYaw = signal(0);
+  const knobX = signal(0);
+  const knobY = signal(0);
+  const stickHeld = signal(false);
+  const stickW = signal(0);
+  const stickH = signal(0);
+  const stickLast = { at: 0 };
   const stillOpen = signal(false);
   const capturing = signal(false);
   const copying = signal(false);
@@ -398,6 +473,7 @@ function App() {
   const dot = () =>
     linked() ? "bg-emerald-500" : connecting() ? "bg-amber-500" : "bg-muted-foreground";
   const ip = () => health()?.wifi.ip ?? target();
+  const heading = () => health()?.pose?.yaw_deg ?? Number.NaN;
   const subtitle = () =>
     linked()
       ? `${ip() || "hop"} · ${signalPercent(health()?.wifi.rssi)}`
@@ -426,6 +502,62 @@ function App() {
 
   function fail(e: unknown) {
     error.set(hopCode(e));
+  }
+
+  function resetStick() {
+    stickHeld.set(false);
+    knobX.set(0);
+    knobY.set(pitchToNy(pitch()));
+  }
+
+  function stickSend(yaw: number, deg: number) {
+    error.set("");
+    void session.drive(yaw, deg).catch(fail);
+  }
+
+  function stickApply(x: number, y: number, force: boolean) {
+    const width = stickW();
+    const height = stickH();
+    if (width <= 0 || height <= 0) {
+      return;
+    }
+    const nx = Math.max(-1, Math.min(1, (x / width) * 2 - 1));
+    const ny = Math.max(-1, Math.min(1, (y / height) * 2 - 1));
+    knobX.set(nx);
+    knobY.set(ny);
+    // Horizontal is a velocity with a dead zone; vertical is the absolute pitch.
+    const next = Math.round(PITCH_MAX + ((ny + 1) / 2) * (PITCH_MIN - PITCH_MAX));
+    pitch.set(next);
+    const yawVel = Math.abs(nx) < STICK_DEAD ? 0 : Math.round(-nx * YAW_MAX);
+    const now = Date.now();
+    if (!force && now - stickLast.at < DRIVE_INTERVAL) {
+      return;
+    }
+    stickLast.at = now;
+    stickSend(yawVel, next);
+  }
+
+  function stickDown(x: number, y: number) {
+    stickHeld.set(true);
+    stickApply(x, y, true);
+  }
+
+  function stickMove(x: number, y: number) {
+    if (!stickHeld()) {
+      return;
+    }
+    stickApply(x, y, false);
+  }
+
+  function stickUp() {
+    if (!stickHeld()) {
+      return;
+    }
+    // Release stops yaw at once and keeps the pitch target, bypassing the throttle.
+    stickHeld.set(false);
+    knobX.set(0);
+    knobY.set(pitchToNy(pitch()));
+    stickSend(0, pitch());
   }
 
   function clearStill() {
@@ -458,14 +590,14 @@ function App() {
 
   function disconnect() {
     error.set("");
-    driveYaw.set(0);
+    resetStick();
     pttOn.set(false);
     session.disconnect();
     health.set(null);
   }
 
   async function lookNow() {
-    driveYaw.set(0);
+    resetStick();
     error.set("");
     try {
       await session.look(yaw(), pitch());
@@ -475,7 +607,7 @@ function App() {
   }
 
   async function home() {
-    driveYaw.set(0);
+    resetStick();
     error.set("");
     try {
       await session.home();
@@ -485,42 +617,10 @@ function App() {
   }
 
   async function stop() {
-    driveYaw.set(0);
+    resetStick();
     error.set("");
     try {
       await session.stop();
-    } catch (e) {
-      fail(e);
-    }
-  }
-
-  async function turn(dir: number) {
-    driveYaw.set(dir);
-    error.set("");
-    try {
-      await session.drive(dir * DRIVE_VEL, pitch());
-    } catch (e) {
-      driveYaw.set(0);
-      fail(e);
-    }
-  }
-
-  async function releaseYaw() {
-    driveYaw.set(0);
-    error.set("");
-    try {
-      await session.drive(0, pitch());
-    } catch (e) {
-      fail(e);
-    }
-  }
-
-  async function stepPitch(delta: number) {
-    const next = Math.max(5, Math.min(85, pitch() + delta));
-    pitch.set(next);
-    error.set("");
-    try {
-      await session.drive(driveYaw() * DRIVE_VEL, next);
     } catch (e) {
       fail(e);
     }
@@ -608,13 +708,6 @@ function App() {
       pttOn.set(false);
       fail(e);
     }
-  }
-
-  function onYawDown(dir: number) {
-    void turn(dir);
-  }
-  function onYawUp() {
-    void releaseYaw();
   }
 
   const settings = (
@@ -847,13 +940,20 @@ function App() {
           <PosePanel
             yaw={yaw}
             pitch={pitch}
-            driveYaw={driveYaw}
+            knobX={knobX}
+            knobY={knobY}
+            stickHeld={stickHeld}
+            heading={heading}
             onLook={() => void lookNow()}
             onHome={() => void home()}
             onStop={() => void stop()}
-            onYawDown={onYawDown}
-            onYawUp={onYawUp}
-            onPitchStep={(delta) => void stepPitch(delta)}
+            onStickSize={(width, height) => {
+              stickW.set(width);
+              stickH.set(height);
+            }}
+            onStickDown={stickDown}
+            onStickMove={stickMove}
+            onStickUp={stickUp}
           />
         ) : tab() === "light" ? (
           <LightPanel
