@@ -10,7 +10,6 @@ export function PosePanel(props: {
   pitch: Signal<number>;
   knobX: Signal<number>;
   knobY: Signal<number>;
-  stickHeld: Signal<boolean>;
   onLook: () => void;
   onHome: () => void;
   onStop: () => void;
@@ -21,6 +20,17 @@ export function PosePanel(props: {
 }) {
   return (
     <View class="gap-5">
+      <View class="gap-2">
+        <SectionLabel>Drive</SectionLabel>
+        <Joystick
+          nx={props.knobX}
+          ny={props.knobY}
+          onSize={props.onStickSize}
+          onDown={props.onStickDown}
+          onMove={props.onStickMove}
+          onUp={props.onStickUp}
+        />
+      </View>
       <View class="gap-4">
         <FieldSlider
           label="Yaw"
@@ -45,19 +55,6 @@ export function PosePanel(props: {
         <ActionButton label="Look" tone="primary" class="flex-1" onPress={props.onLook} />
         <ActionButton label="Home" class="flex-1" onPress={props.onHome} />
         <ActionButton label="Stop" tone="quiet" onPress={props.onStop} />
-      </View>
-      <View class="gap-2">
-        <SectionLabel>Drive</SectionLabel>
-        <Joystick
-          nx={props.knobX}
-          ny={props.knobY}
-          pitch={props.pitch}
-          held={props.stickHeld}
-          onSize={props.onStickSize}
-          onDown={props.onStickDown}
-          onMove={props.onStickMove}
-          onUp={props.onStickUp}
-        />
       </View>
     </View>
   );

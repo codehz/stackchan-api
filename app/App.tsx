@@ -88,7 +88,7 @@ function App() {
   session.onHealth((h) => {
     health.set(h);
     if (!h) {
-      // Next connection gets its own one-time pitch sync.
+      // Next connection gets its own one-time joystick sync.
       pitchSynced = false;
       return;
     }
@@ -99,9 +99,8 @@ function App() {
     if (stickHeld()) {
       return;
     }
+    // The stick mirrors the device pitch once; the form keeps its own value.
     const current = Math.max(PITCH_MIN, Math.min(PITCH_MAX, Math.round(h.pose.pitch_deg)));
-    pitch.set(current);
-    knobX.set(0);
     knobY.set(pitchToNy(current));
   });
 
@@ -158,7 +157,7 @@ function App() {
   function resetStick() {
     stickHeld.set(false);
     knobX.set(0);
-    knobY.set(pitchToNy(pitch()));
+    knobY.set(0);
   }
 
   function stickSend(yaw: number, deg: number) {
@@ -177,7 +176,6 @@ function App() {
     knobY.set(ny);
     // Horizontal is a velocity with a dead zone; vertical is the absolute pitch.
     const next = Math.round(PITCH_MAX + ((ny + 1) / 2) * (PITCH_MIN - PITCH_MAX));
-    pitch.set(next);
     const yawVel = Math.abs(nx) < STICK_DEAD ? 0 : Math.round(-nx * YAW_MAX);
     const now = Date.now();
     if (!force && now - stickLast.at < DRIVE_INTERVAL) {
@@ -204,10 +202,10 @@ function App() {
       return;
     }
     // Release stops yaw at once and keeps the pitch target, bypassing the throttle.
+    const ny = knobY();
     stickHeld.set(false);
     knobX.set(0);
-    knobY.set(pitchToNy(pitch()));
-    stickSend(0, pitch());
+    stickSend(0, Math.round(PITCH_MAX + ((ny + 1) / 2) * (PITCH_MIN - PITCH_MAX)));
   }
 
   function clearStill() {
@@ -397,7 +395,6 @@ function App() {
             pitch={pitch}
             knobX={knobX}
             knobY={knobY}
-            stickHeld={stickHeld}
             onLook={() => void lookNow()}
             onHome={() => void home()}
             onStop={() => void stop()}

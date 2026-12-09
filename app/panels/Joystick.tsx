@@ -1,19 +1,14 @@
 import { Text, View, type Signal } from "nsh";
 import { PITCH_MAX, PITCH_MIN } from "../constants";
-import { pitchToNy } from "../format";
 
 export function Joystick(props: {
   nx: Signal<number>;
   ny: Signal<number>;
-  pitch: Signal<number>;
-  held: Signal<boolean>;
   onSize: (width: number, height: number) => void;
   onDown: (x: number, y: number) => void;
   onMove: (x: number, y: number) => void;
   onUp: () => void;
 }) {
-  // Down the stick sets an absolute pitch target; up maps to 85°, down to 5°.
-  const knobNy = () => (props.held() ? props.ny() : pitchToNy(props.pitch()));
   return (
     <View class="gap-2">
       <View
@@ -49,7 +44,7 @@ export function Joystick(props: {
           class="absolute size-9 rounded-full border border-border bg-foreground/20"
           style={{
             left: `${(props.nx() + 1) * 50}%`,
-            top: `${(knobNy() + 1) * 50}%`,
+            top: `${(props.ny() + 1) * 50}%`,
             translate: "-50% -50%",
             pointerEvents: "none",
           }}

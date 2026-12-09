@@ -10,13 +10,13 @@ export function hopCode(error: unknown): string {
   return "device";
 }
 
-export function numeric(value: number | [number, number]): number {
-  return typeof value === "number" ? value : value[0];
-}
-
-/** Knob height for a pitch: −1 at the top (85°), 1 at the bottom (5°). */
+/** Knob height for a pitch: −1 at 85°, 0 at 45°, 1 at 5°. */
 export function pitchToNy(pitch: number): number {
   return ((pitch - PITCH_MAX) / (PITCH_MIN - PITCH_MAX)) * 2 - 1;
+}
+
+export function numeric(value: number | [number, number]): number {
+  return typeof value === "number" ? value : value[0];
 }
 
 export function hex(r: number, g: number, b: number): string {
