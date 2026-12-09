@@ -21,7 +21,7 @@ pub const CONTROL_PORT: u16 = 3232;
 pub const MEDIA_PORT: u16 = 3232;
 /// The only control protocol version either side speaks. Bump on any
 /// incompatible change; never negotiate, never parse a second version.
-pub const CONTROL_VERSION: u8 = 2;
+pub const CONTROL_VERSION: u8 = 3;
 /// Largest control body (tag + id + fields): a fully populated health reply.
 pub const CONTROL_MAX_PAYLOAD: usize = 65;
 pub const UDP_HEADER_LEN: usize = 12;
@@ -431,33 +431,36 @@ mod tests {
             )
         );
 
-        let spin = encode(&request(
+        let drive = encode(&request(
             7,
-            Command::Spin {
+            Command::Drive {
                 yaw_vel: -300,
-                pitch_vel: 200,
+                pitch_deg: 45.25,
             },
         ));
-        assert_eq!(body(&spin), [0x04, 7, 0, 0, 0, 0xD4, 0xFE, 0xC8, 0x00]);
         assert_eq!(
-            message(&spin),
+            body(&drive),
+            [0x0B, 7, 0, 0, 0, 0xD4, 0xFE, 0x00, 0x00, 0x35, 0x42]
+        );
+        assert_eq!(
+            message(&drive),
             request(
                 7,
-                Command::Spin {
+                Command::Drive {
                     yaw_vel: -300,
-                    pitch_vel: 200
+                    pitch_deg: 45.25
                 }
             )
         );
-        let yaw_only = encode(&request(
+        let short = encode(&request(
             7,
-            Command::Spin {
+            Command::Drive {
                 yaw_vel: -300,
-                pitch_vel: 0,
+                pitch_deg: 45.25,
             },
         ));
         assert_eq!(
-            decode(&yaw_only[..yaw_only.len() - 2]),
+            decode(&short[..short.len() - 2]),
             Some(ControlMessage::MissingArgs { id: 7 })
         );
 
@@ -630,12 +633,16 @@ mod tests {
 
     #[test]
     fn handshake_envelopes() {
+        let foreign = CONTROL_VERSION.wrapping_add(1);
         let hello = vec![
-            b'S', b'C', b'N', b'1', 0x04, 0x03, 0, 0, 0, 0, 1, 0, 0x01, 1, 0, 0, 0,
+            b'S', b'C', b'N', b'1', 0x04, foreign, 0, 0, 0, 0, 1, 0, 0x01, 1, 0, 0, 0,
         ];
         assert_eq!(
             decode(&hello),
-            Some(ControlMessage::IncompatibleHello { id: 1, received: 3 })
+            Some(ControlMessage::IncompatibleHello {
+                id: 1,
+                received: foreign
+            })
         );
         let mut mismatch = hello.clone();
         mismatch[12] = 0xFE;
@@ -643,7 +650,7 @@ mod tests {
             decode(&mismatch),
             Some(ControlMessage::VersionMismatch {
                 id: 1,
-                supported: 3
+                supported: foreign
             })
         );
         // Version 0 is the retired JSON protocol in both directions.
@@ -829,7 +836,7 @@ mod tests {
     #[test]
     fn unknown_tag_dropped() {
         let mut packet = encode(&request(1, Command::Hello));
-        packet[UDP_HEADER_LEN] = 0x0B;
+        packet[UDP_HEADER_LEN] = 0x0C;
         assert_eq!(decode(&packet), None);
         let mut packet = encode(&request(1, Command::Hello));
         packet[UDP_HEADER_LEN] = 0xFE;

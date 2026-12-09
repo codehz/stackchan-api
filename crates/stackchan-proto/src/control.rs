@@ -24,7 +24,7 @@ use crate::{MediaHeader, MediaKind, CONTROL_MAX_PAYLOAD, CONTROL_VERSION, UDP_HE
 const TAG_HELLO: u8 = 0x01;
 const TAG_HEALTH: u8 = 0x02;
 const TAG_LOOK: u8 = 0x03;
-const TAG_SPIN: u8 = 0x04;
+const TAG_DRIVE: u8 = 0x0B;
 const TAG_STOP: u8 = 0x05;
 const TAG_HOME: u8 = 0x06;
 const TAG_RGB: u8 = 0x07;
@@ -159,9 +159,9 @@ pub enum Command {
         pitch_deg: f32,
         speed: u16,
     },
-    Spin {
+    Drive {
         yaw_vel: i16,
-        pitch_vel: i16,
+        pitch_deg: f32,
     },
     Stop,
     Home,
@@ -184,7 +184,7 @@ impl Command {
     /// Tag of the success reply this command expects (`0x80`/`0x81`/`0x82`).
     pub fn success_tag(self) -> u8 {
         match self {
-            Self::Look { .. } | Self::Spin { .. } | Self::Stop | Self::Home => TAG_POSE,
+            Self::Look { .. } | Self::Drive { .. } | Self::Stop | Self::Home => TAG_POSE,
             Self::Rgb { .. } | Self::Ptt { .. } | Self::Media { .. } | Self::Still => TAG_ACK,
             Self::Hello | Self::Health => TAG_HEALTH_REPLY,
         }
@@ -319,10 +319,10 @@ fn decode_body(body: &[u8]) -> Option<ControlMessage> {
                 speed: r.u16()?,
             })
         }),
-        TAG_SPIN => request_with(rest, |r| {
-            Ok(Command::Spin {
+        TAG_DRIVE => request_with(rest, |r| {
+            Ok(Command::Drive {
                 yaw_vel: r.i16()?,
-                pitch_vel: r.i16()?,
+                pitch_deg: r.f32()?,
             })
         }),
         TAG_RGB => request_with(rest, |r| {
@@ -506,7 +506,7 @@ fn request_tag(command: Command) -> u8 {
         Command::Hello => TAG_HELLO,
         Command::Health => TAG_HEALTH,
         Command::Look { .. } => TAG_LOOK,
-        Command::Spin { .. } => TAG_SPIN,
+        Command::Drive { .. } => TAG_DRIVE,
         Command::Stop => TAG_STOP,
         Command::Home => TAG_HOME,
         Command::Rgb { .. } => TAG_RGB,
@@ -530,9 +530,9 @@ fn encode_command_fields(command: Command, out: &mut Writer<'_>) -> Option<()> {
             out.f32(pitch_deg)?;
             out.u16(speed)
         }
-        Command::Spin { yaw_vel, pitch_vel } => {
+        Command::Drive { yaw_vel, pitch_deg } => {
             out.i16(yaw_vel)?;
-            out.i16(pitch_vel)
+            out.f32(pitch_deg)
         }
         Command::Rgb { r, g, b } => {
             out.u8(r)?;

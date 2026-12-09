@@ -166,7 +166,7 @@ async fn main(spawner: Spawner) -> ! {
         }
     };
     motion::init(uart).await;
-    spawner.spawn(motion::spin_watchdog_task().unwrap());
+    spawner.spawn(motion::drive_watchdog_task().unwrap());
     camera::start(board.camera, board.cpu_ctrl, board.from_cpu_intr1);
 
     let usb = UsbSerialJtag::new(board.usb);

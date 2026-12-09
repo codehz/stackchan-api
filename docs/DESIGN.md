@@ -16,7 +16,7 @@
 
 - 串口配好 Wi-Fi 后，hop 对端能解析 `stackchan.local`（或 host/`--device`）并维持一个会话。
 - 产品路径：Linux NSH 窗口看到约 320×240 持续画面，并能拉一张 **VGA 640×480 q95** JPEG 快照（拍照时暂停直播，拍完恢复 QVGA 直播）。调试路径：电脑打开中继页，走 WebRTC VP8。
-- 能绝对转头（偏航约 ±128°、俯仰 5°–85°），能按住用速度同时转偏航和俯仰（摇杆），松手或断线后头停。俯仰到限位即停，不 PWM 连转。
+- 能绝对转头（偏航约 ±128°、俯仰 5°–85°），摇杆水平方向控制偏航速度、垂直方向控制绝对俯仰角；松手后偏航停转、俯仰保持，断线后头停。俯仰到限位即停，不 PWM 连转。
 - 产品路径：NSH 里能听现场 PCM，按住 PTT 从喇叭出声。调试路径：在 **localhost 或 HTTPS** 下浏览器对讲；纯 HTTP 局域网页可以看/转头，对讲会被浏览器拒绝（见 §13）。
 - 本机屏显示 IP / 姿态 / 电量，串口也能看到同一信息。相机热路径开启时背光常亮；无 DHCP IP 时 5 min 后关背光，拿到 IP 后改为 30 s 无本机串口/远程运动/RGB/PTT 则关背光。
 - hop 对端无相机/音频消费者时，设备停 JPEG 采集与 PCM 上行；hop 会话结束时再关 RGB、舵机 VM EN，并允许 Wi‑Fi modem sleep。
@@ -39,7 +39,7 @@
 | 表情脸、工厂固件兼容、M5 Stackchan App | 替换工厂固件，不是插件 |
 | 机内脚本 VM / 语言 | 只锁 handler |
 | 设备侧 H.264/Opus/WebRTC | 设备只出 JPEG + PCM16 |
-| 触摸手势 / 点亮 | 灭屏后不靠 FT6336U；串口或远程 look/spin/rgb/ptt 才亮 |
+| 触摸手势 / 点亮 | 灭屏后不靠 FT6336U；串口或远程 look/drive/rgb/ptt 才亮 |
 | 有 hop 会话时开 Wi‑Fi PS | 控制 `look` 会拖到约 1 s 并丢大帧 |
 | 机内 INA226 电流 | 未接线；省电效果靠桌面电流计/电池时间验证 |
 
@@ -66,7 +66,7 @@
 | ICE | host only，一次 SDP，不 trickle，无 STUN/TURN（仅调试 WebRTC） |
 | 发现 | 默认 `stackchan.local`；NSH 设置与 `--device` 可改；走 OS 解析器 |
 | CLI | `stackchan-host` 子命令打中继 HTTP，不直连设备 |
-| 运动 | `look` 为姿态权威；`spin` 为两轴速度（偏航 PWM + 俯仰位置扫角）；可同时；俯仰夹紧 5°–85° |
+| 运动 | `look` 为姿态权威；`drive` 为偏航 PWM 速度 + 绝对俯仰目标（位置模式）；俯仰夹紧 5°–85° |
 | 配网 | USB 串口 → NVS，无 AP |
 | 鉴权 | 无。威胁模型 = 受信局域网 |
 | 并发 | 调试中继侧多路可看可转；后写覆盖，无控制锁。NSH 一进程一台设备 |
@@ -171,7 +171,7 @@ flowchart LR
 | 模块 | 职责 | 不做什么 |
 |---|---|---|
 | `bsp` | CoreS3 电源、PY32、LCD、GC0308、SCS、I2S、INA226 | 协议 |
-| `motion` | 零点、夹角、位置/PWM 模式切换、`look`/`spin`/`stop`/`home` | 网络 |
+| `motion` | 零点、夹角、位置/PWM 模式切换、`look`/`drive`/`stop`/`home` | 网络 |
 | `camera` | 采集 + JPEG；发布最新完整帧 | 套接字 |
 | `audio` | 16 kHz PCM 环；PTT 门 | 编解码 |
 | `link` | UDP 3232 二进制控制 + 媒体；把帧打成 `stackchan-proto` | 驱动、HTTP |
@@ -202,7 +202,7 @@ flowchart LR
 4. 10 s 收不到会话的控制数据报、或 Wi-Fi 掉线：`stop`、关 PTT、停媒体、进入深空闲（§19）。
 5. 未 `hello` 成功前不发媒体。`hello` 本身**不**打开相机/音频；由中继随后发 `media`。
 
-控制帧：一个 `SCN1` 数据报（kind 4），负载是**二进制**控制体，**没有**长度前缀。协议只有一个版本：包头 byte 5 = `2`（`CONTROL_VERSION`），`0` 是已删除的 JSON 旧版，永不接受；不协商、不回退。单包负载 ≤ **65** 字节（tag + `id` + 字段），整包 ≤ 77 字节。请求必须有 tag 和 `id`（u32 LE）；回复回同一 `id`。整数小端，`f32` 为 IEEE‑754 小端且必须有限，`bool` 只允许 0/1，保留位必须 0，整包必须正好用完。字段编码以 `crates/stackchan-proto/src/control.rs` 为准。
+控制帧：一个 `SCN1` 数据报（kind 4），负载是**二进制**控制体，**没有**长度前缀。协议只有一个版本：包头 byte 5 = `3`（`CONTROL_VERSION`），`0` 是已删除的 JSON 旧版，永不接受；不协商、不回退。单包负载 ≤ **65** 字节（tag + `id` + 字段），整包 ≤ 77 字节。请求必须有 tag 和 `id`（u32 LE）；回复回同一 `id`。整数小端，`f32` 为 IEEE‑754 小端且必须有限，`bool` 只允许 0/1，保留位必须 0，整包必须正好用完。字段编码以 `crates/stackchan-proto/src/control.rs` 为准。
 
 版本不匹配只认两种固定握手信封（body 恰好 `tag + id`，5 字节）：`0x01` hello 与 `0xFE` 版本不匹配。收到异版本 hello 回一个 17 字节 `0xFE`（包头 byte 5 是设备自己的版本），不唤醒、不抢占会话、不改任何会话状态；中继收到 `0xFE` 本轮握手立即失败，日志记 `control version mismatch: relay=<local>, device=<remote>`。任何不兼容改动都抬 `CONTROL_VERSION`，不存在两个版本并存。
 
@@ -215,13 +215,13 @@ flowchart LR
 | `01` | hello | （无） | 建立/替换会话（源地址即媒体回程）；回复 health 体 |
 | `02` | health | （无） | 回复 health 体 |
 | `03` | look | `yaw_deg:f32`, `pitch_deg:f32`, `speed:u16` | 绝对姿态 |
-| `04` | spin | `yaw_vel:i16`, `pitch_vel:i16` | 两轴速度；偏航 PWM 连转，俯仰位置扫向限位 |
 | `05` | stop | （无） | 停转 |
 | `06` | home | （无） | `look(0, 45)` |
 | `07` | rgb | `r:u8`, `g:u8`, `b:u8` | 12 灯同色；通道为 sRGB 8-bit，固件 EOTF 成线性后再写入 PY32 RGB565 |
 | `08` | ptt | `on:bool` | 开/关下行喇叭；开时静音上行 |
 | `09` | media | 位图 `u8`：bit0 camera、bit1 audio | 打开或关闭对应热路径 |
 | `0A` | still | （无） | 暂停直播 DMA，临时切到 VGA，编一张 640×480 q95 JPEG，再恢复直播分辨率；回复 ack |
+| `0B` | drive | `yaw_vel:i16`, `pitch_deg:f32` | 偏航 PWM 速度 + 绝对俯仰目标 |
 
 回复：
 
@@ -235,7 +235,7 @@ flowchart LR
 
 `look` 的 `speed` 在线上必填：中继缺省补 500（`DEFAULT_LOOK_SPEED`），固件不猜。`yaw_deg` 夹到 [−128, 128]，`pitch_deg` 夹到 [5, 85]。超出仍成功，响应带夹紧后的 pose。
 
-两轴速度各 −1000…1000，与摇杆同尺度。`yaw_vel` 走偏航 PWM（可转圈）；`pitch_vel` 只改俯仰，固件在位置模式把目标写成 5° 或 85°、速度为 `|pitch_vel|`，到限位即停。某一轴为 0 只停该轴；两轴都 0 等价 `stop`。`spinning` 在任一轴仍在驱动时为 true。非零 `spin` 须在 10 s 内再次 `spin` 续期，否则固件看门狗 `stop`。`look` / `home` 取消两轴速度。
+`drive` 的 `yaw_vel` 是 −1000…1000 的偏航 PWM 速度；`pitch_deg` 是绝对俯仰目标，固件夹到 [5, 85]，位置模式以固定速度写向该角。`yaw_vel = 0` 只停偏航（PWM 0，wheel 模式滑行），俯仰目标保持不变；显式 `stop` 才会把俯仰也停在当前位置。`spinning` 在偏航 PWM 驱动时为 true。非零 `yaw_vel` 须在 10 s 内再次 `drive` 续期，否则固件看门狗 `stop`。`look` / `home` / `stop` 取消偏航驱动。
 
 偏航符号与 M5Stack 官方 StackChan 约定一致：`yaw_deg` 与 `yaw_vel` 正值都是机器人**左侧**（俯视逆时针），负值是**右侧**（顺时针）。`yaw_deg` 是相对出厂零点 raw 460 的绝对舵机角（`raw = 460 + 3.2·deg`），不是累计航向；PWM 连续转后读回的只是当前位置（raw 0…1000），不能当连续角度积分。PWM 方向位在 `GOAL_TIME` 的 bit 10，不是 bit 15。
 
@@ -297,7 +297,7 @@ JPEG：一帧一个 `seq`，按 1200 字节切开。中继按 `seq` 拼；缺任
 
 ### 6.4 无控制锁
 
-不做持有者 / TTL / 心跳锁。运动与 PTT **后写覆盖**。中继崩溃靠 10 s 无控制停头；`spin` 另有 10 s 看门狗。
+不做持有者 / TTL / 心跳锁。运动与 PTT **后写覆盖**。中继崩溃靠 10 s 无控制停头；非零 `drive` 另有固件 10 s / 中继 2 s 看门狗。
 
 ---
 
@@ -310,7 +310,7 @@ JPEG：一帧一个 `seq`，按 1200 字节切开。中继按 `seq` 拼；缺任
 `GET /` → `text/html` 单页。页内：
 
 - `<video>` 走 WebRTC（见 §7.3）
-- 虚拟摇杆 / 滑条：`look` 或按住 `spin`（偏航+俯仰速度），松开 `stop`
+- 虚拟摇杆 / 滑条：滑条 `look`；摇杆水平 = 偏航速度、垂直 = 绝对俯仰角，松开后偏航停、俯仰保持
 - PTT：`getUserMedia` 接到 PeerConnection 音频发送；非 secure context 时按钮禁用并提示
 - RGB 色块
 - 显示 health：姿态、电量、设备 IP、中继统计
@@ -327,7 +327,7 @@ Web 与 CLI 是调试入口。专用客户端是 NSH，打 hop，不经浏览器
 | GET | `/v1/health` | 新鲜（≤3 s）的设备 health + 中继字段；过期或无会话 → 503 |
 | GET | `/v1/camera/snapshot` | `image/jpeg` **640×480 q95**。中继发 hop `still`：固件暂停直播、切 VGA 拍一张、恢复 QVGA 直播。无相机消费者时先 `media camera=true`。等待上限 **8 s**（命令）+ **10 s**（拼帧）；失败 503 `"camera"`。直播缓存不再当作快照 |
 | POST | `/v1/motion/look` | 原样转发 `look` |
-| POST | `/v1/motion/spin` | 原样转发 `spin` |
+| POST | `/v1/motion/drive` | `{ "yaw_vel": i16, "pitch_deg": f32 }`；中继把 50 ms 内的重复请求合并为一个 `drive` |
 | POST | `/v1/motion/stop` | 原样转发 `stop` |
 | POST | `/v1/motion/home` | 原样转发 `home` |
 | PUT | `/v1/rgb` | 原样转发 `rgb` |
@@ -361,7 +361,7 @@ Web 与 CLI 是调试入口。专用客户端是 NSH，打 hop，不经浏览器
 
 中继 **5 s** 收不到控制 UDP（媒体不算）拆会话（设备重启/掉电常见半开连接）；解析与 `hello` 各超时 3 s（`hello` 每 400 ms 重发），随后每 2 s 重连。写接口 `Content-Type: application/json`。
 
-中继对 `spin`：若所有浏览器/CLI 超过 2 s 不再续期，中继先发 `stop`（设备 10 s 看门狗仍是底线）。浏览器页关闭应 `stop` + `ptt off`。
+中继对 `drive`：距上一条 `drive` 不足 50 ms 的请求直接回 `202 {"ok":true,"coalesced":true}`，只把最新值挂起，后台每 50 ms 把挂起值发给设备；松开摇杆的 `yaw_vel = 0` 立即发送。`yaw_vel` 非零且 2 s 内不再续期，中继先发 `stop`（设备 10 s 看门狗仍是底线）。浏览器页关闭应 `stop` + `ptt off`。
 
 ### 7.3 WebRTC
 
@@ -391,7 +391,7 @@ Web 与 CLI 是调试入口。专用客户端是 NSH，打 hop，不经浏览器
 stackchan-host serve [--device stackchan.local] [--bind 0.0.0.0:8080]
 stackchan-host health [--url http://127.0.0.1:8080]
 stackchan-host look <yaw> <pitch> [speed]
-stackchan-host spin <yaw_vel> [pitch_vel]
+stackchan-host drive <yaw_vel> <pitch>
 stackchan-host stop
 stackchan-host home
 stackchan-host rgb <r> <g> <b>
@@ -427,7 +427,7 @@ reboot
 - SSID/密码长度按 IEEE：SSID ≤ 32，密码 8–63。
 - 无 `wifi set` 时设备不发 AP。
 
-串口同时周期性打印 `ip=... yaw=... pitch=...`（1 Hz 足够），与 HUD 同源。本地 `look`/`spin`/`stop`/`home`/`pose` 仍走串口，不经中继。
+串口同时周期性打印 `ip=... yaw=... pitch=...`（1 Hz 足够），与 HUD 同源。本地 `look`/`drive`/`stop`/`home`/`pose` 仍走串口，不经中继。
 
 ---
 
@@ -437,23 +437,23 @@ reboot
 stateDiagram-v2
   [*] --> Position
   Position --> Position: look / home
-  Position --> Drive: spin 任一轴 vel≠0
-  Drive --> Drive: spin 续期（10 s 内）
-  Drive --> WheelIdle: stop / 续期超时（偏航 PWM=0，保持轮式）
+  Position --> Drive: drive yaw_vel≠0 或 pitch 变化
+  Drive --> Drive: drive 续期（10 s 内）
+  Drive --> WheelIdle: yaw_vel=0 / stop / 续期超时（偏航 PWM=0，保持轮式）
   Drive --> Position: look / home / 会话结束 / Wi-Fi 断开
-  WheelIdle --> Drive: spin yaw≠0
+  WheelIdle --> Drive: drive yaw_vel≠0
   WheelIdle --> Position: look / home / 会话结束 / Wi-Fi 断开
 ```
 
 不变量：
 
 - 俯仰永远位置模式，永远夹在 5°–85°，禁止 PWM 连转。
-- `spin` 可同时改偏航 PWM 与俯仰扫角；单轴 0 不影响另一轴。
-- 非零 `spin`（任一轴）10 s 无续期：看门狗 `stop`。
+- `drive` 的偏航是 PWM 速度，俯仰是绝对目标；`yaw_vel = 0` 只停偏航，俯仰继续到目标。
+- 非零 `yaw_vel` 10 s 无续期：看门狗 `stop`。
 - Wi-Fi 断开或 hop 会话结束：走 `stop`。
-- `stop`：偏航 PWM=0，**保持轮式模式**（不切回位置环）。切回位置并用「当前读数」当目标会把滞后角当 goal、time/speed=0 即全速追过去，表现为松手反向回弹。俯仰若在扫角则读回并保持。读失败先重新使能 PY32 VM EN 重试一次，仍失败返回错误（不再静默保持旧角）。`look` / `home` 才把偏航 EEPROM 限位写回并进入位置模式。
+- `stop`：偏航 PWM=0，**保持轮式模式**（不切回位置环）。切回位置并用「当前读数」当目标会把滞后角当 goal、time/speed=0 即全速追过去，表现为松手反向回弹。俯仰读回并停在当前位置。读失败先重新使能 PY32 VM EN 重试一次，仍失败返回错误（不再静默保持旧角）。`look` / `home` 才把偏航 EEPROM 限位写回并进入位置模式。
 - 舵机总线 Uart/Timeout：重新断言 PY32 VM EN；若舵机确实掉电，先轮询到 SCS0009 真正应答（上电后约 680 ms，不能只看 PY32 锁存），再重建 response level、位置模式与扭矩，然后重试原命令一次。
-- 每次 `look`/`spin`/`stop` 都读回一次确认总线存活；总线已死则 `ok: false`，而不是假成功。
+- 每次 `look`/`drive`/`stop` 都读回一次确认总线存活；总线已死则 `ok: false`，而不是假成功。
 - 堵转：不做官方那套电流检测；靠俯仰夹紧。文档警告手扳电机。
 
 `home`：`look(0, 45)`，不是重写零点。
@@ -484,7 +484,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 - 第 4 行：电量 mV 或 `%`（AXP 能读则读）
 - 第 5 行：`cam ok|fail` `mic ok|fail`；有 hop 会话时加 `link`
 
-相机热路径开启时背光强制常亮。仅当相机已关（省电）才允许灭屏：无 DHCP IP 时超时 **5 min**（避免启动竞态在地址出现前灭屏）；拿到 IP 后距上次**本机串口命令**或远程 `look`/`spin`/`stop`/`home`/`rgb`/`ptt` **30 s** 关掉 AXP BLDO1 与 DLDO1，并停止 HUD SPI。逻辑轨 BLDO2 保持。不接触摸唤醒。串口 1 Hz 行在灭屏后仍打印。
+相机热路径开启时背光强制常亮。仅当相机已关（省电）才允许灭屏：无 DHCP IP 时超时 **5 min**（避免启动竞态在地址出现前灭屏）；拿到 IP 后距上次**本机串口命令**或远程 `look`/`drive`/`stop`/`home`/`rgb`/`ptt` **30 s** 关掉 AXP BLDO1 与 DLDO1，并停止 HUD SPI。逻辑轨 BLDO2 保持。不接触摸唤醒。串口 1 Hz 行在灭屏后仍打印。
 
 ---
 
@@ -492,7 +492,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 
 不解释任何脚本。稳定命令名：
 
-`health` `snapshot` `look` `spin` `stop` `home` `rgb` `ptt` `media` `still`
+`health` `snapshot` `look` `drive` `stop` `home` `rgb` `ptt` `media` `still`
 
 - 机内（若做）：调用与 `link` 相同的 Rust 函数，禁止再发明角度单位。
 - 主机：调试中继 HTTP 客户端，或 NSH `Session`；都不是给第三方的 hop 说明书。
@@ -519,7 +519,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 | 中继进程死 | 同 10 s 无控制 UDP |
 | 摄像头 init 失败 | health `camera=fail`；不发 JPEG；运动/音频仍可用 |
 | I2S 失败 | health 标记；不发 PCM |
-| 舵机总线无应答 | 先重新使能 PY32 VM EN 并重建舵机状态；仍无应答则 `look`/`spin`/`stop` 失败。启动时回读 VM EN，写未锁存即报错 |
+| 舵机总线无应答 | 先重新使能 PY32 VM EN 并重建舵机状态；仍无应答则 `look`/`drive`/`stop` 失败。启动时回读 VM EN，写未锁存即报错 |
 | UDP 不可写 / JPEG 缺片 | 丢该帧；不重传 |
 | 中继 VP8 编码失败 | 记日志，跳过该帧 |
 | 内存（设备） | 禁止为慢对端堆积 JPEG |
@@ -558,7 +558,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 | 流 | 浏览器打开中继 `/` 画面动；第二标签也能看；故意限速中继时画面卡顿但不把控制 POST 打爆 |
 | 丢帧 | 中继侧统计可见缺片/丢帧；设备核 0 不因媒体阻塞 `look` |
 | 姿态 | `look` yaw ±90、pitch 5 与 85；请求 pitch 0 或 90 时实际停在 5/85 |
-| 连续转 | `spin` 可同时偏航+俯仰；2 s 后 `stop`，头停；杀中继后头停；`spin` 后不再续期，10 s 内自动停；俯仰顶到 5°/85° 后不再堵转 |
+| 连续转 | `drive` 偏航持续转、`pitch_deg` 跟随摇杆；松手 `yaw_vel=0` 后头停、俯仰保持；杀中继后 2 s `stop`；`drive` 后不再续期，10 s 内自动停；俯仰顶到 5°/85° 后不再堵转 |
 | 抢连 | 第二个 `serve` 踢掉第一个；设备只向新对端发 UDP |
 | 设备重启 | 运行中复位设备：查看器 3 s 内变 `link down`，health 变 503；设备重新入网后中继自动重连，不需重启 `serve` |
 | 掉电恢复 | 运行中重新上电舵机（或 PY32 复位）后，下一次 `look`/`stop` 自动恢复，不需要重启固件 |
@@ -582,7 +582,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 - **embassy-net UDP 缓冲**：socket 元数据/payload 必须 ≥ 1280 字节，否则大分片发不出。
 - **host 编解码**：纯 Cargo；跨平台不再依赖系统 libvpx/libopus。Windows 无 Bonjour 时仍以 `--device IP` 为主。
 - **GC0308 JPEG 质量/驱动成熟度**：对外仍是 JPEG，驱动可换。
-- **官方 yaw 位置不是真 360°**：超过 ±128° 必须 `spin`，查看器不能把圆周滑条当成绝对角。
+- **官方 yaw 位置不是真 360°**：超过 ±128° 必须 `drive`，查看器不能把水平速度当成绝对角。
 - **无标定**：若机械零点偏了，`home` 不正对。接受。
 - **明文麦克风**：局域网内能打到中继的人可听。接受。
 - **GC0308 park 后 SCCB**：停 DMA 1–2 min 后从机 NACK，直到 AXP `LDO_ONOFF` 被重写（背光+ALDO3）。enable 自己做这次写入；hello **不开**相机。失败仍只脉冲一次 ALDO3。
@@ -623,7 +623,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 
 - 相机：`webrtc_peers > 0`，或正在处理 `GET /v1/camera/snapshot`。
 - 音频：`webrtc_peers > 0`，或 `GET /v1/audio/capture` / `POST /v1/audio/ptt` on / `POST /v1/audio/play` 进行中。
-- `GET /`、`GET /v1/health`、`look`/`spin`/`stop`/`home`/`rgb` **不**点亮相机或麦。
+- `GET /`、`GET /v1/health`、`look`/`drive`/`stop`/`home`/`rgb` **不**点亮相机或麦。
 
 宽限期 **10 s**：WebRTC 从 1→0、capture/ptt/play 结束后，对应轨保持开 10 s，抗重连抖动。
 
@@ -670,10 +670,10 @@ PTT 在 `audio=false` 时失败 `"audio"`。中继先 `media audio=true` 再 `pt
 stateDiagram-v2
   [*] --> ScreenOn
   ScreenOn --> ScreenOn: camera=true（强制亮，无超时）
-  ScreenOn --> ScreenOn: camera=false 且（无 IP 5min / 有 IP 30s）内串口或 look/spin/stop/home/rgb/ptt
+  ScreenOn --> ScreenOn: camera=false 且（无 IP 5min / 有 IP 30s）内串口或 look/drive/stop/home/rgb/ptt
   ScreenOn --> ScreenOff: camera=false 且上述超时
   ScreenOff --> ScreenOn: camera=true
-  ScreenOff --> ScreenOn: 串口命令或 look/spin/stop/home/rgb/ptt
+  ScreenOff --> ScreenOn: 串口命令或 look/drive/stop/home/rgb/ptt
 ```
 
 关屏：BLDO1 + DLDO1 掉电，HUD 任务跳过 SPI。不关 BLDO2、不 `ili9342` 全 sleep 重 init。AW9523 P1_7 背光 boost 可随 BLDO 一起关。

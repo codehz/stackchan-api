@@ -24,7 +24,7 @@ const LINE_MAX: usize = 96;
 #[embassy_executor::task]
 pub async fn cli_task(mut usb: UsbSerialJtag<'static, Blocking>, mut store: Option<Store>) -> ! {
     println!(
-        "serial: wifi show|set|clear, camera sleep|size qvga|vga|test [qvga|vga]|still, servo read|cycle [ms], look <yaw> <pitch> [speed], spin <yaw_vel> [pitch_vel], stop, home, pose, reboot"
+        "serial: wifi show|set|clear, camera sleep|size qvga|vga|test [qvga|vga]|still, servo read|cycle [ms], look <yaw> <pitch> [speed], drive <yaw_vel> <pitch>, stop, home, pose, reboot"
     );
 
     let mut line = [0u8; LINE_MAX];
@@ -76,7 +76,7 @@ async fn handle_line(bytes: &[u8], store: &mut Option<Store>) {
         "camera" => handle_camera(args).await,
         "servo" => handle_servo(args).await,
         "look" => handle_look(args).await,
-        "spin" => handle_spin(args).await,
+        "drive" => handle_drive(args).await,
         "stop" => report_pose(motion::stop().await),
         "home" => report_pose(motion::home().await),
         "pose" => report_pose(motion::refresh_pose().await),
@@ -213,20 +213,17 @@ async fn handle_look(args: &str) {
     }
 }
 
-async fn handle_spin(args: &str) {
+async fn handle_drive(args: &str) {
     let mut args = args.split_ascii_whitespace();
-    let Some(yaw_vel) = args.next().and_then(|value| value.parse::<i16>().ok()) else {
-        println!("err: usage: spin <yaw_vel -1000..1000> [pitch_vel -1000..1000]");
-        return;
-    };
-    let pitch_vel = args
-        .next()
-        .and_then(|value| value.parse::<i16>().ok())
-        .unwrap_or(0);
+    let yaw_vel = args.next().and_then(|value| value.parse::<i16>().ok());
+    let pitch = args.next().and_then(|value| value.parse::<f32>().ok());
 
-    match motion::spin(yaw_vel, pitch_vel).await {
-        Ok(()) => println!("spinning yaw={yaw_vel} pitch={pitch_vel}"),
-        Err(error) => println!("err: motion {error:?}"),
+    match (yaw_vel, pitch) {
+        (Some(yaw_vel), Some(pitch)) => match motion::drive(yaw_vel, pitch).await {
+            Ok(()) => report_pose(motion::refresh_pose().await),
+            Err(error) => println!("err: motion {error:?}"),
+        },
+        _ => println!("err: usage: drive <yaw_vel -1000..1000> <pitch_deg 5..85>"),
     }
 }
 

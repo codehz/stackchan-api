@@ -184,8 +184,8 @@ impl Device {
         .await
     }
 
-    pub async fn spin(&self, yaw_vel: i16, pitch_vel: i16) -> Result<Reply> {
-        self.command(Command::Spin { yaw_vel, pitch_vel }).await
+    pub async fn drive(&self, yaw_vel: i16, pitch_deg: f32) -> Result<Reply> {
+        self.command(Command::Drive { yaw_vel, pitch_deg }).await
     }
 
     pub async fn stop(&self) -> Result<Reply> {

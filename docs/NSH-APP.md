@@ -1,6 +1,6 @@
 # Stack-chan NSH 客户端
 
-状态：Linux 控制面已落地（`Session` / `LiveJpeg` / `PcmIo` / look·spin·RGB·still）。hop 线规仍以 [`DESIGN.md`](DESIGN.md) 为准；本文只规定专用客户端。
+状态：Linux 控制面已落地（`Session` / `LiveJpeg` / `PcmIo` / look·drive·RGB·still）。hop 线规仍以 [`DESIGN.md`](DESIGN.md) 为准；本文只规定专用客户端。
 
 NSH 0.8.1（本机 CLI）。当前交付 **Linux（GTK 4）**；Android 预留模块边界，不进 v1。
 
@@ -14,7 +14,7 @@ NSH 0.8.1（本机 CLI）。当前交付 **Linux（GTK 4）**；Android 预留�
 
 - `nsh run` / 打包后的 Linux 应用能解析 `stackchan.local`（或设置里的 host），维持一个 hop 会话。
 - 窗口里看到约 320×240 持续画面；能拍 **VGA 640×480 q95** 快照（固件 `still`，直播暂停）。
-- 能 `look` / 按住两轴 `spin`（可同时偏航+俯仰）/ 松手 `stop` / `home` / RGB。
+- 能 `look` / 按钮 `drive`（◀▶ = 偏航速度，▲▼ = 绝对俯仰）/ 松手 `stop` / `home` / RGB。
 - 能听现场 PCM；按住 PTT 从喇叭出声。不依赖浏览器 secure context。
 - 关窗口或进程退出 → hop 会话结束 → 设备按 `DESIGN.md` §19 深空闲。
 - 与 `stackchan-host serve` 互斥：后发的 `hello` 踢掉先到的会话。
@@ -93,7 +93,7 @@ flowchart LR
 | `stackchan-proto` | 帧头、控制体、`JpegAssembler` | I/O、会话、JSON |
 | `stackchan-link` | 解析、hello/重试、命令 oneshot、JPEG 拼帧、PCM 上下行、health 新鲜度 | HTTP、WebRTC、NSH、麦克风 |
 | `app/ext/stackchan-native` | `Session` class、`LiveJpeg`、`PcmIo`、`media` 消费者 | 像素控件外观（TSX 管） |
-| `app/` TSX | 窗口、摇杆、色块、health 条、设置里的 host | UDP |
+| `app/` TSX | 窗口、控制栏、色块、health 条、设置里的 host | UDP |
 | `host/` | `/v1`、查看器 HTML、VP8/Opus、CLI | 不再内嵌 hop 状态机 |
 
 依赖方向：
@@ -115,7 +115,7 @@ app TSX           → stackchan-native（nshm specifier）
 从当时的 `host/src/device.rs` 迁出（含 loopback 测试）。公开 API 是 `Device`：
 
 - `Device::spawn(host: String)`：supervisor + 断线重连（解析/`hello` 各 3 s，之后每 2 s）。
-- `command` / `look` / `spin` / `stop` / `home` / `rgb` / `ptt` / `media` / `still`：oneshot，默认 3 s；`still` 8 s。
+- `command` / `look` / `drive` / `stop` / `home` / `rgb` / `ptt` / `media` / `still`：oneshot，默认 3 s；`still` 8 s。
 - `subscribe_jpeg() -> watch::Receiver<Option<Vec<u8>>>`
 - `subscribe_pcm() -> broadcast::Receiver<[u8; PCM_BYTES]>`
 - `send_pcm_down([u8; PCM_BYTES])`：`try_send`，满则丢。
@@ -163,8 +163,8 @@ const session = new Session();
 await session.connect("stackchan.local"); // 默认；可 IP
 session.onHealth((h: Health | null) => { /* null = 过期/无会话 */ });
 await session.look(0, 45, 500);
-await session.spin(400);        // yaw PWM; pitch 0
-await session.spin(400, -300);  // both axes
+await session.drive(400, 45);   // yaw PWM; absolute pitch
+await session.drive(400, 70);   // keep turning, pitch 70°
 await session.stop();
 await session.home();
 await session.rgb(255, 0, 128);
@@ -224,9 +224,9 @@ nsh 进程是 **唯一** hop 对端，没有 WebRTC peer 计数。nshm 维护与
 | 正在听现场（默认：已连接且未静音）或 PTT / 本机 play | `audio=true` |
 | 上表消失超过 **10 s** | 对应轨 `false` |
 | `still` 结束且没有其它相机消费者 | **立刻** `camera=false`，不走 10 s |
-| 仅 health / look / spin / rgb | 不点亮相机或麦 |
+| 仅 health / look / drive / rgb | 不点亮相机或麦 |
 
-`look`/`spin` 的 2 s 中继看门狗：nshm 在任一轴非零 `spin` 期间自己按 ≤2 s 续期；松手或窗口失焦发 `stop`。固件 10 s 仍是底线。
+`look`/`drive` 的 2 s 中继看门狗：nshm 在非零 `drive` 期间自己按 ≤2 s 续期；松手或窗口失焦发 `stop`。固件 10 s 仍是底线。
 
 后台：Linux v1 不考虑最小化保活。窗口关闭 = `disconnect`。
 
@@ -239,7 +239,7 @@ nsh 进程是 **唯一** hop 对端，没有 WebRTC peer 计数。nshm 维护与
 - 顶栏：设备名、连接点（`Online` / `Connecting` / `Offline`）、host/IP/RSSI 摘要、设置弹层（host 输入与连接/断开）。
 - 预览是主内容，和操作条共用一张卡片：`LiveJpeg` 占满卡片上半。直播操作条：Mute / Snapshot（主按钮）/ 按住 PTT，不盖住画面。状态角标仍浮在画面上。拍照中在画面上显示「Capturing…」，直播 DMA 停。
 - 宽屏（≥ 860 pt）：左预览卡片、右 380 pt 控制栏。窄屏：画面在卡片上半（高度不超过屏高 46%），操作条贴在画面下沿，控制栏在卡片下方并自行滚动。控制栏与预览互不覆盖。直播和快照都 `contain`：比例不一致时留黑边，不裁画面。
-- 控制栏分段：`Pose`（偏航/俯仰滑条、Look/Home/Stop、按住 D-pad 驱动两轴）、`Light`（RGB 滑条、色块预设、Apply）、`Info`（Wi-Fi、信号、电量、姿态、相机/音频、UDP、uptime）。
+- 控制栏分段：`Pose`（偏航/俯仰滑条、Look/Home/Stop、按住 ◀▶ 驱动偏航速度、▲▼ 步进绝对俯仰）、`Light`（RGB 滑条、色块预设、Apply）、`Info`（Wi-Fi、信号、电量、姿态、相机/音频、UDP、uptime）。
 - 快照 VGA 结果替换卡片上半的画面（`StillJpeg`，同样 `contain`，角标 `Still`）。下方操作条：Copy / Save / Close，不再盖一层。Copy 走 nshm `Still.copy`（系统剪贴板图像，GDK texture）。Save 走 nshm `Still.save`：系统保存对话框，用户选路径后 Rust 写原始 JPEG；取消为 `null`，不写盘。建议文件名 `stackchan-YYYYMMDD-HHMMSS.jpg`。不显示文件大小。
 
 必须有：
@@ -303,7 +303,7 @@ CLI 不改成直连 hop。
 4. **`Session`**（已提交）：connect / 命令 / health。无画面也能 `look`。
 5. **`LiveJpeg` + `media` 消费者**（已提交）。
 6. **`PcmIo` + PTT**（已提交，Linux cpal）。
-7. **TSX 控制面**（本步）：滑条、spin、RGB、快照、host 设置。
+7. **TSX 控制面**（本步）：滑条、drive、RGB、快照、host 设置。
 8. Android（另开）：权限、PcmIo、rgba 评估。
 
 每步可运行：2 之后 debug `serve` 不能坏；4 之后无预览也能转头。
@@ -318,7 +318,7 @@ CLI 不改成直连 hop。
 | 互踢 | nsh 与 `serve` 先后启动，后者占会话，前者 `health` 变空 |
 | 画面 | `LiveJpeg` 动；限速时控制仍通 |
 | 快照 | VGA JPEG，拍完直播恢复 |
-| 姿态 | 同 §16 夹角与 spin 停 |
+| 姿态 | 同 §16 夹角与 drive 停 |
 | 关窗 | 进程退出后设备停头、深空闲 |
 | PTT | 喇叭有声；松手静音；上行在 PTT 时静 |
 

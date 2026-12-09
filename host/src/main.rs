@@ -43,9 +43,9 @@ enum Command {
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         url: String,
     },
-    Spin {
+    Drive {
         yaw_vel: i16,
-        pitch_vel: Option<i16>,
+        pitch: f32,
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         url: String,
     },
@@ -114,7 +114,7 @@ async fn serve(device_host: String, bind: String) -> Result<()> {
         Arc::new(AtomicBool::new(false)),
     ));
     tokio::spawn(rtc::media_pump(device, Arc::clone(&media)));
-    tokio::spawn(http::spin_watchdog(Arc::clone(&app)));
+    tokio::spawn(http::drive_watchdog(Arc::clone(&app)));
     tokio::spawn(http::media_watchdog(Arc::clone(&app)));
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
@@ -145,16 +145,16 @@ fn cli_run(command: Command) -> Result<()> {
                 "speed": speed.unwrap_or(500)
             })),
         ),
-        Command::Spin {
+        Command::Drive {
             yaw_vel,
-            pitch_vel,
+            pitch,
             url,
         } => print_json(
-            &format!("{url}/v1/motion/spin"),
+            &format!("{url}/v1/motion/drive"),
             "POST",
             Some(serde_json::json!({
                 "yaw_vel": yaw_vel,
-                "pitch_vel": pitch_vel.unwrap_or(0)
+                "pitch_deg": pitch
             })),
         ),
         Command::Stop { url } => print_json(&format!("{url}/v1/motion/stop"), "POST", None),

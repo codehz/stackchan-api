@@ -22,15 +22,36 @@ use crate::rtc::MediaHub;
 
 const VIEWER: &str = include_str!("viewer.html");
 const MEDIA_GRACE: Duration = Duration::from_secs(10);
+/// Minimum spacing between drive commands sent to the device. Joystick pointer
+/// events arrive faster than the SCS bus plus hop round trip can retire.
+const DRIVE_INTERVAL: Duration = Duration::from_millis(50);
+/// A yaw drive not refreshed for this long is stopped by the relay; the
+/// firmware 10 s watchdog stays the backstop.
+const DRIVE_STALE: Duration = Duration::from_secs(2);
 
 pub struct App {
     pub device: Device,
     pub media: Arc<MediaHub>,
     pub ptt: Arc<AtomicBool>,
-    pub last_spin: Mutex<Option<Instant>>,
+    drive: Mutex<DriveGate>,
     snapshot_holds: AtomicUsize,
     capture_holds: AtomicUsize,
     media_state: Mutex<MediaState>,
+}
+
+#[derive(Clone, Copy)]
+struct DriveCmd {
+    yaw_vel: i16,
+    pitch_deg: f32,
+}
+
+struct DriveGate {
+    /// When the last drive datagram was sent; `None` after look/stop/home.
+    last_sent: Option<Instant>,
+    /// Last yaw velocity sent, so a release always bypasses the rate limit.
+    yaw_vel: i16,
+    /// Latest value that arrived inside the interval; sent on a later tick.
+    pending: Option<DriveCmd>,
 }
 
 struct MediaState {
@@ -47,7 +68,11 @@ impl App {
             device,
             media,
             ptt,
-            last_spin: Mutex::new(None),
+            drive: Mutex::new(DriveGate {
+                last_sent: None,
+                yaw_vel: 0,
+                pending: None,
+            }),
             snapshot_holds: AtomicUsize::new(0),
             capture_holds: AtomicUsize::new(0),
             media_state: Mutex::new(MediaState {
@@ -143,6 +168,14 @@ impl App {
     async fn camera_on(&self) -> bool {
         self.media_state.lock().await.camera
     }
+
+    /// Drop any pending joystick drive; an absolute pose or stop supersedes it.
+    async fn clear_drive(&self) {
+        let mut gate = self.drive.lock().await;
+        gate.last_sent = None;
+        gate.yaw_vel = 0;
+        gate.pending = None;
+    }
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -151,7 +184,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/camera/snapshot", get(snapshot))
         .route("/v1/motion/look", post(look))
-        .route("/v1/motion/spin", post(spin))
+        .route("/v1/motion/drive", post(drive))
         .route("/v1/motion/stop", post(stop))
         .route("/v1/motion/home", post(home))
         .route("/v1/rgb", put(rgb))
@@ -357,7 +390,7 @@ struct LookBody {
 }
 
 async fn look(State(app): State<Arc<App>>, Json(body): Json<LookBody>) -> Response {
-    *app.last_spin.lock().await = None;
+    app.clear_drive().await;
     forward_pose(
         app.device
             .look(body.yaw_deg, body.pitch_deg, body.speed)
@@ -366,28 +399,51 @@ async fn look(State(app): State<Arc<App>>, Json(body): Json<LookBody>) -> Respon
 }
 
 #[derive(Deserialize)]
-struct SpinBody {
+struct DriveBody {
     yaw_vel: i16,
-    #[serde(default)]
-    pitch_vel: i16,
+    pitch_deg: f32,
 }
 
-async fn spin(State(app): State<Arc<App>>, Json(body): Json<SpinBody>) -> Response {
-    if body.yaw_vel == 0 && body.pitch_vel == 0 {
-        *app.last_spin.lock().await = None;
-    } else {
-        *app.last_spin.lock().await = Some(Instant::now());
+/// Yaw velocity plus an absolute pitch target. Pointer events can arrive per
+/// frame, so at most one datagram is sent per [`DRIVE_INTERVAL`]; a release
+/// (`yaw_vel == 0` after a non-zero drive) always goes through so the head
+/// cannot keep turning after the pointer is up.
+async fn drive(State(app): State<Arc<App>>, Json(body): Json<DriveBody>) -> Response {
+    let now = Instant::now();
+    let cmd = DriveCmd {
+        yaw_vel: body.yaw_vel,
+        pitch_deg: body.pitch_deg,
+    };
+    let mut gate = app.drive.lock().await;
+    gate.pending = Some(cmd);
+    let release = cmd.yaw_vel == 0 && gate.yaw_vel != 0;
+    if !release
+        && gate
+            .last_sent
+            .is_some_and(|at| now.duration_since(at) < DRIVE_INTERVAL)
+    {
+        return no_store(
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({ "ok": true, "coalesced": true })),
+            )
+                .into_response(),
+        );
     }
-    forward_pose(app.device.spin(body.yaw_vel, body.pitch_vel).await)
+    let cmd = gate.pending.take().expect("set above");
+    gate.last_sent = Some(now);
+    gate.yaw_vel = cmd.yaw_vel;
+    drop(gate);
+    forward_pose(app.device.drive(cmd.yaw_vel, cmd.pitch_deg).await)
 }
 
 async fn stop(State(app): State<Arc<App>>) -> Response {
-    *app.last_spin.lock().await = None;
+    app.clear_drive().await;
     forward_pose(app.device.stop().await)
 }
 
 async fn home(State(app): State<Arc<App>>) -> Response {
-    *app.last_spin.lock().await = None;
+    app.clear_drive().await;
     forward_pose(app.device.home().await)
 }
 
@@ -592,18 +648,42 @@ fn no_store(mut response: Response) -> Response {
     response
 }
 
-pub async fn spin_watchdog(app: Arc<App>) {
+pub async fn drive_watchdog(app: Arc<App>) {
     loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let stale = {
-            let guard = app.last_spin.lock().await;
-            guard
-                .map(|started| started.elapsed() > Duration::from_secs(2))
-                .unwrap_or(false)
+        tokio::time::sleep(DRIVE_INTERVAL).await;
+        let now = Instant::now();
+        let action = {
+            let mut gate = app.drive.lock().await;
+            if gate.yaw_vel != 0
+                && gate
+                    .last_sent
+                    .is_some_and(|at| now.duration_since(at) > DRIVE_STALE)
+            {
+                gate.last_sent = None;
+                gate.yaw_vel = 0;
+                gate.pending = None;
+                Some(None)
+            } else if gate.pending.is_some()
+                && !gate
+                    .last_sent
+                    .is_some_and(|at| now.duration_since(at) < DRIVE_INTERVAL)
+            {
+                let cmd = gate.pending.take().expect("checked above");
+                gate.last_sent = Some(now);
+                gate.yaw_vel = cmd.yaw_vel;
+                Some(Some(cmd))
+            } else {
+                None
+            }
         };
-        if stale {
-            *app.last_spin.lock().await = None;
-            let _ = app.device.stop().await;
+        match action {
+            Some(Some(cmd)) => {
+                let _ = app.device.drive(cmd.yaw_vel, cmd.pitch_deg).await;
+            }
+            Some(None) => {
+                let _ = app.device.stop().await;
+            }
+            None => {}
         }
     }
 }

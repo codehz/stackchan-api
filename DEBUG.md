@@ -57,7 +57,7 @@ motion: servos ready yaw=0.3 pitch=45.3
 stackchan 0.1.0 starting on ESP32-S3 (reset: Some(CoreSw))
 wifi: no credentials
 wifi: idle until credentials are set
-serial: wifi show|set|clear, camera sleep|test, servo read|cycle [ms], look <yaw> <pitch> [speed], spin <yaw_vel> [pitch_vel], stop, home, pose, reboot
+serial: wifi show|set|clear, camera sleep|test, servo read|cycle [ms], look <yaw> <pitch> [speed], drive <yaw_vel> <pitch>, stop, home, pose, reboot
 ip=none yaw=0.3 pitch=45.3 spinning=false batt=97%
 ```
 

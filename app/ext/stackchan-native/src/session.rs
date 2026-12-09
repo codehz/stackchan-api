@@ -1,7 +1,7 @@
 //! Hop `Session`: connect, commands, health, media consumers.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU32, Ordering};
 use std::time::Duration;
 
 use nsh_core::prelude::*;
@@ -15,7 +15,7 @@ use crate::runtime::{on_link, runtime};
 
 const DEFAULT_HOST: &str = "stackchan.local";
 const CONNECT_WAIT: Duration = Duration::from_secs(8);
-const SPIN_REFRESH: Duration = Duration::from_millis(800);
+const DRIVE_REFRESH: Duration = Duration::from_millis(800);
 
 thread_local! {
     static ACTIVE_MEDIA: std::cell::RefCell<Option<Arc<MediaCtl>>> =
@@ -37,8 +37,8 @@ pub struct Session {
     on_health: Option<Callback<Option<Health>>>,
     last_health: Option<Health>,
     pumping: bool,
-    spin_yaw: Arc<AtomicI16>,
-    spin_pitch: Arc<AtomicI16>,
+    drive_yaw: Arc<AtomicI16>,
+    drive_pitch: Arc<AtomicU32>,
     pumps_stop: Arc<AtomicBool>,
     media: Arc<MediaCtl>,
 }
@@ -54,8 +54,8 @@ impl Session {
             on_health: None,
             last_health: None,
             pumping: false,
-            spin_yaw: Arc::new(AtomicI16::new(0)),
-            spin_pitch: Arc::new(AtomicI16::new(0)),
+            drive_yaw: Arc::new(AtomicI16::new(0)),
+            drive_pitch: Arc::new(AtomicU32::new(45.0f32.to_bits())),
             pumps_stop: Arc::new(AtomicBool::new(true)),
             media,
         }
@@ -76,22 +76,24 @@ impl Session {
 
         this.with_mut(|session| {
             session.pumps_stop.store(false, Ordering::Release);
-            session.spin_yaw.store(0, Ordering::Release);
-            session.spin_pitch.store(0, Ordering::Release);
-            let spin_yaw = Arc::clone(&session.spin_yaw);
-            let spin_pitch = Arc::clone(&session.spin_pitch);
+            session.drive_yaw.store(0, Ordering::Release);
+            session
+                .drive_pitch
+                .store(45.0f32.to_bits(), Ordering::Release);
+            let drive_yaw = Arc::clone(&session.drive_yaw);
+            let drive_pitch = Arc::clone(&session.drive_pitch);
             let pumps_stop = Arc::clone(&session.pumps_stop);
             let watchdog = device.clone();
             runtime().spawn(async move {
                 loop {
-                    tokio::time::sleep(SPIN_REFRESH).await;
+                    tokio::time::sleep(DRIVE_REFRESH).await;
                     if pumps_stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let yaw = spin_yaw.load(Ordering::Relaxed);
-                    let pitch = spin_pitch.load(Ordering::Relaxed);
-                    if yaw != 0 || pitch != 0 {
-                        let _ = watchdog.spin(yaw, pitch).await;
+                    let yaw = drive_yaw.load(Ordering::Relaxed);
+                    if yaw != 0 {
+                        let pitch = f32::from_bits(drive_pitch.load(Ordering::Relaxed));
+                        let _ = watchdog.drive(yaw, pitch).await;
                     }
                 }
             });
@@ -140,46 +142,39 @@ impl Session {
         speed: Option<u16>,
     ) -> Result<Pose, JsError> {
         let device = require_device(&this)?;
-        this.with(|session| {
-            session.spin_yaw.store(0, Ordering::Release);
-            session.spin_pitch.store(0, Ordering::Release);
-        });
+        this.with(|session| session.drive_yaw.store(0, Ordering::Release));
         on_link(async move { pose_reply(device.look(yaw_deg, pitch_deg, speed).await) }).await
     }
 
-    /// Velocity drive. Each axis `-1000..=1000`; omitted pitch is 0.
-    /// Non-zero is refreshed every 800 ms until `stop` / `home` / `look` / disconnect.
-    pub async fn spin(
+    /// Continuous yaw velocity plus an absolute pitch target.
+    /// Non-zero yaw is refreshed every 800 ms until `stop` / `home` / `look` /
+    /// disconnect.
+    pub async fn drive(
         this: Instance<Self>,
         yaw_vel: i16,
-        pitch_vel: Option<i16>,
+        pitch_deg: f32,
     ) -> Result<Pose, JsError> {
         let device = require_device(&this)?;
-        let pitch_vel = pitch_vel.unwrap_or(0);
         this.with(|session| {
-            session.spin_yaw.store(yaw_vel, Ordering::Release);
-            session.spin_pitch.store(pitch_vel, Ordering::Release);
+            session.drive_yaw.store(yaw_vel, Ordering::Release);
+            session
+                .drive_pitch
+                .store(pitch_deg.to_bits(), Ordering::Release);
         });
-        on_link(async move { pose_reply(device.spin(yaw_vel, pitch_vel).await) }).await
+        on_link(async move { pose_reply(device.drive(yaw_vel, pitch_deg).await) }).await
     }
 
     /// Stop yaw PWM and pitch slew.
     pub async fn stop(this: Instance<Self>) -> Result<Pose, JsError> {
         let device = require_device(&this)?;
-        this.with(|session| {
-            session.spin_yaw.store(0, Ordering::Release);
-            session.spin_pitch.store(0, Ordering::Release);
-        });
+        this.with(|session| session.drive_yaw.store(0, Ordering::Release));
         on_link(async move { pose_reply(device.stop().await) }).await
     }
 
     /// `look(0, 45)`.
     pub async fn home(this: Instance<Self>) -> Result<Pose, JsError> {
         let device = require_device(&this)?;
-        this.with(|session| {
-            session.spin_yaw.store(0, Ordering::Release);
-            session.spin_pitch.store(0, Ordering::Release);
-        });
+        this.with(|session| session.drive_yaw.store(0, Ordering::Release));
         on_link(async move { pose_reply(device.home().await) }).await
     }
 
@@ -209,8 +204,7 @@ impl Session {
 
 impl Session {
     fn disconnect_inner(&mut self) {
-        self.spin_yaw.store(0, Ordering::Release);
-        self.spin_pitch.store(0, Ordering::Release);
+        self.drive_yaw.store(0, Ordering::Release);
         self.pumps_stop.store(true, Ordering::Release);
         self.media.detach();
         self.last_health = None;

@@ -37,8 +37,8 @@ NSH app        --nshm stackchan-native-->         stackchan-link UDP :3232-->  f
 **Invariants to keep:**
 
 - Angles at the API edge are degrees; firmware converts to servo raw (`raw = zero + deg * 3.2`). Clamp yaw `[−128, 128]`, pitch `[5, 85]`. Out-of-range `look` still `ok: true` with clamped `pose`.
-- `home` is `look(0, 45)`, not a zero-point rewrite. Pitch never PWM-spins; continuous pitch is position-mode slew toward 5°/85°.
-- `spin` is two-axis velocity (`yaw_vel`, `pitch_vel`, each −1000…1000). Non-zero on either axis needs a refresh within 10 s (firmware watchdog) and 2 s (host watchdog). 10 s without control UDP, or Wi-Fi drop → `stop` + PTT off.
+- `home` is `look(0, 45)`, not a zero-point rewrite. Pitch never PWM-spins; `drive` slews it in position mode to the requested absolute angle, clamped to 5°–85°.
+- `drive` is yaw PWM velocity (−1000…1000) plus an absolute pitch target (5°–85°, position mode). Non-zero `yaw_vel` needs a refresh within 10 s (firmware watchdog) and 2 s (host watchdog); `yaw_vel = 0` stops yaw only and pitch stays at its target. `stop` also halts pitch at the present angle. 10 s without control UDP, or Wi-Fi drop → `stop` + PTT off.
 - Last writer wins; no control lock.
 - `bsp` must not import protocol types. Host depends on `stackchan-link` + `stackchan-proto`, never the firmware crate. In-firmware callers of motion/camera/audio must use the same functions as `link`, not loop through the hop.
 
@@ -48,7 +48,7 @@ NSH app        --nshm stackchan-native-->         stackchan-link UDP :3232-->  f
 |---|---|
 | `firmware/stackchan/src/bin/main.rs` | Bring-up order and task spawn |
 | `firmware/stackchan/src/bsp/` | CoreS3 rails, pin groups, PY32 servo power, LCD, shared I2C, RGB |
-| `firmware/stackchan/src/motion/` | SCS0009 yaw/pitch, clamp, PWM spin, bus recover |
+| `firmware/stackchan/src/motion/` | SCS0009 yaw/pitch, clamp, PWM drive, bus recover |
 | `firmware/stackchan/src/camera/` | GC0308, SRAM bounce DMA, RGB565→JPEG slot |
 | `firmware/stackchan/src/audio/` | ES7210 + AW88298, 16 kHz PCM, PTT |
 | `firmware/stackchan/src/link/` | UDP `SCN1` binary control + media, command dispatch |
@@ -93,7 +93,7 @@ cargo run --release --manifest-path host/Cargo.toml -- look 0 45
 cargo run --release --manifest-path host/Cargo.toml -- snapshot -o x.jpg
 ```
 
-**Serial (device, not relay):** `wifi show|set <ssid> <password>|clear`, `camera sleep|test`, `servo read|cycle [ms]`, `look`, `spin`, `stop`, `home`, `pose`, `reboot`. `wifi set` stores only (`saved; reboot to apply`); never log the password. `camera test` times sleep→first JPEG; `servo cycle` drops VM EN and logs every read window until the SCS0009 answer (boot is ~680 ms past the latch).
+**Serial (device, not relay):** `wifi show|set <ssid> <password>|clear`, `camera sleep|test`, `servo read|cycle [ms]`, `look`, `drive`, `stop`, `home`, `pose`, `reboot`. `wifi set` stores only (`saved; reboot to apply`); never log the password. `camera test` times sleep→first JPEG; `servo cycle` drops VM EN and logs every read window until the SCS0009 answer (boot is ~680 ms past the latch).
 
 **NSH client** (Linux GTK; `Session` dials hop directly):
 
@@ -145,7 +145,7 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. The hop is binary (no serde
 4. `dispatch` arm in `firmware/stackchan/src/link/dispatch.rs` (fields are already present; no defaults).
 5. If user-visible, update `docs/DESIGN.md` (§6). NSH `Session` later.
 
-**Adding HTTP only:** route in `router()`, `#[derive(Deserialize)]` body, `State<Arc<App>>`. `spin` must stamp `last_spin`; `stop`/`home` clear it.
+**Adding HTTP only:** route in `router()`, `#[derive(Deserialize)]` body, `State<Arc<App>>`. `drive` must update the 50 ms rate gate; `look`/`stop`/`home` clear it.
 
 **Do not:**
 - Queue JPEG/PCM when UDP/sockets back up (`try_send` / drop).
@@ -163,9 +163,9 @@ Rust `snake_case` / `CamelCase` / `SCREAMING_SNAKE`. The hop is binary (no serde
 | `docs/DESIGN.md` | Topology, hop, HTTP, motion, failure table |
 | `docs/NSH-APP.md` | NSH mixed client |
 | `DEBUG.md` | espup, udev, flash, `RUSTUP_TOOLCHAIN` pitfalls |
-| `crates/stackchan-proto/src/lib.rs` | Ports 3232, `CONTROL_VERSION=2`, `CONTROL_MAX_PAYLOAD=65`, `UDP_MAX_PAYLOAD=1200`, `PCM_BYTES=640`, `MAGIC=SCN1` |
+| `crates/stackchan-proto/src/lib.rs` | Ports 3232, `CONTROL_VERSION=3`, `CONTROL_MAX_PAYLOAD=65`, `UDP_MAX_PAYLOAD=1200`, `PCM_BYTES=640`, `MAGIC=SCN1` |
 | `crates/stackchan-link/src/lib.rs` | `Device` hop client |
-| `host/src/main.rs` | clap: `serve`, `health`, `look`, `spin`, `stop`, `home`, `rgb`, `snapshot` |
+| `host/src/main.rs` | clap: `serve`, `health`, `look`, `drive`, `stop`, `home`, `rgb`, `snapshot` |
 | `host/src/http.rs` | `/`, `/v1/health`, `/v1/camera/snapshot`, `/v1/motion/*`, `/v1/rgb`, `/v1/audio/ptt`, `/v1/webrtc/offer` |
 | `host/src/viewer.html` | Embedded at compile time (`include_str!`) |
 | `app/nsh.json` | NSH mixed app; nshm path `ext/stackchan-native` |
@@ -196,4 +196,4 @@ nsh check app
 
 Do not `cargo test` inside `firmware/stackchan` (Xtensa target + flash runner). After firmware edits: `source ~/export-esp.sh && cargo build --release` in that directory.
 
-On-device checks (no CI) are the table in `docs/DESIGN.md` §16: provision, mDNS, snapshot, WebRTC, pose clamp, spin auto-stop, second `serve` takeover, PTT, RGB, USB flash path in `DEBUG.md`.
+On-device checks (no CI) are the table in `docs/DESIGN.md` §16: provision, mDNS, snapshot, WebRTC, pose clamp, drive auto-stop, second `serve` takeover, PTT, RGB, USB flash path in `DEBUG.md`.
