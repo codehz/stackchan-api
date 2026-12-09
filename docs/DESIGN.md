@@ -588,7 +588,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 - **无标定**：若机械零点偏了，`home` 不正对。接受。
 - **明文麦克风**：局域网内能打到中继的人可听。接受。
 - **GC0308 park 后 SCCB**：停 DMA 1–2 min 后从机 NACK，直到 AXP `LDO_ONOFF` 被重写（背光+ALDO3）。enable 自己做这次写入；hello **不开**相机。失败仍只脉冲一次 ALDO3。
-- **编解码器寄存器睡眠（推迟）**：ES7210 CLOCK_OFF / AW88298 PWDN 把共享 I2S TX 打成欠载循环。现行只停 PCM 上行，时钟与芯片保持。
+- **编解码器睡眠**：对仍在跑的 I2S TX 写 ES7210 CLOCK_OFF / AW88298 PWDN 会欠载循环。`audio=false` 先停 TX/RX DMA，再 I2SEN=0 + ES7210 reset（不做 PWDN）。`audio=true` 先恢复时钟再 init。
 - **舵机 VM EN**：机械上断电不垂头；重上电后 goal 丢失，hello 后 `look` 上次姿态，角度允许和断电前有偏移。
 - **Wi-Fi 省电 / AMPDU**：STA 必须在 `esp_wifi_start` 后再关 Power Save；与 GL-MT3000 组合时关闭 AMPDU RX/TX，否则大帧/突发仍会丢。这与传输层无关，link 替换后仍要保持。
 
@@ -644,7 +644,7 @@ JPEG 来源（实现：GC0308 YUV422 → 软件 baseline JPEG，快照 4:2:0）�
 | 字段 | true | false |
 |---|---|---|
 | `camera` | 核 1 DMA+JPEG、UDP JPEG（ALDO3 保持） | 停 DMA/JPEG |
-| `audio` | PCM UDP 上行 | 停上行；I2S TX 静音时钟与编解码器保持 |
+| `audio` | PCM UDP 上行；I2S 时钟 + 编解码器 | 停上行与 I2S DMA；ES7210 reset、AW88298 I2SEN=0 |
 
 默认（`hello` 之后、尚未 `media`）：两轨都关。旧中继不发 `media` 则永远无画面——hop 私有，固件与 `host/` 必须一起更新。
 

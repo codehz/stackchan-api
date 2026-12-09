@@ -60,6 +60,8 @@ const AW_LEDMODE_P0: u8 = 0x12;
 const AW_LEDMODE_P1: u8 = 0x13;
 
 const AW_P0_OUTPUT: u8 = 0b0000_0111;
+const AW_P0_AW88298_EN: u8 = 1 << 2;
+
 const AW_P1_OUTPUT: u8 = 0b1000_1111;
 const AW_P1_LCD_RESET: u8 = 0b1000_0001;
 const AW_P0_DIR: u8 = 0b0001_1000;
@@ -215,6 +217,13 @@ pub(crate) fn rmw_bit(
     i2c.write(address, &[register, value[0]])
 }
 
+/// AW9523 P0_2, M5Unified speaker path (`_core_s3_aw9523_bit(0x02, 0x04)`).
+pub(crate) fn set_aw88298_enable(
+    i2c: &mut BoardI2c,
+    on: bool,
+) -> Result<(), esp_hal::i2c::master::Error> {
+    rmw_bit(i2c, AW9523_ADDRESS, AW_OUTPUT_P0, AW_P0_AW88298_EN, on)
+}
 /// Battery voltage in millivolts from the AXP2101 ADC (14-bit, mV).
 pub fn battery_mv(i2c: &mut BoardI2c) -> Result<u16, esp_hal::i2c::master::Error> {
     let mut adc = [0u8; 2];

@@ -3,13 +3,14 @@
 //! I2S0 runs at 16 kHz, 16-bit stereo with a 4.096 MHz MCLK (256 × fs).
 //! ESP32-S3 TX/RX have separate BCLK/WS; CoreS3 shares one bus, so TX drives
 //! the pins and RX slaves via `signal_loopback`. TX streams so BCLK/WS never
-//! stop; RX is one-shot 20 ms frames. Mic is downmixed to mono PCM16;
+//! stop while audio is wanted; `audio=false` parks DMA then sleeps the codecs.
+//! RX is one-shot 20 ms frames. Mic is downmixed to mono PCM16;
 //! the speaker duplicates mono into both slots. Uplink is muted while PTT is
 //! on. ES7210 SDP `0x11` must be 16-bit I2S (`0x60`).
-//! One-shot RX still glitches sample 0 of most frames; `rx_loop` replaces it.
+//! One-shot RX still glitches sample 0 of most frames; `rx_until_park` replaces it.
 //! Speaker TX must not loop a 20 ms PCM frame: that double-plays transients.
-//! Stream TX raises `TotalEof` (HAL error) if descriptors run out; `tx_loop`
-//! must keep ≥40 ms queued and must not block waiting for hop PCM while DMA
+//! Stream TX raises `TotalEof` (HAL error) if descriptors run out; TX must
+//! keep ≥40 ms queued and must not block waiting for hop PCM while DMA
 //! is already low.
 
 mod codecs;
@@ -19,16 +20,18 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::{Channel, TryReceiveError};
+use embassy_sync::mutex::Mutex as AsyncMutex;
 use embassy_sync::pubsub::PubSubChannel;
+use embassy_sync::watch::{Receiver, Watch};
 use embassy_time::{Duration, Timer};
 use esp_hal::Async;
 use esp_hal::delay::Delay;
 use esp_hal::dma::{DmaRxBuf, DmaTxStreamBuf};
 use esp_hal::i2s::master::{
-    Channels, DataFormat, I2s, I2sRxDmaTransfer, I2sTxDmaTransfer, TdmConfig,
+    Channels, DataFormat, I2s, I2sRx, I2sRxDmaTransfer, I2sTx, I2sTxDmaTransfer, TdmConfig,
 };
 use esp_hal::time::Rate;
 use esp_hal::{dma_rx_buffer, dma_tx_stream_buffer};
@@ -48,9 +51,15 @@ const TX_CHUNK_BYTES: usize = STEREO_CHUNK_BYTES / 4;
 /// Pad silence only when queued audio drops below this. Above it, wait for hop
 /// PCM so a late 20 ms frame does not insert a gap.
 const TX_WATERMARK_BYTES: usize = STEREO_CHUNK_BYTES * 2;
+const DMA_PARK_TIMEOUT: Duration = Duration::from_millis(500);
+const CODEC_CLOCK_SETTLE: Duration = Duration::from_millis(30);
 
 type RxTransfer = I2sRxDmaTransfer<'static, Async, DmaRxBuf>;
 type TxTransfer = I2sTxDmaTransfer<'static, Async, DmaTxStreamBuf>;
+type DmaCmd = Watch<CriticalSectionRawMutex, bool, 2>;
+type DmaCmdRx = Receiver<'static, CriticalSectionRawMutex, bool, 2>;
+type UplinkPub =
+    embassy_sync::pubsub::Publisher<'static, CriticalSectionRawMutex, [u8; CHUNK_BYTES], 8, 4, 1>;
 
 pub struct Audio {
     first_rx: RxTransfer,
@@ -63,6 +72,9 @@ static DOWNLINK: Channel<CriticalSectionRawMutex, [u8; CHUNK_BYTES], 4> = Channe
 static PTT_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static AUDIO_READY: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(false);
+static DMA_PARKED: AtomicBool = AtomicBool::new(false);
+static DMA_CMD: DmaCmd = Watch::new();
+static GATE: AsyncMutex<CriticalSectionRawMutex, ()> = AsyncMutex::new(());
 
 pub fn ready() -> bool {
     AUDIO_READY.load(Ordering::Acquire)
@@ -161,19 +173,21 @@ pub fn init_codecs(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), CodecErr
 }
 
 pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
+    let _guard = GATE.lock().await;
     if on {
         if WANTED.load(Ordering::Acquire) {
             return Ok(());
         }
-        if AUDIO_READY.load(Ordering::Acquire) {
-            WANTED.store(true, Ordering::Release);
-            crate::hud::set_audio_power(true);
-            return Ok(());
+        DMA_CMD.sender().send(true);
+        if !wait_dma_parked(false).await {
+            println!("audio: DMA resume timed out");
+            return Err("audio");
         }
+        Timer::after(CODEC_CLOCK_SETTLE).await;
         let result = crate::bsp::i2c::with_i2c(|i2c| {
             let mut delay = Delay::new();
-            codecs::init_es7210(i2c, &mut delay)?;
             codecs::init_aw88298(i2c, &mut delay)?;
+            codecs::init_es7210(i2c, &mut delay)?;
             Ok::<(), CodecError>(())
         })
         .await;
@@ -185,14 +199,44 @@ pub async fn set_enabled(on: bool) -> Result<(), &'static str> {
                 crate::hud::set_audio_power(true);
                 Ok(())
             }
-            _ => Err("audio"),
+            _ => {
+                println!("audio: codec wake failed");
+                DMA_CMD.sender().send(false);
+                let _ = wait_dma_parked(true).await;
+                Err("audio")
+            }
         }
     } else {
         WANTED.store(false, Ordering::Release);
-        // Shared I2S: do not clock-gate ES7210/AW88298 or TX DMA dies.
+        force_ptt_off();
         crate::hud::set_audio_power(false);
+        crate::hud::set_mic(false);
+        if DMA_PARKED.load(Ordering::Acquire) && !AUDIO_READY.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        DMA_CMD.sender().send(false);
+        if !wait_dma_parked(true).await {
+            println!("audio: DMA park timed out");
+            return Ok(());
+        }
+        let slept = crate::bsp::i2c::with_i2c(codecs::sleep_codecs).await;
+        match slept {
+            Ok(Ok(())) => AUDIO_READY.store(false, Ordering::Release),
+            Ok(Err(error)) => println!("audio: codec sleep failed: {error:?}"),
+            Err(_) => println!("audio: codec sleep i2c unavailable"),
+        }
         Ok(())
     }
+}
+
+async fn wait_dma_parked(parked: bool) -> bool {
+    embassy_time::with_timeout(DMA_PARK_TIMEOUT, async {
+        while DMA_PARKED.load(Ordering::Acquire) != parked {
+            Timer::after(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 /// Keeps the audio future out of embassy's `Send` requirement, like HTTP.
@@ -212,60 +256,106 @@ pub fn spawn(spawner: &embassy_executor::Spawner, audio: Audio) {
 }
 
 async fn run(audio: Audio) {
-    let Audio { first_rx, first_tx } = audio;
     let publisher = UPLINK.publisher().expect("uplink publisher slot");
-    let (_, _) =
-        embassy_futures::join::join(rx_loop(first_rx, &publisher), tx_loop(first_tx)).await;
-}
-
-async fn rx_loop(
-    first_transfer: RxTransfer,
-    publisher: &embassy_sync::pubsub::Publisher<
-        'static,
-        CriticalSectionRawMutex,
-        [u8; CHUNK_BYTES],
-        8,
-        4,
-        1,
-    >,
-) {
-    let mut transfer = first_transfer;
+    let mut rx_cmd = DMA_CMD.receiver().expect("audio DMA rx cmd");
+    let mut tx_cmd = DMA_CMD.receiver().expect("audio DMA tx cmd");
+    let mut rx_xfer = audio.first_rx;
+    let mut tx_xfer = audio.first_tx;
 
     loop {
-        let (result, i2s, buffer) = transfer.wait_async().await;
-        if result.is_err() {
-            println!("audio: RX DMA error");
-        }
-
-        if wanted() && !ptt_active() {
-            let stereo = buffer.as_slice();
-            let mut mono = [0u8; CHUNK_BYTES];
-            downmix(stereo, &mut mono);
-            // One-shot I2S RX corrupts the first stereo slot of most DMA buffers
-            // even when TX clocks keep running (`reset_rx` on each restart).
-            if CHUNK_BYTES >= 4 {
-                mono[0] = mono[2];
-                mono[1] = mono[3];
-            }
-            let _ = publisher.try_publish(mono);
-        }
-
-        transfer = match i2s.read(buffer) {
-            Ok(transfer) => transfer,
-            Err(_) => {
-                println!("audio: RX restart failed");
-                Timer::after(Duration::from_millis(50)).await;
-                return;
+        let rx = rx_until_park(rx_xfer, &publisher, &mut rx_cmd);
+        let tx = tx_until_park(tx_xfer, &mut tx_cmd);
+        let parked = match embassy_futures::join::join(rx, tx).await {
+            (Ok(rx), Ok(tx)) => Some((rx, tx)),
+            _ => {
+                DMA_CMD.sender().send(false);
+                None
             }
         };
+        let Some(((rx, rx_buf), (tx, mut tx_buf))) = parked else {
+            DMA_PARKED.store(true, Ordering::Release);
+            println!("audio: DMA stopped permanently");
+            core::future::pending::<()>().await;
+            return;
+        };
+        DMA_PARKED.store(true, Ordering::Release);
+        println!("audio: I2S parked");
+        let _ = rx_cmd.get_and(|on| *on).await;
+        tx_buf.push_with(|buf| {
+            buf.fill(0);
+            buf.len()
+        });
+        match (rx.read(rx_buf), tx.write(tx_buf)) {
+            (Ok(next_rx), Ok(next_tx)) => {
+                rx_xfer = next_rx;
+                tx_xfer = next_tx;
+                DMA_PARKED.store(false, Ordering::Release);
+                println!("audio: I2S running");
+            }
+            _ => {
+                println!("audio: DMA resume failed");
+                core::future::pending::<()>().await;
+                return;
+            }
+        }
     }
 }
 
-async fn tx_loop(mut transfer: TxTransfer) {
+async fn rx_until_park(
+    mut transfer: RxTransfer,
+    publisher: &UplinkPub,
+    cmd: &mut DmaCmdRx,
+) -> Result<(I2sRx<'static, Async>, DmaRxBuf), ()> {
+    loop {
+        if cmd.try_get() == Some(false) {
+            return Ok(transfer.stop());
+        }
+        match select(transfer.wait_for_done_async(), cmd.get_and(|on| !*on)).await {
+            Either::First(result) => {
+                if result.is_err() {
+                    println!("audio: RX DMA error");
+                }
+                let (i2s, buffer) = transfer.stop();
+                if wanted() && !ptt_active() {
+                    let stereo = buffer.as_slice();
+                    let mut mono = [0u8; CHUNK_BYTES];
+                    downmix(stereo, &mut mono);
+                    // One-shot I2S RX corrupts the first stereo slot of most DMA buffers
+                    // even when TX clocks keep running (`reset_rx` on each restart).
+                    if CHUNK_BYTES >= 4 {
+                        mono[0] = mono[2];
+                        mono[1] = mono[3];
+                    }
+                    let _ = publisher.try_publish(mono);
+                }
+                if cmd.try_get() == Some(false) {
+                    return Ok((i2s, buffer));
+                }
+                transfer = match i2s.read(buffer) {
+                    Ok(transfer) => transfer,
+                    Err(_) => {
+                        println!("audio: RX restart failed");
+                        DMA_CMD.sender().send(false);
+                        return Err(());
+                    }
+                };
+            }
+            Either::Second(_) => return Ok(transfer.stop()),
+        }
+    }
+}
+
+async fn tx_until_park(
+    mut transfer: TxTransfer,
+    cmd: &mut DmaCmdRx,
+) -> Result<(I2sTx<'static, Async>, DmaTxStreamBuf), ()> {
     let mut pending = Box::new([0u8; RX_FRAME_BYTES]);
     let mut off = 0usize;
     let mut len = 0usize;
     loop {
+        if cmd.try_get() == Some(false) {
+            return Ok(transfer.stop());
+        }
         if transfer.is_done() {
             match restart_tx(transfer) {
                 Ok(next) => {
@@ -274,7 +364,10 @@ async fn tx_loop(mut transfer: TxTransfer) {
                     len = 0;
                     continue;
                 }
-                Err(()) => return,
+                Err(()) => {
+                    DMA_CMD.sender().send(false);
+                    return Err(());
+                }
             }
         }
 
@@ -289,20 +382,29 @@ async fn tx_loop(mut transfer: TxTransfer) {
                         len = RX_FRAME_BYTES;
                     }
                     Err(_) if queued >= TX_WATERMARK_BYTES => {
-                        match select(DOWNLINK.receive(), transfer.wait_for_available_async()).await
+                        match select3(
+                            DOWNLINK.receive(),
+                            transfer.wait_for_available_async(),
+                            cmd.get_and(|on| !*on),
+                        )
+                        .await
                         {
-                            Either::First(mono) => {
+                            Either3::First(mono) => {
                                 mono_to_stereo(&mono, pending.as_mut());
                                 len = RX_FRAME_BYTES;
                             }
-                            Either::Second(Ok(())) => continue,
-                            Either::Second(Err(_)) => match restart_tx(transfer) {
+                            Either3::Second(Ok(())) => continue,
+                            Either3::Second(Err(_)) => match restart_tx(transfer) {
                                 Ok(next) => {
                                     transfer = next;
                                     continue;
                                 }
-                                Err(()) => return,
+                                Err(()) => {
+                                    DMA_CMD.sender().send(false);
+                                    return Err(());
+                                }
                             },
+                            Either3::Third(_) => return Ok(transfer.stop()),
                         }
                     }
                     Err(_) => {}
@@ -310,16 +412,21 @@ async fn tx_loop(mut transfer: TxTransfer) {
             }
             if len == 0 {
                 if transfer.available_bytes() == 0 {
-                    if transfer.wait_for_available_async().await.is_err() {
-                        match restart_tx(transfer) {
+                    match select(transfer.wait_for_available_async(), cmd.get_and(|on| !*on)).await
+                    {
+                        Either::First(Ok(())) => continue,
+                        Either::First(Err(_)) => match restart_tx(transfer) {
                             Ok(next) => {
                                 transfer = next;
                                 continue;
                             }
-                            Err(()) => return,
-                        }
+                            Err(()) => {
+                                DMA_CMD.sender().send(false);
+                                return Err(());
+                            }
+                        },
+                        Either::Second(_) => return Ok(transfer.stop()),
                     }
-                    continue;
                 }
                 pending[..TX_CHUNK_BYTES].fill(0);
                 len = TX_CHUNK_BYTES;
@@ -328,18 +435,22 @@ async fn tx_loop(mut transfer: TxTransfer) {
 
         let n = transfer.push(&pending[off..len]);
         if n == 0 {
-            if transfer.wait_for_available_async().await.is_err() {
-                match restart_tx(transfer) {
+            match select(transfer.wait_for_available_async(), cmd.get_and(|on| !*on)).await {
+                Either::First(Ok(())) => continue,
+                Either::First(Err(_)) => match restart_tx(transfer) {
                     Ok(next) => {
                         transfer = next;
                         off = 0;
                         len = 0;
                         continue;
                     }
-                    Err(()) => return,
-                }
+                    Err(()) => {
+                        DMA_CMD.sender().send(false);
+                        return Err(());
+                    }
+                },
+                Either::Second(_) => return Ok(transfer.stop()),
             }
-            continue;
         }
         off += n;
     }

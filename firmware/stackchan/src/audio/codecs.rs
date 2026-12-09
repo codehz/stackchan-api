@@ -63,6 +63,8 @@ pub fn init_es7210(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), CodecErr
 }
 
 pub fn init_aw88298(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), CodecError> {
+    crate::bsp::set_aw88298_enable(i2c, true)?;
+
     delay.delay_ms(5);
     let mut id = [0u8; 2];
     i2c.write_read(AW88298_ADDRESS, &[0x00], &mut id)?;
@@ -81,6 +83,17 @@ pub fn init_aw88298(i2c: &mut BoardI2c, delay: &mut Delay) -> Result<(), CodecEr
     write_reg16(i2c, AW88298_ADDRESS, 0x05, 0x0008)?; // unmuted
     write_reg16(i2c, AW88298_ADDRESS, 0x06, 0x34C3)?; // 0x14C3 | INPLEV (−6 dB)
     write_reg16(i2c, AW88298_ADDRESS, 0x0C, 0x1064)?; // VOL −6 dB, HOLDTH default
+    Ok(())
+}
+
+/// Park both codecs. Call only after I2S DMA has stopped.
+///
+/// AW88298: I2SEN=0, not PWDN (PWDN against a live TX underruns the shared
+/// bus). ES7210: chip reset, same as M5Unified mic-disable.
+pub fn sleep_codecs(i2c: &mut BoardI2c) -> Result<(), CodecError> {
+    write_reg16(i2c, AW88298_ADDRESS, 0x04, 0x4000)?; // I2SEN=0 AMPPD=0 PWDN=0
+    crate::bsp::set_aw88298_enable(i2c, false)?;
+    write_reg8(i2c, ES7210_ADDRESS, 0x00, 0xFF)?; // RESET_CTL
     Ok(())
 }
 
