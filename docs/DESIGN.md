@@ -398,9 +398,10 @@ stackchan-host rgb <r> <g> <b>
 stackchan-host snapshot [-o file.jpg]
 stackchan-host capture [-o file.wav] [--seconds 2]
 stackchan-host play [--kind sine] [--hz 1000] [--end-hz 4000] [--seconds 2] [--amplitude 0.2]
+stackchan-host wifi show|set <ssid> <password>|clear [--port /dev/ttyACM0]
 ```
 
-`serve` 必须在跑，CLI 子命令只打 `--url`，禁止再开一个 hop 会话（`hello` 会把 daemon 踢掉）。
+`serve` 必须在跑，CLI 子命令只打 `--url`，禁止再开一个 hop 会话（`hello` 会把 daemon 踢掉）。`wifi` 例外：它直接打开设备串口控制台，与 hop 无关，`serve` 可以继续运行。
 
 发现：`--device` 默认 `stackchan.local`，用 OS 解析器（Linux 需 Avahi/`nss-mdns`；macOS 自带；Windows 无 Bonjour 时用 IP）。
 
@@ -428,6 +429,19 @@ reboot
 - 无 `wifi set` 时设备不发 AP。
 
 串口同时周期性打印 `ip=... yaw=... pitch=...`（1 Hz 足够），与 HUD 同源。本地 `look`/`drive`/`stop`/`home`/`pose` 仍走串口，不经中继。
+
+host 提供上述命令的串口封装，不必进入 `espflash monitor`：
+
+```bash
+cargo run --release --manifest-path host/Cargo.toml -- wifi show
+cargo run --release --manifest-path host/Cargo.toml -- wifi set <ssid> <password> [--wait-ip 20]
+cargo run --release --manifest-path host/Cargo.toml -- wifi clear
+```
+
+- 不带 `--port` 时从 `/dev/ttyACM*`、`/dev/ttyUSB*` 自动选口。
+- `set`/`clear` 默认在写入成功后发 `reboot`；`set` 默认等 HUD 的 `ip=` 行再退出（`--wait-ip 0` 只重启，`--no-reboot` 只写不重启）。
+- 密码按行协议原样发送，可含内部空格，但不能有首尾空白；SSID 不能含空白（固件在第一个空格处切分）。
+- 串口独占：`espflash monitor` 开着时先退出。
 
 ---
 

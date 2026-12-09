@@ -203,6 +203,18 @@ cargo run --release --manifest-path host/Cargo.toml -- serve --device stackchan.
 cargo run --release --manifest-path host/Cargo.toml -- capture -o /tmp/mic.wav --seconds 2
 ```
 
+## 配网
+
+host CLI 直接走设备的 USB-Serial-JTAG 控制台，不需要 `espflash monitor`：
+
+```bash
+cargo run --release --manifest-path host/Cargo.toml -- wifi show
+cargo run --release --manifest-path host/Cargo.toml -- wifi set <ssid> <password> --wait-ip 20
+cargo run --release --manifest-path host/Cargo.toml -- wifi clear
+```
+
+不传 `--port` 时自动选 `/dev/ttyACM*`。`set`/`clear` 默认重启设备；`set` 会等到 HUD 的 `ip=` 行再退出。串口被 `espflash monitor` 占用时先退出监控。
+
 ## 常用路径
 
 | 用途 | 路径 |

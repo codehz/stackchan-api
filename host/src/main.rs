@@ -4,6 +4,7 @@ mod encode;
 mod health_json;
 mod http;
 mod pcm;
+mod provision;
 mod rtc;
 
 use std::path::PathBuf;
@@ -78,6 +79,11 @@ enum Command {
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         url: String,
     },
+    /// Configure Wi-Fi over the device USB serial console.
+    Wifi {
+        #[command(subcommand)]
+        action: WifiCommand,
+    },
     Play {
         #[arg(long, default_value = "sine")]
         kind: String,
@@ -91,6 +97,39 @@ enum Command {
         amplitude: f64,
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         url: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum WifiCommand {
+    /// Print the stored SSID (the password is only reported as set/unset).
+    Show {
+        /// USB serial port; auto-detects /dev/ttyACM* when omitted.
+        #[arg(long)]
+        port: Option<String>,
+    },
+    /// Store credentials and reboot so the device joins the network.
+    Set {
+        ssid: String,
+        password: String,
+        /// USB serial port; auto-detects /dev/ttyACM* when omitted.
+        #[arg(long)]
+        port: Option<String>,
+        /// Seconds to wait for the new DHCP address (0 = return after reboot).
+        #[arg(long, default_value_t = 20)]
+        wait_ip: u64,
+        /// Store without rebooting; the firmware applies it on the next boot.
+        #[arg(long)]
+        no_reboot: bool,
+    },
+    /// Erase stored credentials and reboot.
+    Clear {
+        /// USB serial port; auto-detects /dev/ttyACM* when omitted.
+        #[arg(long)]
+        port: Option<String>,
+        /// Erase without rebooting.
+        #[arg(long)]
+        no_reboot: bool,
     },
 }
 
@@ -130,6 +169,17 @@ async fn serve(device_host: String, bind: String) -> Result<()> {
 
 fn cli_run(command: Command) -> Result<()> {
     match command {
+        Command::Wifi { action } => match action {
+            WifiCommand::Show { port } => provision::show(port.as_deref()),
+            WifiCommand::Set {
+                ssid,
+                password,
+                port,
+                wait_ip,
+                no_reboot,
+            } => provision::set(port.as_deref(), &ssid, &password, wait_ip, !no_reboot),
+            WifiCommand::Clear { port, no_reboot } => provision::clear(port.as_deref(), !no_reboot),
+        },
         Command::Health { url } => print_json(&format!("{url}/v1/health"), "GET", None),
         Command::Look {
             yaw,
