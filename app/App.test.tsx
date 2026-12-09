@@ -61,7 +61,7 @@ test("shows controls on a narrow screen", async () => {
   expect(texts).toContain("Light");
   expect(texts).toContain("Info");
   expect(texts).toContain("Look");
-  expect(has(texts, "Spin L")).toBe(true);
+  expect(has(texts, "Yaw +")).toBe(true);
   expect(texts).toContain("Snapshot");
   expect(texts).toContain("Hold to talk");
 });
@@ -82,7 +82,7 @@ test("tabs switch panels", async () => {
   await app.press("Light");
   expect(has(app.texts(), "Face light")).toBe(true);
   await app.press("Pose");
-  expect(has(app.texts(), "Spin R")).toBe(true);
+  expect(has(app.texts(), "Yaw −")).toBe(true);
 });
 
 test("look control without connect shows device", async () => {

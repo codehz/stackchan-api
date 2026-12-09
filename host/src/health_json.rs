@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 use stackchan_link::HealthView;
-use stackchan_proto::control::{ErrorCode, Health, Pose, Reply};
+use stackchan_proto::control::{Health, Pose, Reply};
 
 pub fn health_json(view: &HealthView) -> Value {
     let mut body = health_value(&view.health);
@@ -75,7 +75,7 @@ pub fn pose_body(reply: Reply) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stackchan_proto::control::{Health, Ssid};
+    use stackchan_proto::control::{ErrorCode, Health, Ssid};
 
     fn sample_health() -> Health {
         Health {
