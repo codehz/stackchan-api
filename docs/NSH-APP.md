@@ -144,7 +144,7 @@ app TSX           → stackchan-native（nshm specifier）
 
 `nsh-core` 版本锁到本机 `nsh` 0.8.1 带的那套，不自行抬。
 
-根节点是 `<Window>`，`nsh.json` `"capabilities"` 必须含 `"windows": true`：首个窗口同样要授权，缺失时启动即报 `windows of the app's own are not granted by capabilities.windows`。
+根节点是 `<Window>`，`nsh.json` `"capabilities"` 必须含 `"windows": true` 与 `"application": true`：首个窗口同样要授权；缺 `windows` 时启动即报 `windows of the app's own are not granted by capabilities.windows`，缺 `application` 时 GTK 主窗口/菜单/托盘/退出/重启均未授权。
 
 ### 6.1 运行时桥
 
